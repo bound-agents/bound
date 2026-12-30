@@ -603,6 +603,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	/** Names this run on the messages it writes (#983). Replaced when the run starts. */
 	private runMarker: AgentRunMarker = { id: crypto.randomUUID() };
 
+	/** The `agent_run.id` this run stamps; no-history assembly selects its rows by it (#936). */
+	protected get runId(): string {
+		return this.runMarker.id;
+	}
+
 	/** Metadata naming this run. Only its first message lists the ended resumes. */
 	private takeRunMarker(): { agent_run: AgentRunMarker } {
 		const agent_run = this.runMarker;

@@ -1105,6 +1105,30 @@ describe("RelayProcessor - runLocalThreadLoop", () => {
 		expect(Date.parse(seen[1] ?? "")).toBeGreaterThan(Date.parse(claimedAt));
 	});
 
+	it("passes a no-history intake turn its intake message (#936)", async () => {
+		const seen: Array<string | undefined> = [];
+		const processor = makeProcessorWithFactory({
+			appCtx: { siteId: SITE, config: { modelBackends: { backends: [] } } },
+			factory: (config) => {
+				const c = config as { wakeupMessageId?: string; intakeMessageId?: string };
+				expect(c.wakeupMessageId).toBeUndefined();
+				seen.push(c.intakeMessageId);
+				return { run: async () => ({ yielded: false, messagesCreated: 0 }) };
+			},
+		});
+		insertThread(db, "thread-intake-anchor");
+		const messageId = randomUUID();
+		await (
+			processor as unknown as { runLocalThreadLoop: (r: unknown) => Promise<void> }
+		).runLocalThreadLoop({
+			threadId: "thread-intake-anchor",
+			messageId,
+			userId: "u",
+			platform: null,
+		});
+		expect(seen).toEqual([messageId]);
+	});
+
 	it("retries claimed intake after an executor timeout without acknowledging the late result", async () => {
 		const threadId = "thread-timeout-retry";
 		insertThread(db, threadId);

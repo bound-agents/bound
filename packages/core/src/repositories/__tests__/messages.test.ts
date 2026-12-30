@@ -652,6 +652,425 @@ describe("messages repository finders", () => {
 			// >= includes "at"
 			expect(rows.map((r) => r.id)).toEqual(["at", "after"]);
 		});
+
+		// #936: clock comparison picks the wrong rows when host clocks differ.
+		const SINCE = "2026-01-01T00:00:10.000Z";
+		const marked = (run: string) => JSON.stringify({ agent_run: { id: run } });
+		const wakeupMeta = JSON.stringify({ source: "scheduler", task_id: "t" });
+		const ids = (rows: Message[]) => rows.map((r) => r.id);
+
+		it("keeps this run's rows written by a host whose clock is behind (#936)", () => {
+			// The run starts at SINCE on the claiming host; the loop's host runs 5 s behind.
+			seed(db, {
+				id: "wake",
+				role: "developer",
+				created_at: "2026-01-01T00:00:05.000Z",
+				modified_at: "2026-01-01T00:00:05.000Z",
+				metadata: wakeupMeta,
+			});
+			seed(db, {
+				id: "call",
+				role: "tool_call",
+				created_at: "2026-01-01T00:00:06.000Z",
+				modified_at: "2026-01-01T00:00:06.000Z",
+				metadata: marked("R"),
+			});
+			seed(db, {
+				id: "result",
+				role: "tool_result",
+				created_at: "2026-01-01T00:00:07.000Z",
+				modified_at: "2026-01-01T00:00:07.000Z",
+				metadata: JSON.stringify({ call_message: "call" }),
+			});
+			const rows = listLiveMessageProjectionByThreadSince(db, THREAD, SINCE, {
+				runId: "R",
+				wakeupMessageId: "wake",
+			});
+			expect(ids(rows)).toEqual(["wake", "call", "result"]);
+		});
+
+		it("leaves out an earlier run's rows dated or edited past the start on a host ahead (#936)", () => {
+			// An earlier run on a host a day ahead; its reply was redacted during this run.
+			seed(db, {
+				id: "old-wake",
+				role: "developer",
+				created_at: "2026-01-02T00:00:00.000Z",
+				modified_at: "2026-01-02T00:00:00.000Z",
+				metadata: wakeupMeta,
+			});
+			seed(db, {
+				id: "old-reply",
+				role: "assistant",
+				created_at: "2026-01-02T00:00:01.000Z",
+				modified_at: "2026-01-01T00:00:11.000Z",
+				metadata: marked("OLD"),
+			});
+			seed(db, {
+				id: "wake",
+				role: "developer",
+				created_at: "2026-01-02T00:00:02.000Z",
+				modified_at: "2026-01-02T00:00:02.000Z",
+				metadata: wakeupMeta,
+			});
+			seed(db, {
+				id: "reply",
+				role: "assistant",
+				created_at: "2026-01-02T00:00:03.000Z",
+				modified_at: "2026-01-02T00:00:03.000Z",
+				metadata: marked("R"),
+			});
+			const rows = listLiveMessageProjectionByThreadSince(db, THREAD, SINCE, {
+				runId: "R",
+				wakeupMessageId: "wake",
+			});
+			expect(ids(rows)).toEqual(["wake", "reply"]);
+		});
+
+		it("falls back to the clock for rows that name no run (#936)", () => {
+			seed(db, { id: "old-note", role: "developer", created_at: "2026-01-01T00:00:05.000Z" });
+			seed(db, { id: "note", role: "developer", created_at: "2026-01-01T00:00:11.000Z" });
+			seed(db, {
+				id: "legacy",
+				role: "assistant",
+				created_at: "2026-01-01T00:00:12.000Z",
+				modified_at: "2026-01-01T00:00:12.000Z",
+			});
+			const rows = listLiveMessageProjectionByThreadSince(db, THREAD, SINCE, { runId: "R" });
+			expect(ids(rows)).toEqual(["note", "legacy"]);
+			expect(ids(listLiveMessageProjectionByThreadSince(db, THREAD, SINCE))).toEqual([
+				"note",
+				"legacy",
+			]);
+		});
+
+		// The review of 910612b0 (#936): a note with NULL, invalid or unrelated metadata
+		// must stay when the run is named, as it does without a run identity.
+		const NOTE_METADATA: Array<[name: string, metadata: string | null]> = [
+			["null", null],
+			["invalid", "{not json"],
+			["unrelated", JSON.stringify({ foo: 1 })],
+			["array", "[1]"],
+			["string", JSON.stringify("scheduler")],
+			["run-not-object", JSON.stringify({ agent_run: "R", source: 7 })],
+		];
+		for (const [name, metadata] of NOTE_METADATA) {
+			it(`keeps a note with ${name} metadata when the run and its wakeup are named (#936)`, () => {
+				seed(db, {
+					id: "wake",
+					role: "developer",
+					created_at: "2026-01-01T00:00:10.000Z",
+					metadata: wakeupMeta,
+				});
+				seed(db, {
+					id: "early",
+					role: "developer",
+					created_at: "2026-01-01T00:00:05.000Z",
+					metadata,
+				});
+				seed(db, {
+					id: "note",
+					role: "developer",
+					created_at: "2026-01-01T00:00:11.000Z",
+					metadata,
+				});
+				seed(db, { id: "user", role: "user", created_at: "2026-01-01T00:00:12.000Z", metadata });
+				// Storage rejects a tool result whose metadata is not JSON.
+				const storable = name !== "invalid";
+				if (storable) {
+					seed(db, {
+						id: "result",
+						role: "tool_result",
+						created_at: "2026-01-01T00:00:13.000Z",
+						metadata,
+					});
+				}
+				const named = listLiveMessageProjectionByThreadSince(db, THREAD, SINCE, {
+					runId: "R",
+					wakeupMessageId: "wake",
+				});
+				expect(ids(named)).toEqual(["wake", "note", "user", ...(storable ? ["result"] : [])]);
+				expect(ids(listLiveMessageProjectionByThreadSince(db, THREAD, SINCE))).toEqual(ids(named));
+			});
+		}
+
+		it("falls back to the clock for a result whose call has invalid or no metadata (#936)", () => {
+			seed(db, {
+				id: "wake",
+				role: "developer",
+				created_at: "2026-01-01T00:00:10.000Z",
+				metadata: wakeupMeta,
+			});
+			seed(db, {
+				id: "bad-call",
+				role: "tool_call",
+				created_at: "2026-01-01T00:00:05.000Z",
+				metadata: "{oops",
+			});
+			seed(db, { id: "bare-call", role: "tool_call", created_at: "2026-01-01T00:00:05.000Z" });
+			for (const [id, call, at] of [
+				["r-bad-early", "bad-call", "2026-01-01T00:00:06.000Z"],
+				["r-bad", "bad-call", "2026-01-01T00:00:11.000Z"],
+				["r-bare", "bare-call", "2026-01-01T00:00:12.000Z"],
+				["r-gone", "no-such-call", "2026-01-01T00:00:13.000Z"],
+			] as const) {
+				seed(db, {
+					id,
+					role: "tool_result",
+					created_at: at,
+					metadata: JSON.stringify({ call_message: call }),
+				});
+			}
+			const rows = listLiveMessageProjectionByThreadSince(db, THREAD, SINCE, {
+				runId: "R",
+				wakeupMessageId: "wake",
+			});
+			expect(ids(rows)).toEqual(["wake", "r-bad", "r-bare", "r-gone"]);
+		});
+
+		it("leaves out only scheduler wakeups other than the run's own (#936)", () => {
+			seed(db, {
+				id: "other-wake",
+				role: "developer",
+				created_at: "2026-01-01T00:00:11.000Z",
+				metadata: wakeupMeta,
+			});
+			seed(db, {
+				id: "wake",
+				role: "developer",
+				created_at: "2026-01-01T00:00:12.000Z",
+				metadata: wakeupMeta,
+			});
+			seed(db, {
+				id: "user-scheduler",
+				role: "user",
+				created_at: "2026-01-01T00:00:13.000Z",
+				metadata: wakeupMeta,
+			});
+			const rows = listLiveMessageProjectionByThreadSince(db, THREAD, SINCE, {
+				runId: "R",
+				wakeupMessageId: "wake",
+			});
+			expect(ids(rows)).toEqual(["wake", "user-scheduler"]);
+		});
+
+		// The wakeup's host dates each row after every row it already holds in the thread
+		// (insertMessageRow), so its rows order against the wakeup by created_at. Their
+		// modified_at stays on that host's clock.
+		it("keeps this run's notes when a future-dated row pushed the wakeup ahead (#936)", () => {
+			seed(db, {
+				id: "peer-future",
+				role: "assistant",
+				created_at: "2026-01-02T00:00:00.000Z",
+				host_origin: "peer",
+				metadata: marked("OLD"),
+			});
+			// An earlier run's note on this host, redacted during this run.
+			seed(db, {
+				id: "old-note",
+				role: "developer",
+				created_at: "2026-01-02T00:00:00.001Z",
+				modified_at: "2026-01-01T00:00:11.000Z",
+			});
+			seed(db, {
+				id: "wake",
+				role: "developer",
+				created_at: "2026-01-02T00:00:00.002Z",
+				modified_at: SINCE,
+				metadata: wakeupMeta,
+			});
+			seed(db, {
+				id: "note",
+				role: "developer",
+				created_at: "2026-01-02T00:00:00.003Z",
+				modified_at: SINCE,
+			});
+			const rows = listLiveMessageProjectionByThreadSince(db, THREAD, SINCE, {
+				runId: "R",
+				wakeupMessageId: "wake",
+			});
+			expect(ids(rows)).toEqual(["wake", "note"]);
+		});
+
+		it("times another host's unnamed rows against the run start when its clock is behind (#936)", () => {
+			seed(db, {
+				id: "old-note",
+				role: "developer",
+				created_at: "2026-01-01T00:00:09.000Z",
+				modified_at: "2026-01-01T00:00:12.000Z",
+			});
+			seed(db, { id: "wake", role: "developer", created_at: SINCE, metadata: wakeupMeta });
+			seed(db, { id: "note", role: "developer", created_at: "2026-01-01T00:00:10.001Z" });
+			// A peer 5 s behind: an unnamed row it wrote during the run but dated before
+			// the start is left out; the clock is all such a row has.
+			seed(db, {
+				id: "peer-early",
+				role: "user",
+				created_at: "2026-01-01T00:00:06.000Z",
+				host_origin: "peer",
+			});
+			seed(db, {
+				id: "peer-late",
+				role: "user",
+				created_at: "2026-01-01T00:00:11.000Z",
+				host_origin: "peer",
+			});
+			const rows = listLiveMessageProjectionByThreadSince(db, THREAD, SINCE, {
+				runId: "R",
+				wakeupMessageId: "wake",
+			});
+			expect(ids(rows)).toEqual(["wake", "note", "peer-late"]);
+		});
+
+		// Sync and snapshot reseeds store rows in any order; selection must not depend on it.
+		it("keeps unnamed rows from the wakeup's host when that host's clock is behind (#936)", () => {
+			seed(db, { id: "old-note", role: "developer", created_at: "2026-01-01T00:00:04.000Z" });
+			seed(db, {
+				id: "wake",
+				role: "developer",
+				created_at: "2026-01-01T00:00:05.000Z",
+				metadata: wakeupMeta,
+			});
+			seed(db, { id: "note", role: "developer", created_at: "2026-01-01T00:00:06.000Z" });
+			seed(db, {
+				id: "peer-early",
+				role: "user",
+				created_at: "2026-01-01T00:00:06.000Z",
+				host_origin: "peer",
+			});
+			const rows = listLiveMessageProjectionByThreadSince(db, THREAD, SINCE, {
+				runId: "R",
+				wakeupMessageId: "wake",
+			});
+			expect(ids(rows)).toEqual(["wake", "note"]);
+		});
+
+		for (const order of ["wakeup-last", "reversed", "shuffled"] as const) {
+			it(`selects this run's rows whatever order they were stored in: ${order} (#936)`, () => {
+				const all: Array<Partial<Message> & { id: string }> = [
+					{
+						id: "old-reply",
+						role: "assistant",
+						created_at: "2026-01-01T00:00:01.000Z",
+						metadata: marked("OLD"),
+					},
+					{
+						id: "wake",
+						role: "developer",
+						created_at: "2026-01-01T00:00:04.000Z",
+						metadata: wakeupMeta,
+					},
+					{
+						id: "call",
+						role: "tool_call",
+						created_at: "2026-01-01T00:00:05.000Z",
+						metadata: marked("R"),
+					},
+					// A relayed client result, written by the session host with no run marker.
+					{
+						id: "result",
+						role: "tool_result",
+						created_at: "2026-01-01T00:00:06.000Z",
+						host_origin: "session",
+						metadata: JSON.stringify({ call_message: "call" }),
+					},
+					{
+						id: "reply",
+						role: "assistant",
+						created_at: "2026-01-01T00:00:07.000Z",
+						metadata: marked("R"),
+					},
+				];
+				const stored =
+					order === "wakeup-last"
+						? [...all.filter((r) => r.id !== "wake"), all[1]]
+						: order === "reversed"
+							? [...all].reverse()
+							: [all[3], all[4], all[0], all[2], all[1]];
+				for (const row of stored) if (row) seed(db, row);
+				const rows = listLiveMessageProjectionByThreadSince(db, THREAD, SINCE, {
+					runId: "R",
+					wakeupMessageId: "wake",
+				});
+				expect(ids(rows)).toEqual(["wake", "call", "result", "reply"]);
+			});
+		}
+
+		// The review of 34bce417 (#936): an intake turn on a task's thread loads what the clock
+		// selection loads, rows naming another run included.
+		const intake = (id: string) => ({ runId: "R", intakeMessageId: id });
+
+		it("keeps a task's wakeup and report in an intake turn that answers it (#936)", () => {
+			seed(db, {
+				id: "wake",
+				role: "developer",
+				created_at: "2026-01-01T00:00:10.000Z",
+				metadata: wakeupMeta,
+			});
+			seed(db, {
+				id: "report",
+				role: "assistant",
+				created_at: "2026-01-01T00:00:40.000Z",
+				metadata: marked("TASK-RUN"),
+			});
+			seed(db, { id: "reply", role: "user", created_at: "2026-01-01T00:05:10.000Z" });
+			const clock = ids(listLiveMessageProjectionByThreadSince(db, THREAD, SINCE));
+			expect(clock).toEqual(["wake", "report", "reply"]);
+			expect(
+				ids(listLiveMessageProjectionByThreadSince(db, THREAD, SINCE, intake("reply"))),
+			).toEqual(clock);
+		});
+
+		it("keeps an earlier intake run's reply in a later intake turn (#936)", () => {
+			seed(db, { id: "u1", role: "user", created_at: "2026-01-01T00:00:11.000Z" });
+			seed(db, {
+				id: "a1",
+				role: "assistant",
+				created_at: "2026-01-01T00:00:12.000Z",
+				metadata: marked("R1"),
+			});
+			seed(db, { id: "u2", role: "user", created_at: "2026-01-01T00:00:13.000Z" });
+			const clock = ids(listLiveMessageProjectionByThreadSince(db, THREAD, SINCE));
+			expect(clock).toEqual(["u1", "a1", "u2"]);
+			expect(ids(listLiveMessageProjectionByThreadSince(db, THREAD, SINCE, intake("u2")))).toEqual(
+				clock,
+			);
+		});
+
+		it("adds an intake turn's own message and run rows that skew dates before the start (#936)", () => {
+			// What the clock keeps, an earlier run's row edited during this run included.
+			seed(db, {
+				id: "old-reply",
+				role: "assistant",
+				created_at: "2026-01-02T00:00:00.000Z",
+				modified_at: "2026-01-01T00:00:11.000Z",
+				metadata: marked("OLD"),
+			});
+			seed(db, { id: "old-user", role: "user", created_at: "2026-01-01T00:00:01.000Z" });
+			// Written on hosts behind the run start.
+			seed(db, {
+				id: "msg",
+				role: "user",
+				created_at: "2026-01-01T00:00:05.000Z",
+				host_origin: "peer",
+			});
+			seed(db, {
+				id: "call",
+				role: "tool_call",
+				created_at: "2026-01-01T00:00:06.000Z",
+				metadata: marked("R"),
+			});
+			seed(db, {
+				id: "result",
+				role: "tool_result",
+				created_at: "2026-01-01T00:00:07.000Z",
+				host_origin: "session",
+				metadata: JSON.stringify({ call_message: "call" }),
+			});
+			expect(ids(listLiveMessageProjectionByThreadSince(db, THREAD, SINCE))).toEqual(["old-reply"]);
+			expect(ids(listLiveMessageProjectionByThreadSince(db, THREAD, SINCE, intake("msg")))).toEqual(
+				["msg", "call", "result", "old-reply"],
+			);
+		});
 	});
 
 	describe("metadata for the user-message envelope", () => {

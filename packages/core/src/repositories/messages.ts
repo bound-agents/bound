@@ -967,15 +967,107 @@ export function listLiveMessageProjectionRange(
 }
 
 /**
- * Live rows of a task run that started at `since` on this host. An earlier run's row can
- * be dated past `since` when the thread holds a future-dated message (#917), but its
- * `modified_at` keeps the time it was written. A row edited after `since` stays in.
+ * `metadata` when it is valid JSON, else NULL. `json_extract` on it never raises, whatever
+ * order SQLite evaluates the surrounding test in (#936).
+ */
+const VALID_METADATA = sql`CASE WHEN json_valid(messages.metadata) THEN messages.metadata END`;
+
+/** The run a row names: its own `agent_run` marker, or for a tool result, its call's (#936). */
+const ROW_RUN_ID = sql<string | null>`coalesce(
+	json_extract(${VALID_METADATA}, '$.agent_run.id'),
+	(SELECT json_extract(CASE WHEN json_valid(c.metadata) THEN c.metadata END, '$.agent_run.id')
+		FROM messages c WHERE c.id = json_extract(${VALID_METADATA}, '$.call_message'))
+)`;
+
+/**
+ * A scheduler wakeup row. True or false, never NULL, for any metadata (NULL, not JSON,
+ * not an object), so `NOT` of it keeps every other row (#936).
+ */
+const IS_SCHEDULER_WAKEUP = sql<SqlBool>`(role = 'developer'
+	AND json_extract(${VALID_METADATA}, '$.source') IS 'scheduler')`;
+
+/** Identity of the run a no-history assembly loads (#936). */
+export interface RunRowIdentity {
+	/** `agent_run.id` the run stamps on its replies and tool calls. */
+	runId?: string;
+	/** The run's own scheduler wakeup row. */
+	wakeupMessageId?: string;
+	/** For an intake turn, the claimed intake message that started it. Ignored with a wakeup. */
+	intakeMessageId?: string;
+}
+
+/**
+ * Live rows of one task run, or of one intake turn on a task's thread.
+ *
+ * Without an anchor row, the clock decides: rows written at or after `since` and not edited
+ * before it. An earlier run's row can be dated past `since` when the thread holds a
+ * future-dated message (#917), but its `modified_at` keeps the time it was written.
+ *
+ * A scheduled run is named by its wakeup row and the `agent_run.id` its loop stamps; given
+ * both, its wakeup and rows naming its run (an `agent_run` marker, or a tool result whose
+ * call has one) are chosen by that identity, whatever their clocks say (#936), and other
+ * scheduler wakeups and rows naming another run are left out. Rows that name no run fall
+ * back to the clock as described at the filter below.
+ *
+ * An intake turn (`intakeMessageId`) keeps every row the clock keeps, rows naming another
+ * run included: the user may be answering a task's report or an earlier turn. It only adds
+ * its own intake message and rows naming its run that a skewed clock dates before `since`.
+ *
+ * Rows naming the run are written by the loop on this host through `insertMessageRow`,
+ * which dates them after every row already in the thread, the anchor included, so they lie
+ * in the indexed window from the earlier of `since` and the anchor's `created_at`. Only a
+ * result of one of the run's calls can come from another host (a relayed client result) and
+ * be dated earlier; those are found by scanning the thread's tool results, which happens
+ * only when the run has made a call.
  */
 export function listLiveMessageProjectionByThreadSince(
 	db: Database,
 	threadId: string,
 	since: string,
+	run: RunRowIdentity = {},
 ): Message[] {
+	const wakeupId = run.wakeupMessageId ?? null;
+	const intakeId = wakeupId === null ? (run.intakeMessageId ?? null) : null;
+	const anchorId = wakeupId ?? intakeId;
+	const runId = anchorId === null ? null : (run.runId ?? null);
+	const clock = sql<SqlBool>`(messages.created_at >= ${since}
+		AND (messages.modified_at IS NULL OR messages.modified_at >= ${since}))`;
+	const floor = sql`min(${since}, coalesce((SELECT created_at FROM messages WHERE id = ${anchorId}), ${since}))`;
+	// Rows naming the run, which all lie in the window (see above); a result's call is one.
+	const runCalls = sql`SELECT id FROM messages WHERE thread_id = ${threadId} AND created_at >= ${floor}
+		AND instr(metadata, ${runId}) > 0`;
+	const candidates = sql<SqlBool>`rowid IN (
+		SELECT rowid FROM messages WHERE thread_id = ${threadId} AND created_at >= ${floor}
+		UNION ALL
+		SELECT rowid FROM messages WHERE id = ${anchorId} AND thread_id = ${threadId}
+		UNION ALL
+		SELECT rowid FROM messages r WHERE EXISTS (${runCalls})
+			AND r.thread_id = ${threadId} AND r.role = 'tool_result'
+			AND instr(r.metadata, '"call_message"') > 0
+			AND json_extract(CASE WHEN json_valid(r.metadata) THEN r.metadata END, '$.call_message')
+				IN (${runCalls}))`;
+	const filter =
+		anchorId === null
+			? sql<SqlBool>`messages.created_at >= ${since} AND ${clock}`
+			: intakeId !== null
+				? sql<SqlBool>`${candidates} AND (id = ${intakeId}
+					OR coalesce(${ROW_RUN_ID} = ${runId}, 0)
+					OR ${clock})`
+				: sql<SqlBool>`${candidates} AND (id = ${wakeupId}
+					OR coalesce(${ROW_RUN_ID} = ${runId}, 0)
+					OR (${runId} IS NULL OR ${ROW_RUN_ID} IS NULL)
+						AND NOT ${IS_SCHEDULER_WAKEUP}
+						-- A row from the wakeup's host is dated by insertMessageRow after every row
+						-- stored there before it, so created_at alone orders it against the wakeup,
+						-- even when the wakeup was pushed past a future-dated row. Its modified_at
+						-- stays on that host's clock and may be earlier than the wakeup's created_at.
+						-- A row from another host is timed against since.
+						AND coalesce(
+							(SELECT CASE WHEN w.host_origin = messages.host_origin
+									AND json_extract(CASE WHEN json_valid(w.metadata) THEN w.metadata END, '$.source') IS 'scheduler'
+								THEN messages.created_at >= w.created_at END
+								FROM messages w WHERE w.id = ${wakeupId}),
+							${clock}))`;
 	return getAll(
 		db,
 		queryBuilder
@@ -983,8 +1075,7 @@ export function listLiveMessageProjectionByThreadSince(
 			.select(MESSAGE_PROJECTION_COLUMNS)
 			.where("thread_id", "=", threadId)
 			.where("deleted", "=", 0)
-			.where("created_at", ">=", since)
-			.where((eb) => eb.or([eb("modified_at", "is", null), eb("modified_at", ">=", since)]))
+			.where(filter)
 			.orderBy("created_at", "asc")
 			.orderBy(sql`rowid`, "asc")
 			.$castTo<Message>(),

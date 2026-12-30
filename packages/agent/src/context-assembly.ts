@@ -400,6 +400,19 @@ export interface ContextParams {
 	 * column (#619).
 	 */
 	runStartedAt?: string;
+	/**
+	 * `agent_run.id` of the current run and its scheduler wakeup row. `noHistory` assembly
+	 * picks rows that name a run by these, not by clock, so a peer's skewed clock neither
+	 * drops this run's rows nor adds an earlier run's (#936).
+	 */
+	runId?: string;
+	wakeupMessageId?: string;
+	/**
+	 * The claimed intake message that started a relayed intake turn. `noHistory` assembly
+	 * keeps what the clock selects and adds this message and the run's own rows when a
+	 * skewed clock dates them before the run start (#936).
+	 */
+	intakeMessageId?: string;
 	hostName?: string;
 	siteId?: string;
 	/** Cluster topology role ("hub" | "spoke"), rendered on the orientation Host line. See #68. */
@@ -1679,7 +1692,11 @@ function assembleContextInner(
 		const runStartedAt =
 			params.runStartedAt ?? findTaskClaimedAtById(db, params.taskId)?.claimed_at ?? null;
 		if (runStartedAt) {
-			const rows = listLiveMessageProjectionByThreadSince(db, threadId, runStartedAt);
+			const rows = listLiveMessageProjectionByThreadSince(db, threadId, runStartedAt, {
+				runId: params.runId,
+				wakeupMessageId: params.wakeupMessageId,
+				intakeMessageId: params.intakeMessageId,
+			});
 			retrievedRows = rows.length;
 			messages.push(...rows.filter((row) => !isYardClientBookkeepingRow(row)));
 		}

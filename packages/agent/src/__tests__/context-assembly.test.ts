@@ -9213,4 +9213,266 @@ describe("task wakeups in context assembly (#51, #619)", () => {
 		});
 		expect(wireText(messages)).toContain("CLAIMED RUN");
 	});
+
+	for (const skew of ["behind", "ahead"] as const) {
+		it(`noHistory: loads exactly this run's rows when a peer's clock is ${skew} (#936)`, () => {
+			const t = thread();
+			const write = (
+				id: string,
+				role: string,
+				content: string,
+				at: string,
+				metadata: Record<string, unknown> | null,
+				modifiedAt = at,
+			) =>
+				insertMessageRow(
+					wdb,
+					{
+						id: `${skew}-${id}`,
+						thread_id: t,
+						role,
+						content,
+						model_id: role === "developer" ? null : "m",
+						tool_name: role === "tool_result" ? "call-1" : null,
+						created_at: at,
+						modified_at: modifiedAt,
+						host_origin: "peer",
+						deleted: 0,
+						exit_code: null,
+						metadata: metadata ? JSON.stringify(metadata) : null,
+					} as Message,
+					"peer",
+				);
+			const scheduler = (run: number) => ({
+				source: "scheduler",
+				task_id: "task-1",
+				run_count: run,
+			});
+			const runStart = "2026-12-10T09:30:00.000Z";
+			if (skew === "behind") {
+				// The loop's host runs a minute behind the claiming host.
+				const prev = "2026-12-10T08:30:00.000Z";
+				write("w1", "developer", wake(1, prev, "PREVIOUS RUN"), prev, scheduler(1));
+				write("a1", "assistant", "previous answer", "2026-12-10T08:30:05.000Z", {
+					agent_run: { id: "OLD" },
+				});
+				write(
+					"w2",
+					"developer",
+					wake(2, runStart, "CURRENT RUN"),
+					"2026-12-10T09:29:00.000Z",
+					scheduler(2),
+				);
+				write(
+					"c2",
+					"tool_call",
+					JSON.stringify([{ type: "tool_use", id: "call-1", name: "query", input: {} }]),
+					"2026-12-10T09:29:01.000Z",
+					{ agent_run: { id: "RUN" } },
+				);
+				write("r2", "tool_result", "current tool output", "2026-12-10T09:29:02.000Z", {
+					call_message: `${skew}-c2`,
+				});
+				write("a2", "assistant", "current answer", "2026-12-10T09:29:03.000Z", {
+					agent_run: { id: "RUN" },
+				});
+			} else {
+				// An earlier run's host was a day ahead, and its reply was redacted during this run.
+				const prev = "2026-12-11T08:30:00.000Z";
+				write("w1", "developer", wake(1, prev, "PREVIOUS RUN"), prev, scheduler(1));
+				write(
+					"a1",
+					"assistant",
+					"previous answer",
+					"2026-12-11T08:30:05.000Z",
+					{ agent_run: { id: "OLD" } },
+					"2026-12-10T09:30:02.000Z",
+				);
+				write(
+					"w2",
+					"developer",
+					wake(2, runStart, "CURRENT RUN"),
+					"2026-12-11T08:30:06.000Z",
+					scheduler(2),
+				);
+				write(
+					"c2",
+					"tool_call",
+					JSON.stringify([{ type: "tool_use", id: "call-1", name: "query", input: {} }]),
+					"2026-12-11T08:30:07.000Z",
+					{ agent_run: { id: "RUN" } },
+				);
+				write("r2", "tool_result", "current tool output", "2026-12-11T08:30:08.000Z", {
+					call_message: `${skew}-c2`,
+				});
+				write("a2", "assistant", "current answer", "2026-12-11T08:30:09.000Z", {
+					agent_run: { id: "RUN" },
+				});
+			}
+			const text = wireText(
+				assembleContext({
+					db: wdb,
+					threadId: t,
+					userId: wUser,
+					noHistory: true,
+					taskId: "task-1",
+					runStartedAt: runStart,
+					runId: "RUN",
+					wakeupMessageId: `${skew}-w2`,
+				}).messages,
+			);
+			expect(text).toContain("CURRENT RUN");
+			expect(text).toContain("current tool output");
+			expect(text).toContain("current answer");
+			expect(text).not.toContain("PREVIOUS RUN");
+			expect(text).not.toContain("previous answer");
+		});
+	}
+
+	// Agent-level #936 cases: each clock skew, for a relayed client result, a background
+	// result that a peer settles later, a run resumed after a restart under a new run ID,
+	// and a relayed intake run anchored on its intake message.
+	for (const skew of ["behind", "ahead"] as const) {
+		it(`noHistory: relayed, background and resumed rows follow the run, peer clock ${skew} (#936)`, () => {
+			const t = thread();
+			const runStart = "2026-12-10T09:30:00.000Z";
+			const at = (ms: number) => new Date(Date.parse(runStart) + ms).toISOString();
+			// A peer's clock: a minute behind, or a day ahead.
+			const peer = (ms: number) => at(ms + (skew === "behind" ? -60_000 : 86_400_000));
+			const row = (
+				id: string,
+				role: string,
+				content: string,
+				createdAt: string,
+				metadata: Record<string, unknown> | null,
+				opts: { host?: string; modifiedAt?: string; toolName?: string } = {},
+			) =>
+				wdb.run(
+					"INSERT INTO messages (id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin, deleted, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+					[
+						`${skew}-rx-${id}`,
+						t,
+						role,
+						content,
+						role === "assistant" || role === "tool_call" ? "m" : null,
+						opts.toolName ?? null,
+						createdAt,
+						opts.modifiedAt ?? createdAt,
+						opts.host ?? "local",
+						metadata ? JSON.stringify(metadata) : null,
+					],
+				);
+			const sched = { source: "scheduler", task_id: "task-1" };
+			const call = (id: string, callId: string, createdAt: string, run: string, host?: string) =>
+				row(
+					id,
+					"tool_call",
+					JSON.stringify([{ type: "tool_use", id: callId, name: "query", input: {} }]),
+					createdAt,
+					{ agent_run: { id: run } },
+					{ host },
+				);
+			// The run cut off by a restart ran on the peer; its rows name its own run.
+			row("w1", "developer", wake(1, peer(-600_000), "INTERRUPTED RUN"), peer(-600_000), sched, {
+				host: "peer",
+			});
+			call("c1", "call-old", peer(-599_000), "OLD", "peer");
+			row(
+				"r1",
+				"tool_result",
+				"interrupted output",
+				peer(-598_000),
+				{ call_message: `${skew}-rx-c1` },
+				{
+					host: "peer",
+					toolName: "call-old",
+					// Settled by the peer during this run.
+					modifiedAt: peer(5_000),
+				},
+			);
+			// The resumed run, under a new run ID, on this host.
+			row("w2", "developer", wake(2, runStart, "RESUMED RUN"), runStart, sched);
+			call("c2", "call-client", at(1_000), "RUN");
+			// A relayed client result, written by the session host on its own clock.
+			row(
+				"r2",
+				"tool_result",
+				"client result",
+				peer(2_000),
+				{ call_message: `${skew}-rx-c2` },
+				{
+					host: "session",
+					toolName: "call-client",
+				},
+			);
+			call("c3", "call-bg", at(3_000), "RUN");
+			// A background placeholder this run wrote, settled later by a peer.
+			row(
+				"r3",
+				"tool_result",
+				"background result",
+				at(3_001),
+				{ call_message: `${skew}-rx-c3` },
+				{
+					toolName: "call-bg",
+					modifiedAt: peer(9_000),
+				},
+			);
+			row("a2", "assistant", "resumed answer", at(10_000), { agent_run: { id: "RUN" } });
+			const text = wireText(
+				assembleContext({
+					db: wdb,
+					threadId: t,
+					userId: wUser,
+					noHistory: true,
+					taskId: "task-1",
+					runStartedAt: runStart,
+					runId: "RUN",
+					wakeupMessageId: `${skew}-rx-w2`,
+				}).messages,
+			);
+			for (const kept of ["RESUMED RUN", "client result", "background result", "resumed answer"]) {
+				expect(text).toContain(kept);
+			}
+			expect(text).not.toContain("INTERRUPTED RUN");
+			expect(text).not.toContain("interrupted output");
+		});
+
+		it(`noHistory: a relayed intake turn keeps its intake message and the clock's rows, peer clock ${skew} (#936)`, () => {
+			const t = thread();
+			const runStart = "2026-12-10T09:30:00.000Z";
+			const offset = skew === "behind" ? -30_000 : 86_400_000;
+			const peerAt = new Date(Date.parse(runStart) + offset).toISOString();
+			// An earlier intake run's reply, dated ahead and redacted during this run.
+			wdb.run(
+				"INSERT INTO messages (id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin, deleted, metadata) VALUES (?, ?, 'assistant', 'earlier intake answer', 'm', NULL, ?, ?, 'peer', 0, ?)",
+				[
+					`${skew}-old`,
+					t,
+					new Date(Date.parse(runStart) + 86_400_000).toISOString(),
+					new Date(Date.parse(runStart) + 5_000).toISOString(),
+					JSON.stringify({ agent_run: { id: "OLD" } }),
+				],
+			);
+			wdb.run(
+				"INSERT INTO messages (id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin, deleted) VALUES (?, ?, 'user', 'INTAKE MESSAGE', NULL, NULL, ?, ?, 'peer', 0)",
+				[`${skew}-intake`, t, peerAt, peerAt],
+			);
+			const text = wireText(
+				assembleContext({
+					db: wdb,
+					threadId: t,
+					userId: wUser,
+					noHistory: true,
+					taskId: "task-intake",
+					runStartedAt: runStart,
+					runId: "RUN",
+					intakeMessageId: `${skew}-intake`,
+				}).messages,
+			);
+			expect(text).toContain("INTAKE MESSAGE");
+			// The clock keeps it, as on a thread without run identity (review of 34bce417).
+			expect(text).toContain("earlier intake answer");
+		});
+	}
 });

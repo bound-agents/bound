@@ -7,6 +7,8 @@ import type { AgentLoopConfig as LoopAgentLoopConfig } from "@bound/loop";
 export interface AgentLoopConfig extends LoopAgentLoopConfig {
 	/** Requester-local correlation for a scheduler wakeup, never sent to the executor. */
 	wakeupMessageId?: string;
+	/** The claimed intake message that started a relayed intake turn (#936). */
+	intakeMessageId?: string;
 	/**
 	 * Session-frozen prompt bytes declared by the client session (boundless:
 	 * the exact `<git-context>` + `<context-files>` blocks read at attach).

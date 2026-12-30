@@ -4198,6 +4198,8 @@ export class RelayProcessor {
 			// The turn shows the thread as busy from its first loop until it ends, also
 			// across a yield (#985).
 			let run: ThreadRun | undefined;
+			// Only the turn's first loop starts its run; a loop after a yield continues it (#936).
+			let continuesTurn = false;
 			const endRun = (): void => {
 				run?.end();
 				run = undefined;
@@ -4238,12 +4240,15 @@ export class RelayProcessor {
 							// yielded to waits for an active status of its own.
 							run ??= startThreadRun(this.db, this.eventBus, req.threadId);
 							run.thinking();
+							const anchorMessageId = continuesTurn ? undefined : req.messageId;
+							continuesTurn = true;
 							const result = await this.runLocalLoop(
 								req,
 								localCtx,
 								shouldYield,
 								abortSignal,
 								isWarmPokeBatch(injected.input),
+								anchorMessageId,
 							);
 							if (abortSignal.aborted) return {};
 							if (result.yielded) return { yielded: true };
@@ -4304,6 +4309,8 @@ export class RelayProcessor {
 		shouldYield?: () => boolean,
 		abortSignal?: AbortSignal,
 		isCacheWarmPoke = false,
+		/** The run's anchor row; undefined for a loop that continues a yielded turn (#936). */
+		anchorMessageId: string | undefined = req.messageId,
 	): Promise<ExecutorRunResult> {
 		const entryId = req.messageId;
 		// Resolve thread's preferred model from the authoritative threads.model_hint column.
@@ -4363,6 +4370,10 @@ export class RelayProcessor {
 			noHistory: owningTask?.no_history === 1,
 			// Captured so a no-history frame can be re-read mid-run (#884).
 			runStartedAt: owningTask?.claimed_at ?? new Date().toISOString(),
+			// The intake message that started this turn. A no-history turn keeps what the
+			// clock selects and adds this message and its run's rows when a peer's skewed clock
+			// dates them before the start (#936). A loop continuing a yielded turn has none.
+			intakeMessageId: anchorMessageId,
 			systemPromptAddition: owningTask?.system_prompt_addition ?? undefined,
 			shouldYield,
 			abortSignal: watchdog.signal,
