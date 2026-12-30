@@ -117,6 +117,74 @@ describe("B1: no write through a link", () => {
 		const plan = planApply(null, manifest([link("a", "b"), dir("b"), file("c", H, 1)]));
 		expect(plan.writes.map((e) => e.type)).toEqual(["dir", "file", "symlink"]);
 	});
+
+	it("follows a link before a later `..`, as the guest does (#918)", () => {
+		// opt/d/.. is /root, not /opt: the link is followed first.
+		expect(
+			manifestStructureError(manifest([link("opt/d", "/root/sub"), link("opt/x", "d/../.ssh")])),
+		).toContain("excluded /root/.ssh");
+		expect(() =>
+			parseManifest(
+				serializeManifest(manifest([link("opt/d", "/root/sub"), link("opt/x", "d/../.ssh")])),
+			),
+		).toThrow("refusing layer manifest");
+		// The other direction: the text reads /root/.ssh, the guest reaches /usr/.ssh.
+		expect(
+			manifestStructureError(manifest([link("root/d", "/usr/lib"), link("root/x", "d/../.ssh")])),
+		).toBeNull();
+	});
+
+	it("follows `..` through a chain of two links and in an absolute target", () => {
+		const chain = manifest([
+			link("a", "/srv/b/../../.gnupg"),
+			link("srv/b", "c/k"),
+			link("srv/c", "/root/m"),
+		]);
+		// srv/b -> srv/c/k -> root/m/k; ../.. -> root; root/.gnupg is excluded.
+		expect(manifestStructureError(chain)).toContain("excluded /root/.gnupg");
+		expect(manifestStructureError(manifest([link("a", "/usr/../root/.ssh")]))).toContain(
+			"excluded /root/.ssh",
+		);
+		// `..` above the root stays at the root, as in the kernel.
+		expect(manifestStructureError(manifest([link("a", "/../../root/.ssh")]))).toContain(
+			"excluded /root/.ssh",
+		);
+	});
+
+	it("refuses a receiving layer whose chained link leads to an excluded path", () => {
+		const store = new GuestLayerStore(tmp());
+		const to = manifest([dir("opt"), link("opt/d", "/root/sub"), link("opt/x", "d/../.ssh")]);
+		expect(() =>
+			restoreLayerTree({ store, manifest: to, from: null, dest: tmp(), expect: GUEST }),
+		).toThrow(GuestLayerPathError);
+	});
+
+	it("keeps ordinary package links", () => {
+		const m = manifest([
+			dir("usr"),
+			dir("usr/bin"),
+			dir("usr/lib"),
+			link("usr/bin/python3", "python3.12"),
+			link("usr/bin/python3.12", "../lib/python/bin/python3.12"),
+			link("usr/lib/python", "python3.12"),
+			link("usr/lib/libz.so", "libz.so.1"),
+			link("usr/lib/libz.so.1", "./libz.so.1.3"),
+			link("etc/alternatives/vi", "/usr/bin/vim.basic"),
+			link("usr/bin/vi", "/etc/alternatives/vi"),
+			link("etc/ssl/certs/ca.pem", "../../../usr/share/ca-certificates/ca.crt"),
+		]);
+		expect(manifestStructureError(m)).toBeNull();
+	});
+
+	it("bounds the work for many links with long targets, and refuses what it cannot finish", () => {
+		const entries: LayerEntry[] = [];
+		for (let i = 0; i < 50; i++) {
+			entries.push(link(`l${i}`, `${"x/../".repeat(800)}l${i + 1}`));
+		}
+		const started = performance.now();
+		expect(manifestStructureError(manifest(entries))).toContain("does not resolve");
+		expect(performance.now() - started).toBeLessThan(1000);
+	});
 });
 
 describe("B2: staged lists never follow a planted link", () => {

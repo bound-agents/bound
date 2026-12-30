@@ -415,45 +415,59 @@ export function ancestorsOf(path: string): string[] {
 }
 
 const MAX_LINK_HOPS = 40;
+/** Path components one chain may walk before it counts as not resolving. */
+const MAX_LINK_STEPS = 1024;
 
 /**
  * Where symlink `path -> target` leads, as a root-relative path ("" is the
- * root), following the links in `links` through every component. Null when
- * the chain does not end within {@link MAX_LINK_HOPS} hops. `visit` sees every
- * path the chain passes through.
+ * root), resolved as the guest kernel does: one component at a time from the
+ * link's directory, following a link as soon as it is reached, so a later
+ * `..` applies to where the link led (#918). `..` at the root stays there.
+ * Null when the chain takes more than {@link MAX_LINK_HOPS} links or
+ * {@link MAX_LINK_STEPS} components. `visit` sees every path the walk passes
+ * through; `visitLink` every link it follows. `longest` is the length of the
+ * longest key in `links`.
  */
 function resolveLinkChain(
 	path: string,
 	target: string,
 	links: ReadonlyMap<string, string>,
+	longest: number,
 	visit: (resolved: string) => void,
 	visitLink?: (path: string) => void,
 ): string | null {
-	const lexical = (from: string, to: string) =>
-		posix.normalize(posix.join("/", posix.dirname(from), to)).replace(/^\/+|\/+$/g, "");
-	let cur = target.startsWith("/")
-		? posix.normalize(target).replace(/^\/+|\/+$/g, "")
-		: lexical(path, target);
-	for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
-		visit(cur);
-		const parts = cur === "" ? [] : cur.split("/");
-		let next: string | null = null;
-		for (let k = 1; k <= parts.length; k++) {
-			const prefix = parts.slice(0, k).join("/");
-			const t = links.get(prefix);
-			if (t === undefined) continue;
-			visitLink?.(prefix);
-			const head = t.startsWith("/")
-				? posix.normalize(t).replace(/^\/+|\/+$/g, "")
-				: lexical(prefix, t);
-			const rest = parts.slice(k).join("/");
-			next = [head, rest].filter((s) => s !== "").join("/");
-			break;
+	// Components still to walk, the next one last.
+	const pending: string[] = [];
+	const queue = (text: string) => {
+		const parts = text.split("/");
+		for (let i = parts.length - 1; i >= 0; i--) pending.push(parts[i] as string);
+	};
+	queue(target);
+	if (!target.startsWith("/")) queue(posix.dirname(path));
+	// resolved[i] is the path of the first i + 1 components walked so far.
+	const resolved: string[] = [];
+	let hops = 0;
+	for (let steps = 0; pending.length > 0; steps++) {
+		if (steps >= MAX_LINK_STEPS) return null;
+		const name = pending.pop() as string;
+		if (name === "" || name === ".") continue;
+		if (name === "..") {
+			resolved.pop();
+			continue;
 		}
-		if (next === null) return cur;
-		cur = next;
+		const at = resolved.length === 0 ? name : `${resolved[resolved.length - 1]}/${name}`;
+		visit(at);
+		const next = at.length <= longest ? links.get(at) : undefined;
+		if (next === undefined) {
+			resolved.push(at);
+			continue;
+		}
+		visitLink?.(at);
+		if (++hops > MAX_LINK_HOPS) return null;
+		queue(next);
+		if (next.startsWith("/")) resolved.length = 0;
 	}
-	return null;
+	return resolved[resolved.length - 1] ?? "";
 }
 
 /** Unsafe symlinks of one set of entries. */
@@ -479,6 +493,8 @@ function unsafeLayerLinks(
 		if (e.type === "symlink") links.set(e.path, e.target);
 		else links.delete(e.path);
 	}
+	let longest = 0;
+	for (const p of links.keys()) longest = Math.max(longest, p.length);
 	let first: { reason: string; chain: Set<string> } | null = null;
 	const all = new Set<string>();
 	for (const e of entries) {
@@ -489,6 +505,7 @@ function unsafeLayerLinks(
 			e.path,
 			e.target,
 			links,
+			longest,
 			(p) => {
 				if (!excluded && p !== "" && isExcludedLayerPath(p)) excluded = p;
 			},
