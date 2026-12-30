@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	copyFileSync,
@@ -11,7 +10,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { compilerCandidates, removeStagedFile } from "./build-lowbox-helper.ts";
+import { compileWithCandidates, removeStagedFile } from "./build-lowbox-helper.ts";
 
 const ROOT = join(import.meta.dir, "..");
 const STAGE_DIR = join(ROOT, "packages", "cli", "src", "_service");
@@ -20,6 +19,7 @@ const STAGE_DIR = join(ROOT, "packages", "cli", "src", "_service");
 export function serviceCompilerArgs(source: string, output: string): string[] {
 	return [
 		"/nologo",
+		"/utf-8",
 		"/std:c++17",
 		"/EHsc",
 		"/O2",
@@ -46,22 +46,12 @@ export function compileServiceHelper(): string | null {
 	}
 	if (!existsSync(source)) throw new Error(`Missing service helper source: ${source}`);
 	mkdirSync(outputDir, { recursive: true });
-	let lastError: unknown;
-	for (const candidate of compilerCandidates({ platform: process.platform, env: process.env })) {
-		try {
-			execFileSync(
-				candidate.command,
-				[...candidate.argsPrefix, ...serviceCompilerArgs(source, output)],
-				{ cwd: outputDir, stdio: "inherit", env: { ...process.env, ...candidate.env } },
-			);
-			return output;
-		} catch (error) {
-			lastError = error;
-		}
-	}
-	throw new Error(
-		`No supported Windows C++ compiler could build bound-service.exe: ${String(lastError)}`,
-	);
+	compileWithCandidates({
+		targetLabel: "bound-service.exe",
+		args: serviceCompilerArgs(source, output),
+		cwd: outputDir,
+	});
+	return output;
 }
 
 /**

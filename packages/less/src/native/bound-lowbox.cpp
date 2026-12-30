@@ -2982,7 +2982,7 @@ void collectGitConfigTargets(const std::wstring& configPath, const std::wstring&
 	}
 }
 
-// True when any component of the normalised path is ".git" ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ workspace control surfaces keep
+// True when any component of the normalised path is ".git" - workspace control surfaces keep
 // their own protected DACLs and must never receive a user-config grant.
 bool pathHasGitSegment(const std::wstring& path) {
 	size_t start = 0;
@@ -3067,7 +3067,7 @@ void grantUserConfigReads(const Capability& base, PSID allApplicationPackages,
 	}
 }
 
-// Persistent protection for one Git control surface (.git/config, .git/hooks, ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ¦). The DACL is
+// Persistent protection for one Git control surface (.git/config, .git/hooks, ...). The DACL is
 // made protected: inherited ACEs are copied explicitly except app-package/capability ACEs that
 // carry write rights, and the base capability gets read/execute (inheritable on directories).
 // The original DACL is saved to the ledger so revoke-grants restores it. A surface that already

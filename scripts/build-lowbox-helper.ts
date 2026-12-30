@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
 	copyFileSync,
@@ -41,10 +41,7 @@ function existingVisualStudioRoots(env: Record<string, string | undefined>): str
 }
 
 export function compilerCandidates(options: CompilerDiscoveryOptions): CompilerCandidate[] {
-	const candidates: CompilerCandidate[] = [
-		{ command: "cl.exe", argsPrefix: [] },
-		{ command: "clang-cl.exe", argsPrefix: [] },
-	];
+	const candidates: CompilerCandidate[] = [{ command: "cl.exe", argsPrefix: [] }];
 	if (options.platform === "win32") {
 		for (const root of options.visualStudioRoots ?? existingVisualStudioRoots(options.env)) {
 			const toolsets = join(root, "VC", "Tools", "MSVC");
@@ -86,7 +83,104 @@ export function compilerCandidates(options: CompilerDiscoveryOptions): CompilerC
 			}
 		}
 	}
+	// Try clang-cl after Visual Studio's cl.exe: standalone LLVM on PATH is often
+	// older than the installed MSVC STL's minimum Clang version, so probing it
+	// first produces spurious STL1000 compile errors before falling back to MSVC.
+	candidates.push({ command: "clang-cl.exe", argsPrefix: [] });
 	return candidates;
+}
+
+export interface CompilerRunResult {
+	status: number | null;
+	stdout?: string | null;
+	stderr?: string | null;
+	error?: Error;
+}
+
+export interface CompileWithCandidatesOptions {
+	targetLabel: string;
+	args: string[];
+	cwd: string;
+	candidates?: CompilerCandidate[];
+	env?: Record<string, string | undefined>;
+	run?: (
+		command: string,
+		args: string[],
+		options: { cwd: string; env: Record<string, string | undefined> },
+	) => CompilerRunResult;
+	writeStdout?: (text: string) => void;
+	writeStderr?: (text: string) => void;
+}
+
+function defaultCompilerRunner(
+	command: string,
+	args: string[],
+	options: { cwd: string; env: Record<string, string | undefined> },
+): CompilerRunResult {
+	const result = spawnSync(command, args, {
+		cwd: options.cwd,
+		env: options.env,
+		stdio: ["ignore", "pipe", "pipe"],
+		encoding: "utf8",
+	});
+	return {
+		status: result.status,
+		stdout: result.stdout,
+		stderr: result.stderr,
+		error: result.error,
+	};
+}
+
+/**
+ * Compile with the first succeeding candidate compiler, buffering failed
+ * candidates' output so fallback errors do not pollute the terminal unless
+ * every candidate fails.
+ */
+export function compileWithCandidates(options: CompileWithCandidatesOptions): void {
+	const baseEnv = options.env ?? process.env;
+	const candidates =
+		options.candidates ?? compilerCandidates({ platform: process.platform, env: baseEnv });
+	const run = options.run ?? defaultCompilerRunner;
+	const writeStdout = options.writeStdout ?? ((text: string) => process.stdout.write(text));
+	const writeStderr = options.writeStderr ?? ((text: string) => process.stderr.write(text));
+
+	const failures: Array<{
+		command: string;
+		enoent: boolean;
+		summary: string;
+	}> = [];
+
+	for (const candidate of candidates) {
+		const result = run(candidate.command, [...candidate.argsPrefix, ...options.args], {
+			cwd: options.cwd,
+			env: { ...baseEnv, ...candidate.env },
+		});
+		if (!result.error && result.status === 0) {
+			if (result.stdout) writeStdout(result.stdout);
+			if (result.stderr) writeStderr(result.stderr);
+			return;
+		}
+		const code = (result.error as NodeJS.ErrnoException | undefined)?.code;
+		const output = [result.stdout?.trim(), result.stderr?.trim()].filter(Boolean).join("\n");
+		const reason = result.error
+			? String(result.error)
+			: `exited with status ${String(result.status)}`;
+		failures.push({
+			command: candidate.command,
+			enoent: code === "ENOENT",
+			summary: output
+				? `${candidate.command} (${reason}):\n${output}`
+				: `${candidate.command}: ${reason}`,
+		});
+	}
+
+	const meaningful = failures.filter((failure) => !failure.enoent);
+	const reported = meaningful.length > 0 ? meaningful : failures;
+	const detail =
+		reported.length > 0 ? reported.map((failure) => failure.summary).join("\n") : "no candidates";
+	throw new Error(
+		`No supported Windows C++ compiler could build ${options.targetLabel}: ${detail}`,
+	);
 }
 
 const STAGE_DIR = join(import.meta.dir, "..", "packages", "less", "src", "_lowbox");
@@ -111,6 +205,7 @@ export function compileLowboxHelper(): string | null {
 
 	const compilerArgs = [
 		"/nologo",
+		"/utf-8",
 		"/std:c++17",
 		"/EHsc",
 		"/O2",
@@ -120,22 +215,12 @@ export function compileLowboxHelper(): string | null {
 		"advapi32.lib",
 		"bcrypt.lib",
 	];
-	let lastError: unknown;
-	for (const candidate of compilerCandidates({ platform: process.platform, env: process.env })) {
-		try {
-			execFileSync(candidate.command, [...candidate.argsPrefix, ...compilerArgs], {
-				cwd: outputDir,
-				stdio: "inherit",
-				env: { ...process.env, ...candidate.env },
-			});
-			return output;
-		} catch (error) {
-			lastError = error;
-		}
-	}
-	throw new Error(
-		`No supported Windows C++ compiler could build bound-lowbox.exe: ${String(lastError)}`,
-	);
+	compileWithCandidates({
+		targetLabel: "bound-lowbox.exe",
+		args: compilerArgs,
+		cwd: outputDir,
+	});
+	return output;
 }
 
 type StageRemovalDeps = {
