@@ -170,6 +170,7 @@ export async function runStartupSummaryRecovery(
 	threadIds: readonly string[],
 	extract: (threadId: string) => Promise<unknown>,
 	logger?: Pick<AppContext["logger"], "warn">,
+	isStopped?: () => boolean,
 ): Promise<void> {
 	const tracer = trace.getTracer("bound.cli");
 	const recovery = tracer.startSpan("startup.summary-recovery", {
@@ -180,6 +181,7 @@ export async function runStartupSummaryRecovery(
 	try {
 		await context.with(recoveryContext, async () => {
 			for (const threadId of threadIds) {
+				if (isStopped?.()) break;
 				const extraction = tracer.startSpan("startup.summary-extraction", {
 					attributes: { "thread.id": threadId },
 				});
@@ -212,6 +214,150 @@ export async function runStartupSummaryRecovery(
 	} finally {
 		recovery.end();
 	}
+}
+
+/** Default bound on waiting for the default model to become callable (#1070). */
+const STARTUP_RECOVERY_READY_TIMEOUT_MS = 10 * 60_000;
+const STARTUP_RECOVERY_POLL_INTERVAL_MS = 1_000;
+
+interface StartupSummaryRecoveryOptions {
+	/** Give up waiting for a callable default after this long. */
+	readyTimeoutMs?: number;
+	/** How often to re-check the default while it is warming. */
+	pollIntervalMs?: number;
+}
+
+interface StartupSummaryRecoveryHandle {
+	/** Resolves when the catch-up finished, gave up, or was stopped. Never rejects. */
+	done: Promise<void>;
+	/**
+	 * Cancel the wait, or stop before the next thread. `done` resolves at once: a model
+	 * call in progress is left behind, so shutdown never waits for a provider.
+	 */
+	stop(): void;
+	/** True until the catch-up finished, gave up, or was stopped. */
+	isActive(): boolean;
+}
+
+/**
+ * Start the post-restart summary catch-up without blocking startup (#1070).
+ *
+ * A self-configuring namespace default is a placeholder until its lineup
+ * lands (the registrar then redirects the default to a concrete model), and
+ * calling it throws "not directly invokable". While the default backend is
+ * such an unready placeholder (or not registered yet), the catch-up polls
+ * until it can be called, then selects the backlog and runs it, resolving the
+ * default per thread. A default that never becomes callable ends the wait
+ * after `readyTimeoutMs` with one warning. A default that is callable at once
+ * runs in the same tick, as before.
+ */
+export function startStartupSummaryRecovery(
+	appContext: AppContext,
+	modelRouter: ReturnType<typeof createModelRouter>,
+	options?: StartupSummaryRecoveryOptions,
+): StartupSummaryRecoveryHandle {
+	const readyTimeoutMs = options?.readyTimeoutMs ?? STARTUP_RECOVERY_READY_TIMEOUT_MS;
+	const pollIntervalMs = options?.pollIntervalMs ?? STARTUP_RECOVERY_POLL_INTERVAL_MS;
+	let stopped = false;
+	let timer: ReturnType<typeof setTimeout> | null = null;
+	let active = true;
+	let settle!: () => void;
+	const done = new Promise<void>((resolve) => {
+		settle = () => {
+			active = false;
+			resolve();
+		};
+	});
+	const isStopped = () => stopped || isDbClosed(appContext.db);
+
+	const defaultCallable = (): boolean => {
+		const backend = modelRouter.tryGetBackend(modelRouter.getDefaultId());
+		if (!backend) return false;
+		return !backend.readiness || backend.readiness.isReady();
+	};
+
+	const run = (): void => {
+		let threadIds: string[];
+		try {
+			threadIds = selectThreadsNeedingSummary(appContext.db).map(({ id }) => id);
+		} catch (err) {
+			// This can run from the poll timer, where a throw would be uncaught.
+			appContext.logger.warn("[recovery] Skipped startup summary catch-up: thread lookup failed", {
+				error: formatError(err as Error),
+			});
+			settle();
+			return;
+		}
+		if (threadIds.length === 0) {
+			settle();
+			return;
+		}
+		appContext.logger.info(
+			`[recovery] Queued summary extraction for ${threadIds.length} thread(s)`,
+		);
+		// Process sequentially to avoid flooding the LLM backend with
+		// concurrent requests that trigger rate-limiting at startup.
+		runStartupSummaryRecovery(
+			threadIds,
+			async (id) => {
+				// #480: surface returned failures so recovery counts them.
+				const result = await extractSummaryAndMemories(
+					appContext.db,
+					id,
+					modelRouter.getDefault(),
+					appContext.siteId,
+				);
+				if (!result.ok) throw result.error;
+				return result;
+			},
+			appContext.logger,
+			isStopped,
+		)
+			.catch(() => {
+				// The recovery span already recorded it; never an unhandled rejection.
+			})
+			.finally(settle);
+	};
+
+	if (defaultCallable()) {
+		run();
+	} else {
+		// Monotonic, so a wall-clock step does not change the bound.
+		const deadline = performance.now() + readyTimeoutMs;
+		const poll = (): void => {
+			timer = null;
+			if (isStopped()) {
+				settle();
+				return;
+			}
+			if (defaultCallable()) {
+				run();
+				return;
+			}
+			if (performance.now() >= deadline) {
+				appContext.logger.warn(
+					`[recovery] Skipped startup summary catch-up: default model ${modelRouter.getDefaultId()} was not callable after ${Math.round(readyTimeoutMs / 1000)}s`,
+				);
+				settle();
+				return;
+			}
+			timer = setTimeout(poll, pollIntervalMs);
+			(timer as { unref?: () => void }).unref?.();
+		};
+		timer = setTimeout(poll, pollIntervalMs);
+		(timer as { unref?: () => void }).unref?.();
+	}
+
+	return {
+		done,
+		stop() {
+			stopped = true;
+			if (timer) clearTimeout(timer);
+			timer = null;
+			settle();
+		},
+		isActive: () => active,
+	};
 }
 
 /**
@@ -1200,31 +1346,17 @@ export async function initInference(
 		wireBackendReadiness(appContext, modelRouter, { modelsDevCache });
 	}
 
-	// Post-restart summary extraction
-	if (modelRouter && modelRouter.listBackends().length > 0) {
-		const threadsNeedingSummary = selectThreadsNeedingSummary(appContext.db);
-
-		if (threadsNeedingSummary.length > 0) {
-			appContext.logger.info(
-				`[recovery] Queued summary extraction for ${threadsNeedingSummary.length} thread(s)`,
-			);
-			// Process sequentially to avoid flooding the LLM backend with
-			// concurrent requests that trigger rate-limiting at startup.
-			void runStartupSummaryRecovery(
-				threadsNeedingSummary.map(({ id }) => id),
-				async (id) => {
-					// #480: surface returned failures so recovery counts them.
-					const result = await extractSummaryAndMemories(
-						appContext.db,
-						id,
-						modelRouter.getDefault(),
-						appContext.siteId,
-					);
-					if (!result.ok) throw result.error;
-					return result;
-				},
-				appContext.logger,
-			);
+	// Post-restart summary extraction. Counts not-ready backends too: a host
+	// whose only backend is a warming namespace still owes the catch-up once
+	// its lineup lands (#1070).
+	if (modelRouter && modelRouter.listAllBackendIds().length > 0) {
+		const recovery = startStartupSummaryRecovery(appContext, modelRouter);
+		// Only a catch-up still waiting or running needs teardown.
+		if (recovery.isActive()) {
+			options?.registerCleanup?.(async () => {
+				recovery.stop();
+				await recovery.done;
+			});
 		}
 	}
 
