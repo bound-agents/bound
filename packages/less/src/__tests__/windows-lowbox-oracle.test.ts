@@ -623,6 +623,15 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 					).toBe(0);
 					cleanup = JSON.parse(cleanupProbe.stdout);
 					if (!cleanup.Journal && !cleanup.Profile && cleanup.LowboxAces === 0) {
+						// The child may have died since the check above, while the probe ran.
+						if (childAlive) {
+							try {
+								kill(childPid, 0);
+							} catch {
+								childAlive = false;
+								childDeadAt = Date.now();
+							}
+						}
 						cleanupObservedAt = Date.now();
 						expect(childAlive, "normal cleanup completed while the lowbox child was alive").toBe(
 							false,
@@ -988,6 +997,15 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 				).toBe(0);
 				cleanup = JSON.parse(cleanupProbe.stdout);
 				if (!cleanup.Journal && !cleanup.Profile && cleanup.LowboxAces === 0) {
+					// The child may have died since the check above, while the probe ran.
+					if (childAlive) {
+						try {
+							kill(childPid, 0);
+						} catch {
+							childAlive = false;
+							childDeadAt = Date.now();
+						}
+					}
 					cleanupObservedAt = Date.now();
 					expect(childAlive, "authority cleanup completed while the lowbox child was alive").toBe(
 						false,
