@@ -250,7 +250,7 @@ bound service preflight [--config-dir DIR] --db-path FILE
 | Command | Effect |
 | --- | --- |
 | `install` | Merges `--env-file`, then each `--env`, over the existing `service.env` and restricts its permissions (`0600` on macOS and Linux; Windows ACL on Windows). Registers the service to run `bound supervise` and starts it. |
-| `uninstall` | Stops and removes the unit or Windows service. Keeps `service.env` unless `--purge-env` is set. |
+| `uninstall` | Stops and removes the unit or Windows service. Keeps `service.env` unless `--purge-env` is set, which also deletes temporary copies an interrupted write left beside it. |
 | `status` | Prints the manager state, supervisor record, and whether the daemon PID in `bound.pid` is alive. Exits `0` when running, `3` when installed but stopped, and `1` when not installed. |
 | `stop` | Stops the service. It starts again at the next login (macOS) or boot (Linux and Windows). |
 | `start` | Starts the installed service, including one whose daemon failed to boot and left no PID for `restart` to signal. Exits `1` without starting anything when the daemon in `bound.pid`, the supervisor, or the service manager already reports it running. |

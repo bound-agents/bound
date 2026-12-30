@@ -3,11 +3,13 @@ import { spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -308,6 +310,63 @@ describe("runServiceUninstall", () => {
 		expect(existsSync(plistPath())).toBe(false);
 		expect(existsSync(join(dataDir, "service.env"))).toBe(false);
 	});
+
+	it("deletes service.env temporaries a crashed write left behind with --purge-env (#903)", async () => {
+		await runServiceInstall(installArgs({ env: ["A=1"] }), deps("darwin"));
+		const envPath = join(dataDir, "service.env");
+		writeFileSync(`${envPath}.tmp`, "SECRET=posix-leftover\n", { mode: 0o600 });
+		writeFileSync(`${envPath}.0a1b2c3d.tmp`, "SECRET=windows-leftover\n", { mode: 0o600 });
+		expect(await runServiceUninstall({ configDir, purgeEnv: true }, deps("darwin"))).toBe(0);
+		expect(readdirSync(dataDir).filter((n) => n.startsWith("service.env"))).toEqual([]);
+		expect(logs.join("\n")).toContain(`${envPath}.tmp`);
+		expect(logs.join("\n")).toContain(`${envPath}.0a1b2c3d.tmp`);
+	});
+
+	it("purges leftover temporaries even when service.env itself is gone (#903)", async () => {
+		mkdirSync(dataDir, { recursive: true });
+		const envPath = join(dataDir, "service.env");
+		writeFileSync(`${envPath}.tmp`, "SECRET=x\n", { mode: 0o600 });
+		expect(await runServiceUninstall({ configDir, purgeEnv: true }, deps("linux"))).toBe(0);
+		expect(existsSync(`${envPath}.tmp`)).toBe(false);
+	});
+
+	it("keeps leftover temporaries without --purge-env and leaves unrelated names alone (#903)", async () => {
+		mkdirSync(dataDir, { recursive: true });
+		const envPath = join(dataDir, "service.env");
+		const unrelated = [
+			"service.env.bak",
+			"service.env.tmp.bak",
+			"service.env.0A1B2C3D.tmp",
+			"service.env.0a1b2c3.tmp",
+			"service.env.0a1b2c3d4.tmp",
+			"xservice.env.tmp",
+			"other.tmp",
+		];
+		for (const name of unrelated) writeFileSync(join(dataDir, name), "keep");
+		writeFileSync(`${envPath}.tmp`, "SECRET=x\n", { mode: 0o600 });
+		expect(await runServiceUninstall({ configDir, purgeEnv: false }, deps("linux"))).toBe(0);
+		expect(existsSync(`${envPath}.tmp`)).toBe(true);
+		expect(await runServiceUninstall({ configDir, purgeEnv: true }, deps("linux"))).toBe(0);
+		expect(existsSync(`${envPath}.tmp`)).toBe(false);
+		for (const name of unrelated) expect(readFileSync(join(dataDir, name), "utf-8")).toBe("keep");
+	});
+
+	it.skipIf(!POSIX)(
+		"never follows or removes a link or directory under a temporary's name (#903)",
+		async () => {
+			mkdirSync(dataDir, { recursive: true });
+			const envPath = join(dataDir, "service.env");
+			const target = join(root, "elsewhere.txt");
+			writeFileSync(target, "not ours");
+			symlinkSync(target, `${envPath}.tmp`);
+			mkdirSync(`${envPath}.deadbeef.tmp`);
+			writeFileSync(join(`${envPath}.deadbeef.tmp`, "inner"), "inner");
+			expect(await runServiceUninstall({ configDir, purgeEnv: true }, deps("linux"))).toBe(0);
+			expect(readFileSync(target, "utf-8")).toBe("not ours");
+			expect(lstatSync(`${envPath}.tmp`).isSymbolicLink()).toBe(true);
+			expect(readFileSync(join(`${envPath}.deadbeef.tmp`, "inner"), "utf-8")).toBe("inner");
+		},
+	);
 
 	it("is a no-op when nothing is installed", async () => {
 		const runner = mockRunner();

@@ -5,14 +5,17 @@
 import {
 	chmodSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	renameSync,
 	rmSync,
 	statSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, posix, win32 } from "node:path";
+import { basename, dirname, join, posix, win32 } from "node:path";
 import {
 	err,
 	ok,
@@ -110,6 +113,50 @@ export function writeServiceEnvFile(path: string, env: ServiceEnv, restrictedTmp
 		if (restrictedTmp) rmSync(restrictedTmp, { force: true });
 		throw error;
 	}
+}
+
+/**
+ * Temporary files {@link writeServiceEnvFile} and the Windows install leave next
+ * to `path` when a crash lands between write and rename (#903): `<name>.tmp`
+ * and `<name>.<8 lowercase hex>.tmp`. Only regular files count; a link or
+ * directory under one of those names is not ours and is never followed.
+ */
+function listServiceEnvTempFiles(path: string): string[] {
+	const dir = dirname(path);
+	const name = basename(path);
+	let entries: string[];
+	try {
+		entries = readdirSync(dir);
+	} catch {
+		return [];
+	}
+	const found: string[] = [];
+	for (const entry of entries) {
+		if (!entry.startsWith(`${name}.`)) continue;
+		const rest = entry.slice(name.length);
+		if (rest !== ".tmp" && !/^\.[0-9a-f]{8}\.tmp$/.test(rest)) continue;
+		const full = join(dir, entry);
+		try {
+			if (lstatSync(full).isFile()) found.push(full);
+		} catch {
+			// Gone since the listing.
+		}
+	}
+	return found.sort();
+}
+
+/** Deletes {@link listServiceEnvTempFiles}; returns the paths removed. */
+export function removeServiceEnvTempFiles(path: string): string[] {
+	const removed: string[] = [];
+	for (const tmp of listServiceEnvTempFiles(path)) {
+		try {
+			unlinkSync(tmp);
+			removed.push(tmp);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+	}
+	return removed;
 }
 
 /**

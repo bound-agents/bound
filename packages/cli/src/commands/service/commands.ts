@@ -13,6 +13,7 @@ import {
 	parseEnvAssignment,
 	parseServiceEnv,
 	readServiceEnvFile,
+	removeServiceEnvTempFiles,
 	type ServiceEnv,
 	writeServiceEnvFile,
 } from "./env-file.js";
@@ -356,6 +357,10 @@ export async function runServiceUninstall(
 		deps.io.log(`Deleted ${envFile}.`);
 	} else if (existsSync(envFile)) {
 		deps.io.log(`Kept ${envFile} (pass --purge-env to delete it).`);
+	}
+	// #903: a write that crashed before its rename leaves a copy of the secrets.
+	if (args.purgeEnv) {
+		for (const tmp of removeServiceEnvTempFiles(envFile)) deps.io.log(`Deleted ${tmp}.`);
 	}
 	return 0;
 }

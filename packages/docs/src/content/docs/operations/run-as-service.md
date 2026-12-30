@@ -144,7 +144,8 @@ running daemon there is nothing for `restart` to signal, so use `start` instead.
 when a daemon or supervisor is already running; use `restart` for those. On Windows, `stop`,
 `start`, and `uninstall` require an elevated Administrator terminal; `restart`
 works without elevation. `bound service uninstall` keeps `service.env` unless `--purge-env` is
-passed, and on Linux it never disables lingering because other user services may depend on it.
+passed; `--purge-env` also deletes any temporary copy of it that an interrupted install or
+environment change left behind. On Linux it never disables lingering because other user services may depend on it.
 
 On macOS, the service runs as a standard-priority process, so the system does not throttle its
 CPU, disk, or timers while it serves boundless and the web UI. A plist written by an older Bound
