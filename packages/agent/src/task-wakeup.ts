@@ -20,7 +20,9 @@ const TASK_WAKEUP_TAG = "task-wakeup";
 /** `tasks.error` values for a run that started and was cut off before it finished. */
 export const RESTART_ERROR = "interrupted by a host restart";
 export const EVICTION_ERROR = "evicted due to heartbeat timeout";
-const INTERRUPTION_ERRORS = [RESTART_ERROR, EVICTION_ERROR];
+/** Recorded on a firing whose run here stopped because its lease was lost (#1076). */
+export const LEASE_LOST_ERROR = "interrupted after losing its lease";
+const INTERRUPTION_ERRORS = [RESTART_ERROR, EVICTION_ERROR, LEASE_LOST_ERROR];
 
 const INTERRUPTED_NOTE =
 	"[An earlier run of this task was interrupted before it finished. It may already have had side effects, even if no record of them appears here. Check what was already done before repeating any action.]";

@@ -382,7 +382,9 @@ export function updateRow<T extends SyncedTableName>(
  * seen yet, since that write is newer than every version stored here. Use it
  * for a refresh that must not overturn another host's decision (#1032).
  * `maxLagMs` bounds how far that stamp may trail the wall clock, so the
- * refresh still overtakes a write older than that.
+ * refresh still overtakes a write older than that. Without it, the write is
+ * stamped now, or one millisecond past the stored version when that is not
+ * older (#1076).
  */
 export function updateRowIf<T extends SyncedTableName>(
 	db: Database,
@@ -395,14 +397,18 @@ export function updateRowIf<T extends SyncedTableName>(
 ): boolean {
 	const txFn = db.transaction(() => {
 		let now = new Date().toISOString();
-		if (options?.advanceStoredVersion) {
-			const stored = db
-				.query(`SELECT modified_at FROM ${table} WHERE ${getPkColumn(table)} = ?`)
-				.get(id) as { modified_at: string | null } | null;
-			const previous = stored?.modified_at ? Date.parse(stored.modified_at) : Number.NaN;
-			if (Number.isFinite(previous)) {
+		const stored = db
+			.query(`SELECT modified_at FROM ${table} WHERE ${getPkColumn(table)} = ?`)
+			.get(id) as { modified_at: string | null } | null;
+		const previous = stored?.modified_at ? Date.parse(stored.modified_at) : Number.NaN;
+		if (Number.isFinite(previous)) {
+			if (options?.advanceStoredVersion) {
 				const floor = Date.now() - (options.maxLagMs ?? Number.POSITIVE_INFINITY);
 				now = new Date(Math.max(previous + 1, floor)).toISOString();
+			} else if (Date.parse(now) <= previous) {
+				// #1076: never at or below the stored version. Peers apply only a newer
+				// version, so such a write would stay here and be lost everywhere else.
+				now = new Date(previous + 1).toISOString();
 			}
 		}
 		const updatesWithModified = {

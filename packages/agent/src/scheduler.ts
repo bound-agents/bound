@@ -89,6 +89,7 @@ import {
 	carryInterruption,
 	EVICTION_ERROR,
 	findInterruption,
+	LEASE_LOST_ERROR,
 	taskWakeupAttributes,
 } from "./task-wakeup";
 import type { AgentLoopConfig } from "./types";
@@ -493,6 +494,21 @@ function parkTask(
 }
 
 /**
+ * The version a claim or start writes to the row and to its change_log entry:
+ * now, and always past the version stored here (#1076). Peers store the entry's
+ * version, so the row must carry the same one. A heartbeat refresh is stamped
+ * just past the stored version (#1032); from a version older than the peers'
+ * copy, every refresh would lose there and a backfill would pull the peer's
+ * older state over the live run.
+ */
+function nextTaskVersion(db: AppContext["db"], taskId: string): string {
+	const stored = findTaskById(db, taskId)?.modified_at;
+	const previous = stored ? Date.parse(stored) : Number.NaN;
+	const now = Date.now();
+	return new Date(Number.isFinite(previous) ? Math.max(now, previous + 1) : now).toISOString();
+}
+
+/**
  * Release a firing another dispatcher already started (#432). The deterministic
  * wakeup message id for `(task.id, next_run_at)` already exists in `messages`,
  * either because a peer's wakeup triplet replicated here before this host
@@ -510,7 +526,8 @@ function parkTask(
  *    `completed` with a result naming the existing wakeup. A peer's own
  *    completion or failure write for the firing lands later and wins LWW.
  * Every write is CAS-guarded on this dispatcher's lease; a miss means a peer
- * already re-owned the row.
+ * already re-owned the row. With `interrupted`, the earlier run was this host's
+ * own and stopped on a lost lease, so the firing is recorded as a failure (#1076).
  */
 function releaseAlreadyDispatchedFiring(
 	db: AppContext["db"],
@@ -520,15 +537,29 @@ function releaseAlreadyDispatchedFiring(
 	leaseId: string,
 	wakeupMessageId: string,
 	lastUserInteractionAt: Date,
+	interrupted = false,
 ): void {
 	const context = "already dispatched";
-	logger.info("[scheduler] Firing already dispatched elsewhere; releasing claim", {
+	const message = interrupted
+		? "[scheduler] Firing was interrupted here by a lost lease; recording it and releasing claim"
+		: "[scheduler] Firing already dispatched elsewhere; releasing claim";
+	logger.info(message, {
 		taskId: task.id,
 		type: task.type,
 		nextRunAt: task.next_run_at,
 		wakeupMessageId,
+		interrupted,
 	});
-	if (task.type === "cron") {
+	// #1076: this host's own run of the firing stopped when it lost its lease.
+	// Rerunning would reuse the firing's message ids, so the firing is recorded
+	// as a failure instead of passing for one that completed.
+	const failure = interrupted
+		? {
+				error: LEASE_LOST_ERROR,
+				consecutive_failures: (task.consecutive_failures ?? 0) + 1,
+			}
+		: {};
+	if (task.type === "cron" && !interrupted) {
 		rescheduleCronTask(db, task, logger, context, siteId, leaseId);
 		return;
 	}
@@ -539,8 +570,12 @@ function releaseAlreadyDispatchedFiring(
 			task.id,
 			{ status: "running", lease_id: leaseId, deleted: 0 },
 			{
-				status: "completed",
-				result: `skipped: firing already dispatched (wakeup message ${wakeupMessageId} exists)`,
+				...(interrupted
+					? { status: "failed", ...failure }
+					: {
+							status: "completed",
+							result: `skipped: firing already dispatched (wakeup message ${wakeupMessageId} exists)`,
+						}),
 				claimed_by: null,
 				claimed_at: null,
 				lease_id: null,
@@ -552,7 +587,9 @@ function releaseAlreadyDispatchedFiring(
 	const nextRunAt =
 		task.type === "event"
 			? getEventNextRunAt(db, task, false, task.consecutive_failures ?? 0)
-			: (getHeartbeatNextRunAt(task, lastUserInteractionAt, logger) ?? task.next_run_at);
+			: task.type === "cron"
+				? (getCronNextRunAt(task, logger, context) ?? task.next_run_at)
+				: (getHeartbeatNextRunAt(task, lastUserInteractionAt, logger) ?? task.next_run_at);
 	const released = updateRowIf(
 		db,
 		"tasks",
@@ -564,6 +601,7 @@ function releaseAlreadyDispatchedFiring(
 			claimed_at: null,
 			lease_id: null,
 			next_run_at: nextRunAt,
+			...failure,
 		},
 		siteId,
 	);
@@ -1049,8 +1087,10 @@ export class Scheduler {
 	private eventDepth = 0;
 	private runningTasks = new Map<
 		string,
-		{ leaseId: string; startedAt: Date; abort: AbortController }
+		{ leaseId: string; startedAt: Date; abort: AbortController; firing?: string | null }
 	>();
+	/** Firings whose run here stopped on a lost lease, by task id (#1076). */
+	private leaseLostFirings = new Map<string, string | null>();
 	private unregisterAborter: (() => void) | null = null;
 	private intakePaused = false;
 	private heartbeatValidationActive = false;
@@ -1250,7 +1290,13 @@ export class Scheduler {
 			this.ctx.siteId,
 			{ advanceStoredVersion: true, maxLagMs: HEARTBEAT_REFRESH_MAX_LAG_MS },
 		);
-		if (!updated) this.abortRun(taskId, `Task ${taskId} no longer runs under this lease`);
+		if (!updated) {
+			const info = this.runningTasks.get(taskId);
+			if (info && !info.abort.signal.aborted) {
+				this.leaseLostFirings.set(taskId, info.firing ?? null);
+			}
+			this.abortRun(taskId, `Task ${taskId} no longer runs under this lease`);
+		}
 		return updated;
 	}
 
@@ -1806,17 +1852,18 @@ export class Scheduler {
 				// claimed → running lease CAS then works unchanged.
 				const claimedAt = new Date().toISOString();
 				const bridged = this.ctx.db.transaction(() => {
+					const version = nextTaskVersion(this.ctx.db, dueTask.id);
 					const result = this.ctx.db
 						.query(
-							"UPDATE tasks SET status = 'claimed', claimed_by = ?, claimed_at = ? WHERE id = ? AND status = 'pending'", // outbox-routed: explicit createChangeLogEntry follows the CAS UPDATE in this transaction (pending → claimed)
+							"UPDATE tasks SET status = 'claimed', claimed_by = ?, claimed_at = ?, modified_at = ? WHERE id = ? AND status = 'pending'", // outbox-routed: explicit createChangeLogEntry follows the CAS UPDATE in this transaction (pending → claimed)
 						)
-						.run(this.ctx.siteId, claimedAt, dueTask.id);
+						.run(this.ctx.siteId, claimedAt, version, dueTask.id);
 					if (result.changes > 0) {
 						return createChangeLogEntry(this.ctx.db, "tasks", dueTask.id, this.ctx.siteId, {
 							status: "claimed",
 							claimed_by: this.ctx.siteId,
 							claimed_at: claimedAt,
-							modified_at: new Date().toISOString(),
+							modified_at: version,
 						});
 					}
 					return null;
@@ -1862,10 +1909,12 @@ export class Scheduler {
 						taskId: dueTask.id,
 						durableWorkId: claimed.id,
 					});
-					updateRow(
+					// Stamped past the claim's version, so peers do not keep the claim (#1076).
+					updateRowIf(
 						this.ctx.db,
 						"tasks",
 						dueTask.id,
+						{ status: "claimed", claimed_by: this.ctx.siteId },
 						{ status: "pending", claimed_by: null, claimed_at: null },
 						this.ctx.siteId,
 					);
@@ -2055,11 +2104,13 @@ export class Scheduler {
 				this.ctx.logger.warn("[scheduler] Skipping autonomous task due to daily budget", {
 					taskId: task.id,
 				});
-				// Release the claim so it can be re-evaluated later
-				updateRow(
+				// Release the claim so it can be re-evaluated later, stamped past the
+				// claim's version so peers do not keep the claim (#1076).
+				updateRowIf(
 					this.ctx.db,
 					"tasks",
 					task.id,
+					{ status: "claimed", claimed_by: this.ctx.siteId },
 					{ status: "pending", claimed_by: null, claimed_at: null },
 					this.ctx.siteId,
 				);
@@ -2208,11 +2259,13 @@ export class Scheduler {
 
 		// Mark as running (CAS: only if still claimed by this host)
 		const txFn = this.ctx.db.transaction(() => {
+			// #1076: the row carries the version its change_log entry does, past the claim's.
+			const version = nextTaskVersion(this.ctx.db, task.id);
 			const result = this.ctx.db
 				.query(
-					"UPDATE tasks SET status = 'running', lease_id = ?, heartbeat_at = ? WHERE id = ? AND status = 'claimed' AND claimed_by = ?", // outbox-routed: explicit createChangeLogEntry follows the CAS UPDATE in this transaction (claimed → running, includes heartbeat_at)
+					"UPDATE tasks SET status = 'running', lease_id = ?, heartbeat_at = ?, modified_at = ? WHERE id = ? AND status = 'claimed' AND claimed_by = ?", // outbox-routed: explicit createChangeLogEntry follows the CAS UPDATE in this transaction (claimed → running, includes heartbeat_at)
 				)
-				.run(leaseId, now, task.id, this.ctx.siteId);
+				.run(leaseId, now, version, task.id, this.ctx.siteId);
 			if (result.changes === 0) {
 				return null;
 			}
@@ -2222,7 +2275,7 @@ export class Scheduler {
 				status: "running",
 				lease_id: leaseId,
 				heartbeat_at: now,
-				modified_at: now,
+				modified_at: version,
 			});
 		});
 
@@ -2239,6 +2292,7 @@ export class Scheduler {
 			leaseId,
 			startedAt: new Date(),
 			abort,
+			firing: task.next_run_at,
 		});
 
 		this.ctx.logger.info("[scheduler] Task starting", {
@@ -2609,6 +2663,10 @@ export class Scheduler {
 						)
 					: undefined;
 				if (existingFiringId !== undefined) {
+					const interrupted =
+						this.leaseLostFirings.has(task.id) &&
+						this.leaseLostFirings.get(task.id) === task.next_run_at;
+					this.leaseLostFirings.delete(task.id);
 					releaseAlreadyDispatchedFiring(
 						this.ctx.db,
 						task,
@@ -2617,7 +2675,16 @@ export class Scheduler {
 						leaseId,
 						existingFiringId,
 						this.lastUserInteractionAt,
+						interrupted,
 					);
+					const failures = (task.consecutive_failures ?? 0) + 1;
+					if (
+						interrupted &&
+						failures === task.alert_threshold &&
+						findTaskById(this.ctx.db, task.id)?.error === LEASE_LOST_ERROR
+					) {
+						this.triggerFailureAdvisory(task, LEASE_LOST_ERROR, failures);
+					}
 					schedulerOutcome = "already_dispatched";
 					this.runningTasks.delete(task.id);
 					return;
@@ -3297,18 +3364,19 @@ export class Scheduler {
 					const claimedAt = new Date().toISOString();
 					// CAS: only claim if still pending (prevents duplicate event execution)
 					const txFn = this.ctx.db.transaction(() => {
+						const version = nextTaskVersion(this.ctx.db, task.id);
 						const result = this.ctx.db
 							.query(
-								"UPDATE tasks SET status = 'claimed', claimed_by = ?, claimed_at = ? WHERE id = ? AND status = 'pending'", // outbox-routed: explicit createChangeLogEntry follows the CAS UPDATE in this transaction (post-eviction reclaim)
+								"UPDATE tasks SET status = 'claimed', claimed_by = ?, claimed_at = ?, modified_at = ? WHERE id = ? AND status = 'pending'", // outbox-routed: explicit createChangeLogEntry follows the CAS UPDATE in this transaction (post-eviction reclaim)
 							)
-							.run(this.ctx.siteId, claimedAt, task.id);
+							.run(this.ctx.siteId, claimedAt, version, task.id);
 						if (result.changes > 0) {
 							// Generate changelog entry for the successful claim
 							return createChangeLogEntry(this.ctx.db, "tasks", task.id, this.ctx.siteId, {
 								status: "claimed",
 								claimed_by: this.ctx.siteId,
 								claimed_at: claimedAt,
-								modified_at: new Date().toISOString(),
+								modified_at: version,
 							});
 						}
 						return null;

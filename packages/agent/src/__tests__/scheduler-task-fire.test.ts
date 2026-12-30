@@ -932,6 +932,12 @@ describe("Scheduler task_fire producer", () => {
 		const taskId = randomUUID();
 		const scheduledAt = new Date(Date.now() - 60_000).toISOString();
 		insertScheduledTask(taskId, scheduledAt);
+		// A peer whose clock runs fast wrote the row last (#1076).
+		const peerVersion = Date.now() + 10 * 60_000;
+		db.run("UPDATE tasks SET modified_at = ? WHERE id = ?", [
+			new Date(peerVersion).toISOString(),
+			taskId,
+		]);
 
 		let runs = 0;
 		// Over-budget config: a tiny daily budget plus a turn row that exceeds it.
@@ -992,12 +998,16 @@ describe("Scheduler task_fire producer", () => {
 		// Release is attempt-neutral: the claim's +1 is undone, back to 0.
 		expect(deferred?.attempt_count).toBe(0);
 		const binding = db
-			.query("SELECT status, claimed_by, claimed_at FROM tasks WHERE id = ?")
+			.query("SELECT status, claimed_by, claimed_at, modified_at FROM tasks WHERE id = ?")
 			.get(taskId) as {
 			status: string;
 			claimed_by: string | null;
 			claimed_at: string | null;
+			modified_at: string;
 		};
+		// The claim is stamped one past the peer's version, and the release past the
+		// claim. An older release would leave peers holding the claim.
+		expect(Date.parse(binding.modified_at)).toBeGreaterThan(peerVersion + 1);
 		expect(binding.status).toBe("pending");
 		expect(binding.claimed_by).toBeNull();
 		expect(binding.claimed_at).toBeNull();
