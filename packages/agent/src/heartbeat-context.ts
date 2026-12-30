@@ -268,7 +268,7 @@ function buildAdvisorySection(db: Database, lastRunAt: string | null): string {
 
 	const pendingText =
 		pending.length > 0
-			? `Pending (${pending.length}): ${pending.map((a) => a.title).join(", ")}`
+			? `Pending (${pending.length}): ${pending.map((a) => toOneLine(a.title)).join(", ")}`
 			: "Pending (0): None";
 
 	// Status changes since last run
@@ -281,7 +281,9 @@ function buildAdvisorySection(db: Database, lastRunAt: string | null): string {
 			.all(lastRunAt) as AdvisoryRow[];
 
 		if (changes.length > 0) {
-			changesText = changes.map((a) => `- ${a.title}: ${a.status}`).join("\n");
+			changesText = changes
+				.map((a) => `- ${toOneLine(a.title)}: ${toOneLine(a.status)}`)
+				.join("\n");
 		} else {
 			changesText = "No changes since last check.";
 		}
@@ -320,13 +322,14 @@ function buildTaskSection(db: Database, lastRunAt: string | null): string {
 			let name: string;
 			try {
 				const spec = JSON.parse(t.trigger_spec);
-				name = spec.type ?? t.trigger_spec;
+				name = String(spec.type ?? t.trigger_spec);
 			} catch (_error) {
 				// Malformed trigger_spec JSON — use raw string
 				name = t.trigger_spec;
 			}
-			const errorSnippet = t.error ? ` - Error: ${t.error.slice(0, 150)}` : "";
-			return `- [${t.status}] ${name} (${t.last_run_at})${errorSnippet}`;
+			// #898: stored strings stay on their line, so none can start a row or heading.
+			const errorSnippet = t.error ? ` - Error: ${toOneLine(t.error.slice(0, 150))}` : "";
+			return `- [${toOneLine(t.status)}] ${toOneLine(name)} (${toOneLine(t.last_run_at)})${errorSnippet}`;
 		})
 		.join("\n");
 }

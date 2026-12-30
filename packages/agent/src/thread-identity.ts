@@ -18,7 +18,7 @@ export function describeThreadAgent(
 	if (ownerAgentId === readerAgentId) return OWN_THREAD_LABEL;
 	if (ownerAgentId === null) return "main agent";
 	const name = findAgentById(db, ownerAgentId)?.name;
-	return name ? `aux agent ${name}` : "aux agent";
+	return name ? `aux agent ${toOneLine(name)}` : "aux agent";
 }
 
 /** A title as one line: line breaks and control characters become spaces. */

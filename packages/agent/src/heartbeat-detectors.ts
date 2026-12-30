@@ -4,7 +4,7 @@
  */
 
 import type { Database } from "bun:sqlite";
-import { describeThreadAgent, threadAgentId } from "./thread-identity";
+import { describeThreadAgent, threadAgentId, toOneLine } from "./thread-identity";
 
 /** Minutes before now, as an ISO 8601 string for SQL parameter binding. */
 function minutesAgoISO(minutes: number): string {
@@ -46,7 +46,7 @@ function detectLongRunningTasks(db: Database): DetectorResult {
 	const lines = tasks.map((t) => {
 		const elapsedMs = now - new Date(t.claimed_at).getTime();
 		const elapsedMin = Math.round(elapsedMs / 60000);
-		return `- ${t.type} task ${t.id}: running ${elapsedMin}min — ${t.payload_snippet}`;
+		return `- ${toOneLine(t.type)} task ${toOneLine(t.id)}: running ${elapsedMin}min — ${toOneLine(t.payload_snippet ?? "")}`;
 	});
 
 	return { heading: "Long-running tasks", body: lines.join("\n") };
@@ -78,7 +78,7 @@ function detectCostSpikes(db: Database, selfTaskId?: string): DetectorResult {
 
 	const lines = filtered.map(
 		(r) =>
-			`- Task ${r.task_id}: ${r.turns} turns, ${r.tokens_in.toLocaleString()} tokens in, ${r.tokens_out.toLocaleString()} tokens out (30min window)`,
+			`- Task ${toOneLine(String(r.task_id))}: ${r.turns} turns, ${r.tokens_in.toLocaleString()} tokens in, ${r.tokens_out.toLocaleString()} tokens out (30min window)`,
 	);
 
 	return { heading: "Cost spikes", body: lines.join("\n") };
@@ -112,7 +112,7 @@ function detectUnsurfacedTasks(db: Database): DetectorResult {
 
 	const lines = tasks.map(
 		(t) =>
-			`- ${t.type} task ${t.id} (thread ${t.thread_id}) completed ${t.last_run_at}: ${t.payload_snippet}`,
+			`- ${toOneLine(t.type)} task ${toOneLine(t.id)} (thread ${toOneLine(String(t.thread_id))}) completed ${toOneLine(t.last_run_at)}: ${toOneLine(t.payload_snippet ?? "")}`,
 	);
 
 	return { heading: "Unsurfaced completions", body: lines.join("\n") };
@@ -164,8 +164,8 @@ function detectUnansweredThreads(db: Database): DetectorResult {
 	const lines = verified.map((t) => {
 		const agentId = threadAgentId(db, t.thread_id);
 		return agentId === null
-			? `- Thread ${t.thread_id}: last user message ${t.last_user}, no assistant reply`
-			: `- Thread ${t.thread_id} (${describeThreadAgent(db, agentId, null)}): last incoming message ${t.last_user}, no reply`;
+			? `- Thread ${toOneLine(t.thread_id)}: last user message ${toOneLine(t.last_user)}, no assistant reply`
+			: `- Thread ${toOneLine(t.thread_id)} (${describeThreadAgent(db, agentId, null)}): last incoming message ${toOneLine(t.last_user)}, no reply`;
 	});
 
 	return { heading: "Unanswered user threads", body: lines.join("\n") };
@@ -193,7 +193,7 @@ function detectMemoryPressure(db: Database): DetectorResult {
 
 	if (!overThreshold) return { heading: "Memory pressure", body: null };
 
-	const parts = rows.map((r) => `${r.tier}=${r.n}`).join(", ");
+	const parts = rows.map((r) => `${toOneLine(String(r.tier))}=${r.n}`).join(", ");
 	return { heading: "Memory pressure", body: `${total} total (${parts}) — over threshold` };
 }
 
