@@ -10,6 +10,7 @@ import {
 	applyMetricsSchema,
 	applySchema,
 	deadLetterExpiredDurableWork,
+	getChangeLogHlcAtOffset,
 	INTAKE_AWAITING_SYNC_LAST_ERROR,
 	insertDurableWork,
 	insertRow,
@@ -27,7 +28,7 @@ import {
 	registerConnectorEventDelivery,
 } from "@bound/platforms";
 import { BOUND_NAMESPACE, deterministicUUID, TypedEventEmitter } from "@bound/shared";
-import { decodeFrame, WsMessageType, WsTransport } from "@bound/sync";
+import { decodeFrame, updatePeerCursor, WsMessageType, WsTransport } from "@bound/sync";
 import { VirtualTimeScheduler } from "rxjs";
 import { RelayProcessor } from "../relay-processor";
 import { routeRelayRequest } from "../relay-router";
@@ -747,6 +748,11 @@ describe("a relayed platform message keeps its turn in edge cases (#1001)", () =
 			);
 			const [leaderTransport, hubTransport] = transports as [WsTransport, WsTransport];
 			for (const transport of transports) transport.start();
+			// Both hosts start with the same rows, so the hub already has the leader's.
+			// Otherwise the first live push would send them too (#888).
+			const synced = getChangeLogHlcAtOffset(leader.db, 0);
+			if (!synced) throw new Error("the leader has no change log");
+			updatePeerCursor(leader.db, HUB, { last_sent: synced, last_confirmed: synced });
 			leaderTransport.addPeer(HUB, (frame) => sent.push(frame) > 0, KEY);
 			hubTransport.addPeer(LEADER, () => true, KEY);
 			// Virtual time never advances, so no poll or 60 s pass can start the turn.
