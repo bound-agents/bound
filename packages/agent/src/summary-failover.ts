@@ -9,6 +9,7 @@ import {
 } from "./model-resolution";
 import { type EligibleHost, relayHostRouteKey } from "./relay-router";
 import {
+	consumedRelayRouteKeys,
 	getRelayAttemptInfo,
 	getRelayRouteOutcomes,
 	type RelayMetadataRef,
@@ -152,8 +153,7 @@ export function createSummaryFailoverBackend(
 					const attempt = getRelayAttemptInfo(error);
 					recordRemoteRouteOutcomes(request, getRelayRouteOutcomes(error, hosts));
 					if (delivered || attempt?.delivered) throw error;
-					for (const key of attempt?.attemptedRouteKeys ?? hosts.map(relayHostRouteKey))
-						consumed.add(key);
+					for (const key of consumedRelayRouteKeys(error, hosts)) consumed.add(key);
 					const next = nextRoute(error);
 					if (next.kind === "local") {
 						deps.logger.warn("[agent-loop] Summary relay failed pre-output; serving locally", {

@@ -95,6 +95,15 @@ export interface RelayStreamOptions {
 	 */
 	lateTraceDrainMs?: number;
 	/**
+	 * How long to keep retrying the last candidate host while it restarts (#1075):
+	 * it answered `executor shutting down` before any output, so the same request
+	 * can run once the new daemon is up. Another candidate host is always tried
+	 * first.
+	 */
+	hostRestartWaitMs?: number;
+	/** Delay between retries while {@link hostRestartWaitMs} runs. */
+	hostRestartRetryMs?: number;
+	/**
 	 * Called before each host is contacted; returns the payload to send it. Lets
 	 * the caller drop message text that was edited while an earlier host ran.
 	 */
@@ -216,6 +225,13 @@ const MODEL_NOT_AVAILABLE_PREFIX = "Model not available on this host";
  * classification and auto-parking see them on the error channel unchanged.
  */
 const hostFailoverErrors = new WeakSet<Error>();
+/** Remote `executor shutting down`: the host is draining or stopping for a restart. */
+const hostRestartErrors = new WeakSet<Error>();
+/** Remote `Model not available on this host`. */
+const modelMissingErrors = new WeakSet<Error>();
+
+const HOST_RESTART_WAIT_MS = 180_000;
+const HOST_RESTART_RETRY_MS = 2_000;
 
 function isHostScopedRemoteError(payload: {
 	error: string;
@@ -273,6 +289,11 @@ export interface RelayRouteOutcome {
 	resetsAt?: number;
 	/** Whether this attempt delivered a model chunk downstream before failing. */
 	delivered: boolean;
+	/**
+	 * The host was restarting (#1075): it refused while draining, or had no model
+	 * yet right after the restart. Says nothing about the route's own health.
+	 */
+	hostRestarting?: boolean;
 }
 
 /**
@@ -349,6 +370,26 @@ export function getRelayRouteOutcomes(
 }
 
 /**
+ * The routes a failed relay stream used up, for the caller to exclude when it
+ * resolves again. A route refused only because its host was restarting (#1075) is
+ * not used up: a later candidate waited out the restart, so the route may serve
+ * now. When the stream ended on such a refusal the wait itself ran out, and every
+ * attempted route counts, so each new resolution excludes at least one more route.
+ */
+export function consumedRelayRouteKeys(
+	err: unknown,
+	hosts: ReadonlyArray<Pick<EligibleHost, "routeId" | "site_id" | "host_name">>,
+): string[] {
+	const info = getRelayAttemptInfo(err);
+	const attempted = info?.attemptedRouteKeys ?? hosts.map(relayHostRouteKey);
+	const outcomes = info?.outcomes ?? [];
+	if (outcomes.at(-1)?.hostRestarting) return attempted;
+	const failed = new Set(outcomes.filter((o) => !o.hostRestarting).map((o) => o.routeKey));
+	const restarting = new Set(outcomes.filter((o) => o.hostRestarting).map((o) => o.routeKey));
+	return attempted.filter((key) => failed.has(key) || !restarting.has(key));
+}
+
+/**
  * Record each failed relay attempt against this host's health for that remote
  * route, with the attempt's own error class and provider reset (#684, #720).
  * An attempt that delivered output and a request-scoped 413 are not route
@@ -360,6 +401,7 @@ export function recordRemoteRouteOutcomes(
 ): void {
 	for (const outcome of outcomes) {
 		if (outcome.delivered || outcome.errorKind === "payload_too_large") continue;
+		if (outcome.hostRestarting) continue;
 		if (outcome.error instanceof LLMRefusalError) continue;
 		request.recordRouteFailure(outcome.routeKey, {
 			errorKind: outcome.errorKind,
@@ -515,6 +557,10 @@ function createStreamReducer(
 					isHostScopedRemoteError(errResult.value)
 				) {
 					hostFailoverErrors.add(next.error);
+					if (errResult.value.error === EXECUTOR_SHUTDOWN_ERROR) hostRestartErrors.add(next.error);
+					if (errResult.value.error.startsWith(MODEL_NOT_AVAILABLE_PREFIX)) {
+						modelMissingErrors.add(next.error);
+					}
 				}
 			}
 			return next;
@@ -660,6 +706,9 @@ export function createRelayStream$(
 	const pollIntervalMs = options?.pollIntervalMs ?? POLL_INTERVAL_MS;
 	const perHostTimeoutMs = options?.perHostTimeoutMs ?? 300_000;
 	const firstTokenTimeoutMs = options?.firstTokenTimeoutMs ?? 60_000;
+	const hostRestartWaitMs = options?.hostRestartWaitMs ?? HOST_RESTART_WAIT_MS;
+	const hostRestartRetryMs = options?.hostRestartRetryMs ?? HOST_RESTART_RETRY_MS;
+	const clock = () => (options?.scheduler ?? asyncScheduler).now();
 
 	/**
 	 * One attempt against one host. Dispatch happens on subscribe (the caller
@@ -892,6 +941,8 @@ export function createRelayStream$(
 		const outcomes: RelayRouteOutcome[] = [];
 		const timeouts: Array<{ siteId: string; streamId: string }> = [];
 		let anyDelivered = false;
+		// Set when the last candidate host first answered that it is restarting.
+		let restartWaitStartedAt: number | null = null;
 		if (relayMetadataRef) {
 			delete relayMetadataRef.routeKey;
 			delete relayMetadataRef.routeId;
@@ -918,7 +969,7 @@ export function createRelayStream$(
 		const refreshPayload = options?.refreshPayload;
 		const failover$ = eligibleHosts.reduceRight<Observable<StreamChunk>>(
 			(next$, host, hostIndex) => {
-				const attempt$ = (hostPayload: InferenceRequestPayload) => {
+				const attempt$ = (hostPayload: InferenceRequestPayload): Observable<StreamChunk> => {
 					const streamId = randomUUID();
 					const routeKey = relayHostRouteKey(host);
 					const attempt = { delivered: false, receivedActivity: false };
@@ -973,7 +1024,23 @@ export function createRelayStream$(
 								timeouts.push({ siteId: host.site_id, streamId });
 								return next$;
 							}
-							recordOutcome(outcome(err));
+							// A host restarting for an upgrade (#1075): another host serves the
+							// request now; with none left, the request is sent again, refreshed, until
+							// the new daemon is up. Right after the restart its model list may
+							// still be loading, so `Model not available` keeps the wait going.
+							const hostRestarting =
+								!attempt.delivered &&
+								err instanceof Error &&
+								(hostRestartErrors.has(err) ||
+									(restartWaitStartedAt !== null && modelMissingErrors.has(err)));
+							if (hostRestarting && !nextHostAvailable) {
+								restartWaitStartedAt ??= clock();
+								if (clock() - restartWaitStartedAt < hostRestartWaitMs) {
+									deps.logger.info("RELAY_STREAM: host restarting, retrying", correlation);
+									return timer(hostRestartRetryMs, options?.scheduler).pipe(mergeMap(() => send$));
+								}
+							}
+							recordOutcome({ ...outcome(err), ...(hostRestarting ? { hostRestarting } : {}) });
 							if (!isRelayHostFailoverError(err) || attempt.delivered || !nextHostAvailable) {
 								throw err;
 							}
@@ -982,10 +1049,13 @@ export function createRelayStream$(
 						}),
 					);
 				};
-				// A failed refresh is a local fault, so it is never this route's outcome.
-				return defer(() =>
+				// Every send refreshes first, resends during a restart wait included, so text
+				// redacted while waiting is not sent. A failed refresh is a local fault, so it
+				// is never this route's outcome.
+				const send$: Observable<StreamChunk> = defer(() =>
 					refreshPayload ? from(refreshPayload()).pipe(mergeMap(attempt$)) : attempt$(payload),
 				);
+				return send$;
 			},
 			exhausted$,
 		);

@@ -5,6 +5,7 @@ import {
 	acknowledgeDurableWork,
 	acknowledgeToolResultForCall,
 	claimAndConsumeDurableWorkByIds,
+	claimDurableWorkByIds,
 	claimLocalDurableWork,
 	claimLocalDurableWorkOutsideKinds,
 	claimPending,
@@ -35,6 +36,7 @@ import {
 	isMcpToolDisabled,
 	LOCAL_WORK_TARGET,
 	listIntakeHostCandidates,
+	listPendingDurableWorkForTarget,
 	listProcessingDurableWorkByKinds,
 	parkIntakeAwaitingSync,
 	readDurablePartsByStreamId,
@@ -94,6 +96,7 @@ import type {
 } from "@bound/shared";
 import {
 	clientToolPayloadSchema,
+	compareSemver,
 	createScopedTraceCollector,
 	credentialMutatePayloadSchema,
 	credentialRefreshPayloadSchema,
@@ -193,6 +196,27 @@ const EXECUTOR_SHUTDOWN_ERROR = "executor shutting down";
  * caller yet, and ends the turn rather than replaying output when some did.
  */
 const EXECUTOR_RESTARTED_ERROR = "executor restarted before inference completed";
+
+/**
+ * First release whose callers keep resending a request while the last
+ * candidate host restarts (#1075). A draining host answers such a caller's
+ * pending `inference` row with {@link EXECUTOR_SHUTDOWN_ERROR} at once; an
+ * older or unknown caller would fail its turn on that answer, so its row stays
+ * held for the respawned daemon instead.
+ */
+const RELAY_RESTART_WAIT_MIN_VERSION = "0.0.377";
+
+/** How long an executor waits for a still-loading model list before `Model not available`. */
+const MODEL_LINEUP_WAIT_MS = 30_000;
+const MODEL_LINEUP_POLL_MS = 100;
+
+/** Whether the caller at `siteId` advertises a release that waits out a host restart. */
+function callerWaitsForRestart(db: Database, siteId: string | null): boolean {
+	if (!siteId) return false;
+	const version = findHostNameAndVersionById(db, siteId)?.version;
+	const order = version ? compareSemver(version, RELAY_RESTART_WAIT_MIN_VERSION) : null;
+	return order !== null && order >= 0;
+}
 
 /** Durable request row whose acknowledgement a launched inference stream owns. */
 interface InferenceClaimOwner {
@@ -505,6 +529,10 @@ export class RelayProcessor {
 	private activeInferenceStreams = new Map<string, AbortController>();
 	/** Graceful-restart drain (#530): skip claiming peer-addressed rows. */
 	private remoteClaimsPaused = false;
+	/** Peer `inference` rows left pending for the respawned daemon while draining. */
+	private readonly drainHeldIds = new Set<string>();
+	/** Set by `stop()`; ends waits that would otherwise outlive the processor. */
+	private stopped = false;
 	// Multipart request ids already launched here, so a redelivered part does not
 	// re-assemble. Each id lives until its request's expires_at: past that, the
 	// expiry check drops any redelivered part before it reaches the handler.
@@ -899,6 +927,7 @@ export class RelayProcessor {
 		return {
 			stop: () => {
 				sub.unsubscribe();
+				this.stopped = true;
 				// Abort any in-flight inference stream so its heartbeat timer and
 				// flush loop unwind through their `finally` (clearInterval +
 				// activeInferenceStreams.delete) instead of continuing to write
@@ -944,6 +973,16 @@ export class RelayProcessor {
 			// this host is serving, and loopback rows keep flowing because this host's
 			// own in-flight turns depend on them to finish.
 			const holdRemote = this.remoteClaimsPaused && registration.kind !== "cancel";
+			// A caller new enough to wait for the restart is answered now instead (#1075):
+			// it tries another host, or resends until the new daemon is up.
+			const refusable =
+				holdRemote && registration.kind === "inference" && this.siteId !== LOCAL_WORK_TARGET
+					? this.claimDrainRefusableInference()
+					: null;
+			if (refusable) {
+				this.refuseDrainingInference(refusable);
+				continue;
+			}
 			const claimed =
 				(holdRemote
 					? null
@@ -1476,6 +1515,90 @@ export class RelayProcessor {
 	private inferenceClaimOwner(id: string): InferenceClaimOwner | null {
 		const token = this.inflightInferenceClaimTokens.get(id);
 		return token ? { id, token } : null;
+	}
+
+	/**
+	 * While draining (#1075), claim the oldest pending peer `inference` row whose
+	 * caller waits out a restart. A row from an older or unknown caller is left
+	 * pending for the respawned daemon and remembered, so later ticks skip it
+	 * without looking it up again.
+	 */
+	private claimDrainRefusableInference(): DurableWorkRow | null {
+		for (const row of listPendingDurableWorkForTarget(
+			this.db,
+			this.siteId,
+			"inference",
+			this.drainHeldIds,
+		)) {
+			if (!callerWaitsForRestart(this.db, row.source_site)) {
+				this.drainHeldIds.add(row.id);
+				continue;
+			}
+			const [claimed] = claimDurableWorkByIds(this.db, [row.id], this.siteId);
+			if (claimed) return claimed;
+		}
+		return null;
+	}
+
+	/** Answer a claimed request with the retriable shutdown error and retire it. */
+	private refuseDrainingInference(row: DurableWorkRow): void {
+		const token = row.claim_token ?? "";
+		const sourceSite = row.source_site;
+		try {
+			if (!sourceSite) {
+				deadLetterClaimedDurableWork(
+					this.db,
+					row.id,
+					token,
+					`durable ${row.kind} row missing source_site; response cannot be addressed`,
+				);
+				return;
+			}
+			const errorResponse: ErrorPayload = { error: EXECUTOR_SHUTDOWN_ERROR, retriable: true };
+			const response = this.db
+				.transaction(() => {
+					const written = this.writeResponse(
+						{
+							id: row.id,
+							source_site_id: sourceSite,
+							kind: "inference",
+							ref_id: row.ref_id,
+							stream_id: row.stream_id,
+							idempotency_key: row.idempotency_key,
+							payload: row.payload,
+							expires_at: row.expires_at ?? row.created_at,
+							received_at: row.received_at ?? row.created_at,
+							processed: 0,
+							trace_context: row.trace_context,
+						},
+						"error",
+						JSON.stringify(errorResponse),
+					);
+					if (!acknowledgeDurableWork(this.db, row.id, token)) {
+						throw new Error("Draining inference claim is no longer live");
+					}
+					return written;
+				})
+				.immediate();
+			if (response) emitDurableWorkWritten([response]);
+			this.logger.info("[relay] Refused inference while draining for a restart", {
+				durableWorkId: row.id,
+				streamId: row.stream_id,
+				sourceSiteId: sourceSite,
+			});
+		} catch (error) {
+			if (error instanceof RelayResponseRoutingError) {
+				deadLetterClaimedDurableWork(this.db, row.id, token, String(error));
+				return;
+			}
+			// Leave the request for the respawned daemon rather than losing it.
+			releaseDurableWorkClaim(this.db, row.id, token);
+			this.drainHeldIds.add(row.id);
+			this.logger.warn("[relay] Could not refuse inference while draining; holding it", {
+				durableWorkId: row.id,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 
 	/**
@@ -3688,24 +3811,64 @@ export class RelayProcessor {
 		const wantsDecision = payload.decision !== undefined;
 		const isDecisionBackend = (id: string) =>
 			isDecisionModality(router.getEffectiveCapabilities(id));
-		let resolvedModelId: string | undefined;
-		if (payload.route_id !== undefined) {
-			// The requester already selected this route. A stale advertisement must
-			// not silently send the request to a different backend under the alias.
-			resolvedModelId = router
-				.listAllBackendIds()
-				.find((id) => router.getRouteId(id) === payload.route_id && !router.isNotReady(id));
-		} else if (router.tryGetBackend(payload.model)) {
-			// Legacy literal IDs are explicit too; never reinterpret a mismatch as
-			// permission to use a modality-compatible sibling.
-			if (!router.isNotReady(payload.model)) resolvedModelId = payload.model;
-		} else {
+		const resolveModelId = (): string | undefined => {
+			if (payload.route_id !== undefined) {
+				// The requester already selected this route. A stale advertisement must
+				// not silently send the request to a different backend under the alias.
+				return router
+					.listAllBackendIds()
+					.find((id) => router.getRouteId(id) === payload.route_id && !router.isNotReady(id));
+			}
+			if (router.tryGetBackend(payload.model)) {
+				// Legacy literal IDs are explicit too; never reinterpret a mismatch as
+				// permission to use a modality-compatible sibling.
+				return router.isNotReady(payload.model) ? undefined : payload.model;
+			}
 			// Legacy logical hints have no selected route. Filter before ranking;
 			// prefer a healthy compatible route, then preserve lexical tie-breaking.
 			const matches = router.listLocalBackendIdsForHint(payload.model);
 			const compatible = matches.filter((id) => isDecisionBackend(id) === wantsDecision);
-			resolvedModelId =
-				compatible.find((id) => !router.isRateLimited(id)) ?? compatible[0] ?? matches[0];
+			return compatible.find((id) => !router.isRateLimited(id)) ?? compatible[0] ?? matches[0];
+		};
+		let resolvedModelId = resolveModelId();
+		// Right after a restart the model list may still be loading (#1075): wait a
+		// bounded time for it rather than answering `Model not available`. This runs
+		// on the detached stream, so other requests keep flowing meanwhile.
+		if (resolvedModelId === undefined && router.listPendingLineupIds().length > 0) {
+			const deadline = Date.now() + MODEL_LINEUP_WAIT_MS;
+			while (
+				resolvedModelId === undefined &&
+				router.listPendingLineupIds().length > 0 &&
+				Date.now() < deadline &&
+				!this.stopped
+			) {
+				await Bun.sleep(MODEL_LINEUP_POLL_MS);
+				if (
+					this.pendingCancels.has(entry.id) ||
+					hasDurableCancelForRequest(this.db, entry.id, this.siteId)
+				) {
+					this.pendingCancels.delete(entry.id);
+					this.logger.info("[relay] Inference request cancelled while the model list loaded", {
+						streamId,
+						requestId: entry.id,
+					});
+					this.writeResponse(
+						entry,
+						"error",
+						JSON.stringify({ error: "cancelled by requester", retriable: false }),
+					);
+					return;
+				}
+				resolvedModelId = resolveModelId();
+			}
+			if (resolvedModelId === undefined && this.stopped) {
+				this.writeResponse(
+					entry,
+					"error",
+					JSON.stringify({ error: EXECUTOR_SHUTDOWN_ERROR, retriable: true }),
+				);
+				return;
+			}
 		}
 		const backend = resolvedModelId === undefined ? null : router.tryGetBackend(resolvedModelId);
 		if (resolvedModelId === undefined || !backend) {

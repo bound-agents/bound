@@ -109,6 +109,8 @@ describe("two hosts that extract one thread before syncing (#1074)", () => {
 		expect(
 			(await extractSummaryAndMemories(a, "t1", fakeLLM("summary A", ["a0", "a1", "a2"]), "A")).ok,
 		).toBe(true);
+		// Writes in the same millisecond tie, and each host then keeps its own text.
+		await Bun.sleep(5);
 		expect(
 			(await extractSummaryAndMemories(b, "t1", fakeLLM("summary B", ["b0", "b1", "b2"]), "B")).ok,
 		).toBe(true);

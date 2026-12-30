@@ -71,6 +71,23 @@ export function listDurableWorkForInspection(
 	);
 }
 
+/** Pending request rows of `kind` addressed to `targetSiteId`, oldest first, skipping `skipIds`. */
+export function listPendingDurableWorkForTarget(
+	db: Database,
+	targetSiteId: string,
+	kind: string,
+	skipIds: ReadonlySet<string>,
+): DurableWorkRow[] {
+	return getAll(
+		db,
+		fullDurableWorkRows()
+			.where("target_site_id", "=", targetSiteId)
+			.where("kind", "=", kind)
+			.where("claim_state", "=", "pending")
+			.orderBy("created_at", "asc"),
+	).filter((row) => !skipIds.has(row.id));
+}
+
 export function getDurableWork(db: Database, id: string): DurableWorkRow | null {
 	return getOne(db, fullDurableWorkRows().where("id", "=", id));
 }

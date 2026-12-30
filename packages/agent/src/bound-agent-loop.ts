@@ -163,6 +163,7 @@ import {
 } from "./relay-client-reconcile";
 import { type EligibleHost, resolveTopologyRole, routeRelayRequest } from "./relay-router";
 import {
+	consumedRelayRouteKeys,
 	createRelayStream$,
 	getRelayAttemptInfo,
 	getRelayRouteOutcomes,
@@ -1626,7 +1627,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			// and local routes stay in the walk. Each consumed route enters the chain
 			// with its OWN cause (#684), never the stream's final error.
 			const attempt = getRelayAttemptInfo(error);
-			const consumed = attempt?.attemptedRouteKeys ?? resolution.hosts.map(relayHostRouteKey);
+			const consumed = consumedRelayRouteKeys(error, resolution.hosts);
 			const outcomes = getRelayRouteOutcomes(error, resolution.hosts);
 			for (const key of consumed) this.failedRouteIds.add(key);
 			for (const outcome of outcomes) {

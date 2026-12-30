@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
+	consumedRelayRouteKeys,
 	createRelayInferenceStream,
 	getRelayAttemptInfo,
 	openRouteRequest,
@@ -334,6 +335,8 @@ export function createResponsesRoutes(
 			const recordRelayFailures = (outcomes: NonNullable<RelayMetadataRef["failedAttempts"]>) => {
 				for (const outcome of outcomes) {
 					if (outcome.delivered || outcome.errorKind === "payload_too_large") continue;
+					// A restarting host says nothing about the route's health (#1075).
+					if (outcome.hostRestarting) continue;
 					recordFailure(outcome.routeKey, outcome, outcome.error);
 				}
 			};
@@ -393,8 +396,9 @@ export function createResponsesRoutes(
 			const keys =
 				failed.kind === "local"
 					? [failed.modelId]
-					: (getRelayAttemptInfo(error)?.attemptedRouteKeys ??
-						failed.hosts.slice(0, 1).map(relayHostRouteKey));
+					: getRelayAttemptInfo(error)
+						? consumedRelayRouteKeys(error, failed.hosts)
+						: failed.hosts.slice(0, 1).map(relayHostRouteKey);
 			for (const key of keys) {
 				failedRouteIds.add(key);
 				const routeId = failed.kind === "local" ? modelRouter.getRouteId(key) : null;

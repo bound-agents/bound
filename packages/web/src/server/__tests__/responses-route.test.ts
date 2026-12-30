@@ -776,6 +776,65 @@ describe("POST /v1/responses — route that cannot serve the model (#651)", () =
 			});
 			expect((await next).status).toBe(200);
 		});
+
+		it("returns to a route refused only because its host was restarting (#1075)", async () => {
+			const WORKING = "peer-a:a-working:m1";
+			const REFUSING = "peer-a:b-refusing:m1";
+			const now = new Date().toISOString();
+			db.run(
+				"INSERT INTO hosts (site_id, host_name, models, deleted, online_at, modified_at, work_spool_capable) VALUES (?, ?, ?, 0, ?, ?, 1)",
+				[
+					"peer-a",
+					"peer-a.local",
+					JSON.stringify(
+						[WORKING, REFUSING].map((route_id) => ({
+							id: "m1",
+							route_id,
+							logical_model: "m1",
+							capabilities: CAPS,
+						})),
+					),
+					now,
+					now,
+				],
+			);
+			const router = routerWith("other", new StubBackend(() => chunkStream([doneChunk()])));
+			const pending = post(createResponsesRoutes(db, router, bus, SITE_ID));
+			const answer = async (index: number, kind: "error" | "stream_end", payload: unknown) => {
+				const request = (await waitForRequests(index + 1))[index];
+				reply(request.stream_id, "peer-a", kind, payload);
+			};
+			const restarting = { error: "executor shutting down", retriable: true };
+			await answer(0, "error", restarting);
+			await answer(1, "error", restarting);
+			// The host is back: the route that was waited on refuses for its own reason.
+			await answer(2, "error", {
+				error: retentionError().message,
+				retriable: false,
+				provider: "bedrock",
+				status_code: 400,
+			});
+			await answer(3, "stream_end", {
+				seq: 0,
+				chunks: [{ type: "text", content: "served after restart" }, doneChunk()],
+			});
+
+			const res = await pending;
+			expect(res.status).toBe(200);
+			expect(await res.text()).toContain("served after restart");
+			const routes = db
+				.query<{ payload: string }, []>(
+					"SELECT payload FROM durable_work WHERE kind = 'inference' ORDER BY rowid",
+				)
+				.all()
+				.map((row) => JSON.parse(row.payload).route_id);
+			expect(routes).toEqual([WORKING, REFUSING, REFUSING, WORKING]);
+			expect(router.getRouteHealthState(WORKING).status).toBe("healthy");
+			expect(router.getRouteHealthState(REFUSING)).toMatchObject({
+				status: "backoff",
+				consecutive_failures: 1,
+			});
+		}, 20_000);
 	});
 });
 
