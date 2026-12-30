@@ -790,9 +790,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		const fixedCacheIdx = this.currentFixedCacheIdx;
 		const fresh = await this.reassembleFrame(frame);
 		this.currentFixedCacheIdx = fixedCacheIdx;
+		// The tail goes last: a developer message followed by history is emitted
+		// where it sits (#1066), and tool rounds were appended after the old one.
 		if (this.currentTail) {
-			if (tailAt >= 0) messages[tailAt] = this.currentTail;
-			else messages.push(this.currentTail);
+			if (tailAt >= 0) messages.splice(tailAt, 1);
+			messages.push(this.currentTail);
 		}
 		Object.assign(frame, fresh, { messages, assembled: { ...fresh.assembled, messages } });
 	}

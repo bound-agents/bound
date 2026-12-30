@@ -512,9 +512,9 @@ export function toModelMessages(
 		}
 	}
 
-	// Developer content accumulated since the last user message. Flushed by
-	// prepending into the next user message; any remainder is appended onto
-	// the last emitted user message after the loop.
+	// Developer content not yet emitted. A following user message absorbs it;
+	// a following assistant or tool call settles it in place (#1066); any
+	// trailing remainder is handled after the loop.
 	const pendingDev: string[] = [];
 	// Per-call budget tracker for OpenAI message-level breakpoints — see
 	// MAX_OPENAI_MESSAGE_BREAKPOINTS.
@@ -650,6 +650,24 @@ export function toModelMessages(
 		// (preempting it would emit two consecutive user messages).
 		if (pendingDev.length > 0 && pendingDevStartedAtEmptyResult && msg.role !== "user") {
 			result.push({ role: "user", content: wrapDev(pendingDev) });
+			pendingDev.length = 0;
+			pendingDevStartedAtEmptyResult = false;
+		}
+
+		// #1066: developer content followed by more assistant or tool history is
+		// settled — it arrived before that history, so it is emitted where it was
+		// stored. Only the trailing developer run (the varying tail, and anything
+		// that arrived after the last turn) reaches the post-loop handler. Without
+		// this, every notification since the last user message drifted past the
+		// replies it triggered and piled up at the end of each request. A
+		// tool_result keeps the batch pending so nothing lands inside a tool-result
+		// run; the next assistant or tool call flushes it. Merging onto a preceding
+		// user message avoids consecutive user messages, and renders the same bytes
+		// the trailing-run merge produced on the turn the developer was last.
+		if (pendingDev.length > 0 && msg.role !== "user" && msg.role !== "tool_result") {
+			const last = result[result.length - 1];
+			if (last?.role === "user") appendDevToUser(last, pendingDev);
+			else result.push({ role: "user", content: wrapDev(pendingDev) });
 			pendingDev.length = 0;
 			pendingDevStartedAtEmptyResult = false;
 		}

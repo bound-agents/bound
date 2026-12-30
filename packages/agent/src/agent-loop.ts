@@ -163,10 +163,9 @@ export class MainAgentLoop extends BoundAgentLoop {
 	 *
 	 * This helper rebuilds the varying volatile tail and refreshes
 	 * `lastContextDebug.{totalEstimated,sections}` to reflect the current
-	 * wire payload. The tail object is replaced in place; the bridge
-	 * tail-emits dev regardless of array position so positional
-	 * invariance is fine. Stable prefix sections (system, skill-context,
-	 * volatile-prefix, tools) are preserved unchanged.
+	 * wire payload. The tail object is moved to the end of the list, after
+	 * the tool rounds appended since it was built. Stable prefix sections
+	 * (system, skill-context, volatile-prefix, tools) are preserved unchanged.
 	 *
 	 * Called from the top of each inner-loop iteration after the first
 	 * (turnCount > 1), no-history runs included. The first iteration uses the
@@ -191,16 +190,15 @@ export class MainAgentLoop extends BoundAgentLoop {
 
 		// Replace the tail by identity, never by role or position. Other developer
 		// messages must survive: telescope markers and purge stubs at the head are
-		// cached prefix bytes, and loop-guard warnings land after the tail.
+		// cached prefix bytes, and loop-guard warnings stay where they were pushed.
+		// The tool round just appended sits after the old tail, and the bridge
+		// emits a developer message followed by history where it is (#1066), so
+		// the fresh tail moves to the end: its changing bytes stay after every
+		// cached byte, and it appears once.
 		const freshTail: LLMMessage = { role: "developer", content: freshVol.varyingContent };
-		let tailDevIdx = this.currentTail ? llmMessages.indexOf(this.currentTail) : -1;
-		if (tailDevIdx >= 0) {
-			llmMessages[tailDevIdx] = freshTail;
-		} else {
-			// The tail is gone from the list. Append a current one, after every
-			// cached byte, rather than guess which developer message to overwrite.
-			tailDevIdx = llmMessages.push(freshTail) - 1;
-		}
+		const oldTailIdx = this.currentTail ? llmMessages.indexOf(this.currentTail) : -1;
+		if (oldTailIdx >= 0) llmMessages.splice(oldTailIdx, 1);
+		const tailDevIdx = llmMessages.push(freshTail) - 1;
 		this.currentTail = freshTail;
 		this.frameSources = { ...this.frameSources, tail: freshVol.varyingSources };
 

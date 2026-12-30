@@ -38,6 +38,7 @@ import type { ChatParams, LLMBackend, LLMMessage, StreamChunk } from "@bound/llm
 import { ModelRouter } from "@bound/llm";
 import { countContentTokens } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
+import { toModelMessages } from "../../../llm/src/bridge/messages";
 import { MainAgentLoop } from "../agent-loop";
 import type { BoundPreparedFrame } from "../bound-agent-loop";
 
@@ -1204,5 +1205,68 @@ describe("inner-loop temporal-frame coherence", () => {
 			(m, i) => m.role === "cache" && i === calls[1].length - 2,
 		);
 		expect(iter2RollingIdx).toBeGreaterThanOrEqual(0);
+	});
+
+	// #1066: the bridge emits a developer message followed by history where it is
+	// stored, so a tail left before the new tool round would change bytes mid-history
+	// on every call and break the cached prefix.
+	it("keeps the varying tail last, once, across tool rounds", async () => {
+		seedThreadWithUserMessage(globalThreadId, "Run two commands");
+		const usage = {
+			input_tokens: 100,
+			output_tokens: 5,
+			cache_write_tokens: null,
+			cache_read_tokens: null,
+			estimated: false,
+		};
+		const title = `tail-last-${randomUUID()}`;
+		const mockBackend = new MockLLMBackend();
+		for (let i = 0; i < 2; i++) {
+			mockBackend.pushResponseWithPostHook(
+				async function* () {
+					yield { type: "tool_use_start" as const, id: `tail-${i}`, name: "bash" };
+					yield {
+						type: "tool_use_args" as const,
+						id: `tail-${i}`,
+						partial_json: JSON.stringify({ command: `echo ${i}` }),
+					};
+					yield { type: "tool_use_end" as const, id: `tail-${i}` };
+					yield { type: "done" as const, usage };
+				},
+				() => {
+					// Change the tail's bytes before each later call.
+					const at = new Date().toISOString();
+					globalDb.run(
+						"INSERT INTO advisories (id, type, status, title, detail, proposed_at, resolved_at, created_by, modified_at, deleted) VALUES (?, 'general', 'applied', ?, 'd', ?, ?, 'other-site', ?, 0)",
+						[randomUUID(), `${title}-${i}-end`, at, at, at],
+					);
+				},
+			);
+		}
+		mockBackend.pushResponse(async function* () {
+			yield { type: "text" as const, content: "Done." };
+			yield { type: "done" as const, usage };
+		});
+		await new MainAgentLoop(makeCtx(), createMockSandbox(), createMockRouter(mockBackend), {
+			threadId: globalThreadId,
+			userId: globalUserId,
+		}).run();
+
+		const later = mockBackend.getCapturedMessages().slice(1, 3);
+		expect(later).toHaveLength(2);
+		const firstUsers: string[] = [];
+		for (const [i, messages] of later.entries()) {
+			const marker = `${title}-${i}-end`;
+			const last = messages.filter((m) => m.role !== "cache").at(-1);
+			expect(last?.role).toBe("developer");
+			expect(String(last?.content)).toContain(marker);
+
+			const wire = toModelMessages(messages);
+			const holders = wire.flatMap((m, at) => (JSON.stringify(m).includes(marker) ? [at] : []));
+			expect(holders).toEqual([wire.length - 1]);
+			expect(wire.findLastIndex((m) => m.role === "tool")).toBe(wire.length - 2);
+			firstUsers.push(JSON.stringify(wire.find((m) => m.role === "user")));
+		}
+		expect(firstUsers[1]).toBe(firstUsers[0]);
 	});
 });
