@@ -40,6 +40,7 @@ import {
 	resetProcessingClientToolCalls,
 	resetProcessingDurableDispatchForThread,
 	resolveDeferredToolResult,
+	retireUnclaimableAuxToolResults,
 	TOOL_RESULT,
 	takeEarlyBackgroundResult,
 	unwrittenNotificationIds,
@@ -759,6 +760,65 @@ describe("boot recovery for client tool calls", () => {
 		enqueueMessage(db, randomUUID(), c);
 		claimPending(db, c, "host-1");
 		expect(listThreadsWithPendingDispatch(db).sort()).toEqual([a, b].sort());
+	});
+
+	describe("wakes no dispatch can claim (#1071)", () => {
+		const now = new Date().toISOString();
+		function thread(id: string, agentId: string | null) {
+			db.run(
+				"INSERT INTO threads (id, user_id, interface, host_origin, color, created_at, last_message_at, modified_at, deleted, agent_id) VALUES (?, 'u', 'aux', 'h', 0, ?, ?, ?, 0, ?)",
+				[id, now, now, now, agentId],
+			);
+		}
+		function seed(threadId: string, metadata: string | null) {
+			db.run(
+				"INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin, deleted, metadata) VALUES (?, ?, 'user', 'go', ?, ?, 'h', 0, ?)",
+				[randomUUID(), threadId, now, now, metadata],
+			);
+		}
+		const stateOfKey = (key: string) =>
+			(
+				db.query("SELECT claim_state FROM durable_work WHERE idempotency_key = ?").get(key) as {
+					claim_state: string;
+				}
+			).claim_state;
+
+		it("retires only a foreground aux thread's client-result wakes, and lists no such thread", () => {
+			thread("fg", "agent");
+			seed("fg", null);
+			thread("bg", "agent");
+			seed("bg", JSON.stringify({ background_parent: { thread_id: "main", call_id: "p" } }));
+			thread("main", null);
+			enqueueToolResult(db, "fg", "old");
+			enqueueToolResult(db, "bg", "old");
+			enqueueToolResult(db, "main", "old");
+			enqueueToolResult(db, "unsynced", "old");
+			enqueueNotification(db, "fg", { type: "note" }, "fg-note");
+
+			expect(listThreadsWithPendingDispatch(db).sort()).toEqual(["bg", "main", "unsynced"]);
+			expect(retireUnclaimableAuxToolResults(db)).toBe(1);
+			expect(stateOfKey("tool-result:fg:old")).toBe("consumed");
+			expect(stateOfKey("tool-result:bg:old")).toBe("pending");
+			expect(stateOfKey("tool-result:main:old")).toBe("pending");
+			expect(stateOfKey("tool-result:unsynced:old")).toBe("pending");
+			expect(stateOfKey("fg-note")).toBe("pending");
+			expect(retireUnclaimableAuxToolResults(db)).toBe(0);
+		});
+
+		it("reads past malformed message metadata on an aux thread", () => {
+			thread("fg", "agent");
+			seed("fg", "{not json");
+			thread("bg", "agent");
+			seed("bg", "{not json");
+			seed("bg", JSON.stringify({ background_parent: { thread_id: "main", call_id: "p" } }));
+			thread("main", null);
+			for (const id of ["fg", "bg", "main"]) enqueueToolResult(db, id, "old");
+
+			expect(listThreadsWithPendingDispatch(db).sort()).toEqual(["bg", "main"]);
+			expect(retireUnclaimableAuxToolResults(db)).toBe(1);
+			expect(stateOfKey("tool-result:fg:old")).toBe("consumed");
+			expect(stateOfKey("tool-result:bg:old")).toBe("pending");
+		});
 	});
 });
 

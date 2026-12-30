@@ -206,7 +206,11 @@ function makeDb(): Database {
 	return db;
 }
 
-async function startNode(db: Database, backend: LLMBackend, opts: { noAuxRunner?: boolean } = {}) {
+async function startNode(
+	db: Database,
+	backend: LLMBackend,
+	opts: { noAuxRunner?: boolean; logger?: typeof logger } = {},
+) {
 	const eventBus = new TypedEventEmitter();
 	const appContext = {
 		db,
@@ -228,7 +232,7 @@ async function startNode(db: Database, backend: LLMBackend, opts: { noAuxRunner?
 		},
 		optionalConfig: {},
 		eventBus,
-		logger,
+		logger: opts.logger ?? logger,
 		siteId: SITE,
 		hostName: "laptop",
 	} as unknown as AppContext;
@@ -327,6 +331,7 @@ async function startNode(db: Database, backend: LLMBackend, opts: { noAuxRunner?
 		connect,
 		answer,
 		quiet,
+		idle,
 		reports: () => reports,
 		url: () => `http://localhost:${web.port()}`,
 		backgroundTools: agentLoopFactory.backgroundTools,
@@ -1249,5 +1254,86 @@ describe("a scheduled parent whose background work finishes during its run (#955
 		const told = parentRows(node.db).filter((r) => r.content.includes("bg-lost"));
 		expect(told).toHaveLength(1);
 		expect(told[0]?.content).toContain("its output is not available");
+	}, 20_000);
+});
+
+describe("a foreground aux thread with a leftover client-result wake (#1071)", () => {
+	const FOREGROUND = "foreground-aux";
+
+	function withForegroundAux(): Database {
+		const db = makeDb();
+		const now = new Date().toISOString();
+		insertRow(
+			db,
+			"threads",
+			{
+				id: FOREGROUND,
+				user_id: deterministicUUID(BOUND_NAMESPACE, "operator"),
+				interface: "aux",
+				host_origin: "laptop",
+				color: 0,
+				title: "t",
+				created_at: now,
+				modified_at: now,
+				last_message_at: now,
+				deleted: 0,
+				agent_id: AGENT,
+				parent_thread_id: PARENT,
+			},
+			SITE,
+		);
+		// A nested loop's seed names no parent call.
+		insertRow(
+			db,
+			"messages",
+			{
+				id: "fg-seed",
+				thread_id: FOREGROUND,
+				role: "user",
+				content: "FOREGROUND-ERRAND",
+				model_id: null,
+				tool_name: null,
+				created_at: now,
+				modified_at: now,
+				host_origin: "laptop",
+				deleted: 0,
+				exit_code: null,
+				metadata: null,
+			},
+			SITE,
+		);
+		// What a build before v0.0.352 could leave for an answered aux call.
+		enqueueToolResult(db, FOREGROUND, "old-call");
+		return db;
+	}
+
+	async function boot(db: Database) {
+		const lines: string[] = [];
+		const capture = { ...logger, info: (message: string) => lines.push(message) };
+		const backend = new ScriptedBackend(false);
+		const node = await startNode(db, backend, { logger: capture });
+		// Not `quiet()`: an unclaimable row stays pending, which is the defect itself.
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		await waitFor(node.idle, "executor idle");
+		return { node, backend, lines };
+	}
+
+	const redispatched = (lines: string[]) =>
+		lines.filter((l) => l.includes("Re-dispatching") && l.includes(FOREGROUND));
+
+	it("is not re-dispatched on a second start, and no model is called", async () => {
+		const first = await boot(withForegroundAux());
+		expect(redispatched(first.lines)).toEqual([]);
+		expect(first.lines.filter((l) => l.includes("Retired unclaimable aux"))).toHaveLength(1);
+		const copy = Database.deserialize(first.node.db.serialize());
+		const second = await boot(copy);
+		expect(redispatched(second.lines)).toEqual([]);
+		expect(second.lines.filter((l) => l.includes("Retired unclaimable aux"))).toEqual([]);
+		expect(first.backend.auxTurns).toEqual([]);
+		expect(second.backend.auxTurns).toEqual([]);
+		const row = copy
+			.query("SELECT claim_state, attempt_count FROM durable_work WHERE idempotency_key = ?")
+			.get(`tool-result:${FOREGROUND}:old-call`) as { claim_state: string; attempt_count: number };
+		expect(row).toEqual({ claim_state: "consumed", attempt_count: 0 });
 	}, 20_000);
 });

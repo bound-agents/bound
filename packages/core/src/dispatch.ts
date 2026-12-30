@@ -1557,16 +1557,58 @@ export function hasPending(db: Database, threadId: string): boolean {
 	return (row.other ?? 0) > 0 || !hasPendingClientToolCalls(db, threadId);
 }
 
-/** Distinct threads holding any pending dispatch row (boot re-dispatch). */
+/**
+ * SQL condition: the dispatch row's thread is a foreground aux thread (#1071). The dispatcher
+ * never claims work on one, because the nested loop that owns it runs inside its parent's
+ * turn. A background aux, whose seed names its parent, is the dispatcher's, and a thread
+ * whose row has not synced is parked by it (#971), so neither matches.
+ */
+const ON_FOREGROUND_AUX_THREAD = `EXISTS (SELECT 1 FROM threads t
+	 WHERE t.id = json_extract(durable_work.payload, '$.thread_id') AND t.agent_id IS NOT NULL)
+ AND NOT EXISTS (SELECT 1 FROM messages m
+	 WHERE m.thread_id = json_extract(durable_work.payload, '$.thread_id')
+	   AND m.role = 'user' AND m.deleted = 0
+	   AND json_extract(CASE WHEN json_valid(m.metadata) THEN m.metadata END, '$.background_parent.call_id') IS NOT NULL)`;
+
+/**
+ * Distinct threads holding a pending dispatch row (boot re-dispatch). A foreground aux
+ * thread is left out: no dispatch claims its work, so it would be found at every start (#1071).
+ */
 export function listThreadsWithPendingDispatch(db: Database): string[] {
 	return (
 		db
 			.query(
 				`SELECT DISTINCT json_extract(payload, '$.thread_id') AS thread_id FROM durable_work
-				 WHERE ${DISPATCH_SCOPE} AND claim_state = 'pending' AND ${WAKES_THREAD}`,
+				 WHERE ${DISPATCH_SCOPE} AND claim_state = 'pending' AND ${WAKES_THREAD}
+				   AND NOT (${ON_FOREGROUND_AUX_THREAD})`,
 			)
 			.all() as Array<{ thread_id: string }>
 	).map((row) => row.thread_id);
+}
+
+/** `last_error` of a re-wake retired because nothing can ever claim it (#1071). */
+const UNCLAIMABLE_AUX_WAKE_RETIRED = "no loop takes the wake of a foreground aux thread";
+
+/**
+ * Retire pending client-result wakes of foreground aux threads at boot (#1071). Nothing
+ * claims one: the dispatcher skips the thread, and its nested loop reads each result inline
+ * from `messages` and consumes the wake itself. Builds before v0.0.352 queued a wake for
+ * every answered aux call; one the loop did not consume (an abort, a crash, or a call sent
+ * again after a restart) stayed pending. A crash between storing a result and consuming its
+ * wake leaves one too. The row holds only the call ID; the result is in `messages`. Wakes of
+ * background tools and held results are left alone. Returns how many were retired.
+ */
+export function retireUnclaimableAuxToolResults(db: Database): number {
+	return db.run(
+		`UPDATE durable_work
+		 SET claim_state = 'consumed', consumed_at = ?, last_error = ?, claim_token = NULL, claimed_at = NULL
+		 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'pending'
+		   AND json_extract(payload, '$.event_type') = '${TOOL_RESULT}'
+		   AND json_extract(json_extract(payload, '$.event_payload'), '$.background_tool') IS NULL
+		   AND json_extract(json_extract(payload, '$.event_payload'), '$.background') IS NULL
+		   AND ${ON_FOREGROUND_AUX_THREAD}`,
+		[new Date().toISOString(), UNCLAIMABLE_AUX_WAKE_RETIRED],
+	).changes;
 }
 
 /**

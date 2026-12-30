@@ -70,6 +70,7 @@ import {
 	reopenMessagesAwaitingSync,
 	resolveDeferredToolResult,
 	resolveRelayConfig,
+	retireUnclaimableAuxToolResults,
 	setAsideUnreadableMessages,
 	softDelete,
 	startThreadRun,
@@ -1707,8 +1708,31 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		});
 		wakeMessagesAwaitingSync();
 
-		// Recover: dispatch any threads that have pending entries (from crash recovery)
-		for (const thread_id of listThreadsWithPendingDispatch(appContext.db)) {
+		// #1071: a foreground aux thread's leftover client-result wakes are never claimed, so
+		// they are retired here instead of being found again at every start.
+		try {
+			const retired = retireUnclaimableAuxToolResults(appContext.db);
+			if (retired > 0) {
+				appContext.logger.info("[recovery] Retired unclaimable aux tool-result wakes", {
+					retired,
+				});
+			}
+		} catch (err) {
+			appContext.logger.warn("[recovery] Retiring unclaimable aux wakes failed", {
+				error: formatError(err),
+			});
+		}
+		// Recover: dispatch any threads that have pending entries (from crash recovery). A failed
+		// lookup must not end the rest of this setup.
+		let pendingThreads: string[] = [];
+		try {
+			pendingThreads = listThreadsWithPendingDispatch(appContext.db);
+		} catch (err) {
+			appContext.logger.error("[recovery] Listing threads with pending work failed", {
+				error: formatError(err),
+			});
+		}
+		for (const thread_id of pendingThreads) {
 			appContext.logger.info(`[recovery] Re-dispatching pending messages for thread ${thread_id}`);
 			handleThread(thread_id).catch((err) =>
 				appContext.logger.error("[recovery] Unhandled dispatch error", { error: formatError(err) }),

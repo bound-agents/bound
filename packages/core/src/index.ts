@@ -152,6 +152,7 @@ export {
 	resetProcessingClientToolCalls,
 	resetProcessingDurableDispatchForThread,
 	resolveDeferredToolResult,
+	retireUnclaimableAuxToolResults,
 	setAsideUnreadableMessages,
 	TOOL_RESULT,
 	takeEarlyBackgroundResult,
