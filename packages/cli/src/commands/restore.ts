@@ -12,6 +12,13 @@ import type { SyncedTableName } from "@bound/shared";
 import { openBoundDB } from "../lib/db";
 
 const APPEND_ONLY_TABLES = new Set(["messages"]);
+
+/** Now, or 1 ms past `stamp` when the clock is behind it. */
+function newerThan(stamp: string | null): string {
+	const now = Date.now();
+	const after = stamp ? Date.parse(stamp) + 1 : Number.NaN;
+	return new Date(Number.isFinite(after) && after > now ? after : now).toISOString();
+}
 export interface RestoreArgs {
 	before: string;
 	preview?: boolean;
@@ -109,6 +116,15 @@ export async function runRestore(args: RestoreArgs): Promise<void> {
 					}
 					// Its summary may repeat text redacted since (#914).
 					if (table_name === "threads") rowData = withoutOutdatedSummary(db, rowData) ?? rowData;
+					// Peers keep the newer image of a row, so a restore carrying the old
+					// modified_at would lose to the edit it undoes (#888).
+					if ("modified_at" in rowData && !args.preview) {
+						const current = db
+							// Raw read justification: restore reads a runtime-selected, validated table snapshot.
+							.query(`SELECT modified_at FROM ${table_name} WHERE id = ?`)
+							.get(row_id) as { modified_at: string | null } | null;
+						rowData.modified_at = newerThan(current?.modified_at ?? null);
+					}
 
 					// Validate all column names to prevent SQL injection
 					const columns = Object.keys(rowData);

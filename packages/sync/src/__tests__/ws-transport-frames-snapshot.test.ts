@@ -191,8 +191,21 @@ describe("WsTransport — oversize changelog frame splitting", () => {
 			eventBus.emit("changelog:written", { hlc, tableName: "users", siteId: "remote" });
 		}
 
-		// Let the microtask coalescer flush the whole batch once.
-		await new Promise((r) => setTimeout(r, 20));
+		// Let the coalescer flush. The live push drains in slices (#596), so later
+		// frames follow on continuation turns; wait until every row has gone out.
+		const pushedHlcs = (): Set<string> => {
+			const out = new Set<string>();
+			for (const f of stub.frames) {
+				const d = decodeFrame(f, SYM_KEY);
+				if (!d.ok || d.value.type !== WsMessageType.CHANGELOG_PUSH) continue;
+				for (const e of (d.value.payload as { entries: Array<{ hlc: string }> }).entries)
+					out.add(e.hlc);
+			}
+			return out;
+		};
+		for (let i = 0; i < 200 && pushedHlcs().size < hlcs.length; i++) {
+			await new Promise((r) => setTimeout(r, 20));
+		}
 
 		const pushFrames = stub.frames.filter((f) => {
 			const d = decodeFrame(f, SYM_KEY);

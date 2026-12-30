@@ -26,6 +26,8 @@ import {
 	getBackfillablePksSorted,
 	getBucketScopePage,
 	getCachedRowStateHashes,
+	getChangeLogHlcAtOffset,
+	getHostMetaValue,
 	getPkColumn as getPkColumnTyped,
 	getSyncRecoveryRetryDelay,
 	InvalidDurableWorkRowError,
@@ -816,6 +818,18 @@ export class WsTransport {
 	 */
 	private changelogResendNeeded = new Set<string>();
 	/**
+	 * Per peer, how far a completed drain has read `change_log` (#888). Every entry
+	 * at or before `through` was committed before that read, so the read saw it;
+	 * the ones in `(sent, through]` were not outbound to this peer. While
+	 * `last_sent` still equals `sent`, a live drain starts at `through` instead of
+	 * walking those rows again. In memory only; cursors, ACKs and pruning never
+	 * see it, and a new connection starts without one.
+	 */
+	private changelogScannedThrough = new Map<
+		string,
+		{ sent: string; through: string; suppliers: string | null }
+	>();
+	/**
 	 * Recently emitted synced advisory changes, keyed `<id>:<transition>:<status>:<stamp>`
 	 * (#343). A hub re-forward or a repeated non-status edit of the same row maps
 	 * to the same key and does not re-emit `advisory:changed`. Bounded FIFO; the
@@ -1240,6 +1254,7 @@ export class WsTransport {
 		this.recoveryPeers.delete(peerSiteId);
 		const replacedPeer = this.peerConnections.get(peerSiteId);
 		const replacesExistingPeer = replacedPeer !== undefined;
+		this.changelogScannedThrough.delete(peerSiteId);
 		this.peerConnections.set(peerSiteId, {
 			peerSiteId,
 			sendFrame,
@@ -1355,6 +1370,7 @@ export class WsTransport {
 		this.snapshotStates.delete(peerSiteId);
 		// The next connection resets last_sent to the durable acknowledgement.
 		this.changelogResendNeeded.delete(peerSiteId);
+		this.changelogScannedThrough.delete(peerSiteId);
 		// A backoff retry for a dead channel has nothing to drain into (#456).
 		this.clearSpoolBackoff(peerSiteId);
 		this.intakeResendsOwed.delete(peerSiteId);
@@ -1732,6 +1748,13 @@ export class WsTransport {
 				});
 			}
 			try {
+				this.drainUnsentChangelog();
+			} catch (error) {
+				this.config.logger?.warn("WsTransport unsent changelog drain failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			try {
 				this.retryUnacknowledgedChangelog();
 			} catch (error) {
 				this.config.logger?.warn("WsTransport changelog retry failed", {
@@ -1874,14 +1897,16 @@ export class WsTransport {
 	}
 
 	/**
-	 * Flush batched changelog entries to all connected peers.
+	 * Push committed changelog entries to all connected peers.
 	 * - Echo suppression: see {@link isOutboundChangelogEntry}
-	 * - Updates last_sent cursor after sending
+	 * - Sends everything after `last_sent`, not only the coalesced batch: a row
+	 *   another process (`boundctl`) committed fires no event here, and sending
+	 *   only this batch would move `last_sent` and the ACK past it (#888)
 	 * - On refusal, marks the peer for an ordered re-drain and holds later live
 	 *   pushes until that re-drain completes (#305)
 	 */
 	private flushChangelogEntries(entries: ChangeLogEntry[]): void {
-		for (const [peerSiteId, peer] of this.peerConnections) {
+		for (const peerSiteId of [...this.peerConnections.keys()]) {
 			// Skip peers that are mid-snapshot — the post-snapshot drain handles catchup.
 			if (this.snapshotStates.has(peerSiteId)) {
 				continue;
@@ -1891,35 +1916,24 @@ export class WsTransport {
 			if (this.changelogResendNeeded.has(peerSiteId)) {
 				continue;
 			}
-
-			const entriesToSend = entries.filter((entry) =>
-				this.isOutboundChangelogEntry(entry, peerSiteId),
-			);
-
-			if (entriesToSend.length === 0) {
+			if (!entries.some((entry) => this.isOutboundChangelogEntry(entry, peerSiteId))) {
 				continue;
 			}
 			if (this.config.isHub && getRecoveryObligation(this.config.db, peerSiteId)) continue;
+			this.drainChangelog(peerSiteId, { live: true });
+		}
+	}
 
-			const wireEntries = toChangelogWireEntries(entriesToSend);
-
-			const frames = encodeChangelogFrames(wireEntries, peer.symmetricKey);
-			let lastSentHlc: string | null = null;
-			for (const { frame, lastHlc } of frames) {
-				if (!this.sendTracked(peer, frame, "changelog")) {
-					this.noteChangelogRefusal(peerSiteId, "WsTransport changelog_push backpressured", {
-						entryCount: entriesToSend.length,
-					});
-					this.changelogResendNeeded.add(peerSiteId);
-					break;
-				}
-				lastSentHlc = lastHlc;
-			}
-			if (lastSentHlc !== null) {
-				updatePeerCursor(this.config.db, peerSiteId, {
-					last_sent: lastSentHlc,
-				});
-			}
+	/**
+	 * Push entries committed after `last_sent` that no in-process event announced,
+	 * such as `boundctl` writes (#888). Runs on the transport's 30s timer.
+	 */
+	drainUnsentChangelog(): void {
+		for (const peerSiteId of [...this.peerConnections.keys()]) {
+			if (this.snapshotStates.has(peerSiteId) || this.changelogResendNeeded.has(peerSiteId))
+				continue;
+			if (this.config.isHub && getRecoveryObligation(this.config.db, peerSiteId)) continue;
+			this.drainChangelog(peerSiteId, { live: true });
 		}
 	}
 
@@ -2279,7 +2293,7 @@ export class WsTransport {
 	 * - Handles backpressure: if sendFrame returns false, stores pending callback
 	 * - Sends drain_complete frame when done
 	 */
-	drainChangelog(peerSiteId: string, opts?: { reconnect?: boolean }): void {
+	drainChangelog(peerSiteId: string, opts?: { reconnect?: boolean; live?: boolean }): void {
 		let __replicationDrain: ReturnType<typeof startReplicationDrain> | undefined;
 		let __replicationTerminal: [
 			"completed" | "empty" | "backpressured" | "yielded" | "skipped",
@@ -2352,7 +2366,33 @@ export class WsTransport {
 				updatePeerCursor(this.config.db, peerSiteId, { last_sent: cursor.last_confirmed });
 			}
 			let cursorHlc = cursorStart ?? HLC_ZERO;
+			const sentAtStart = cursorHlc;
+			// Read the tip before the scan: an entry committed after this read gets a
+			// later HLC (createChangeLogEntry appends past the tip under the write
+			// lock), so it lies after `scanTip` and the next pass still reads it.
+			const scanTip = getChangeLogHlcAtOffset(this.config.db, 0);
 			if (!this.config.isHub) recordChangeLogSupplier(this.config.db, peerSiteId);
+			// A spoke's outbound selection depends on the recorded suppliers; a
+			// change there can make skipped rows outbound, so it voids the memo.
+			const suppliers = this.config.isHub
+				? null
+				: getHostMetaValue(this.config.db, "change_log_suppliers");
+			const scanned = opts?.live ? this.changelogScannedThrough.get(peerSiteId) : undefined;
+			if (
+				scanned &&
+				scanned.sent === cursorHlc &&
+				scanned.suppliers === suppliers &&
+				scanned.through > cursorHlc
+			) {
+				cursorHlc = scanned.through;
+			}
+			const rememberScan = () => {
+				const sent = totalEntries > 0 ? cursorHlc : sentAtStart;
+				const through = scanTip !== null && scanTip > cursorHlc ? scanTip : cursorHlc;
+				if (through > sent)
+					this.changelogScannedThrough.set(peerSiteId, { sent, through, suppliers });
+				else this.changelogScannedThrough.delete(peerSiteId);
+			};
 
 			// Page through missed entries with echo suppression instead of materializing
 			// the entire change_log backlog into memory at once: when a peer is behind
@@ -2445,6 +2485,11 @@ export class WsTransport {
 			}
 
 			if (totalEntries === 0 && !backpressured) {
+				rememberScan();
+				if (opts?.live) {
+					__replicationTerminal = ["empty", 0];
+					return;
+				}
 				this.config.logger?.debug("WsTransport drain - no missed entries", {
 					peerSiteId,
 				});
@@ -2464,7 +2509,13 @@ export class WsTransport {
 			}
 
 			// Send drain_complete frame
-			if (!backpressured) {
+			if (!backpressured && opts?.live) {
+				// A live push is not a catch-up; the peer expects no DRAIN_COMPLETE.
+				rememberScan();
+				this.changelogResendNeeded.delete(peerSiteId);
+				__replicationTerminal = ["completed", totalEntries];
+			} else if (!backpressured) {
+				rememberScan();
 				this.changelogResendNeeded.delete(peerSiteId);
 				__replicationTerminal = ["completed", totalEntries];
 				const drainCompleteFrame = encodeFrame(

@@ -137,6 +137,55 @@ describe("restore command — restore and tombstone writes", () => {
 		expect(cap.lines.join("\n")).toContain("Restore completed: 1 restored, 0 tombstoned.");
 	});
 
+	it("stamps a restored row newer than the edit it undoes, so peers accept it (#888)", async () => {
+		const db = setupDb();
+		const before = new Date(Date.now() - 120000).toISOString();
+		const after = new Date(Date.now() - 1000).toISOString();
+		db.query(
+			"INSERT INTO users (id, display_name, first_seen_at, modified_at, deleted) VALUES (?, ?, ?, ?, 0)",
+		).run("u9", "Edited Name", before, after);
+		seedChangeLog(db, {
+			table: "users",
+			rowId: "u9",
+			timestamp: before,
+			rowData: {
+				id: "u9",
+				display_name: "Original Name",
+				first_seen_at: before,
+				modified_at: before,
+				deleted: 0,
+			},
+		});
+		seedChangeLog(db, {
+			table: "users",
+			rowId: "u9",
+			timestamp: after,
+			rowData: { id: "u9", display_name: "Edited Name", modified_at: after, deleted: 0 },
+		});
+		db.close();
+
+		const cap = captureLog();
+		try {
+			await runRestore({ before, preview: false, configDir: tempDir });
+		} finally {
+			cap.restore();
+		}
+
+		const reopened = createDatabase(join(tempDir, "bound.db"));
+		const stored = reopened.query("SELECT modified_at FROM users WHERE id = ?").get("u9") as {
+			modified_at: string;
+		};
+		const latest = reopened
+			.query(
+				"SELECT row_data FROM change_log WHERE table_name = 'users' AND row_id = 'u9' ORDER BY hlc DESC LIMIT 1",
+			)
+			.get() as { row_data: string };
+		reopened.close();
+		// A peer holding the edit keeps it unless the restored image is newer.
+		expect(stored.modified_at > after).toBe(true);
+		expect(JSON.parse(latest.row_data).modified_at).toBe(stored.modified_at);
+	});
+
 	it("tombstones a row created after the cutoff (no prior snapshot)", async () => {
 		const db = setupDb();
 		const before = new Date(Date.now() - 120000).toISOString();
