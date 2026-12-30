@@ -33,7 +33,7 @@ import type {
 	StreamChunk,
 	ToolDefinition,
 } from "@bound/llm";
-import { isModelOutputChunk, LLMError, LLMRefusalError } from "@bound/llm";
+import { LLMError, LLMRefusalError } from "@bound/llm";
 import {
 	classifyRouteError,
 	DEFAULT_SILENCE_TIMEOUT_MS,
@@ -42,7 +42,6 @@ import {
 	hasUnparseableArgs,
 	isContextLengthExceededError,
 	isQuotaCapMessage,
-	isRouteFailure,
 	type LoopGuardReason,
 	type LoopModelResolution,
 	type LoopModelStream,
@@ -176,6 +175,7 @@ import { createRelayWait$, RELAY_TOOL_WAIT_TIMEOUT_MS, type RelayWaitResult } fr
 import { clientToolTargetRef, routeClientToolCall } from "./satellite-routing";
 import { logSlowStep } from "./slow-step";
 import { arePromptSourcesCurrent, type PromptSources } from "./stable-prefix";
+import { createSummaryFailoverBackend } from "./summary-failover";
 
 /** What the tool relay wait yields when the loop is cancelled before a response. */
 const RELAY_WAIT_CANCELLED: RelayWaitResult = {
@@ -4714,7 +4714,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	}
 
 	private createSummaryRelay(
-		resolution: Extract<ModelResolution, { kind: "remote" }>,
+		resolution: Pick<Extract<ModelResolution, { kind: "remote" }>, "hosts" | "modelId">,
 		servedRef: RelayMetadataRef,
 	): LLMBackend {
 		return createRelayBackend(
@@ -4739,66 +4739,19 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		hosts: EligibleHost[],
 		servedRef: RelayMetadataRef = {},
 	): LLMBackend {
-		const modelRouter = this.modelRouter;
-		const ctx = this.ctx;
-		const createRelay = (
-			resolution: Extract<ModelResolution, { kind: "remote" }>,
-			ref: RelayMetadataRef,
-		) => this.createSummaryRelay(resolution, ref);
-		return {
-			...relay,
-			chat: (params: ChatParams): AsyncIterable<StreamChunk> => ({
-				async *[Symbol.asyncIterator]() {
-					const consumed = new Set<string>();
-					let current = { relay, hosts, ref: servedRef };
-					while (true) {
-						let delivered = false;
-						const request = modelRouter.openRouteRequest({
-							keys: current.hosts.map(relayHostRouteKey),
-						});
-						try {
-							let sawDone = false;
-							for await (const chunk of current.relay.chat(params)) {
-								if (isModelOutputChunk(chunk)) delivered = true;
-								if (chunk.type === "done") sawDone = true;
-								yield chunk;
-							}
-							if (sawDone && !params.signal?.aborted) {
-								recordRemoteRouteOutcomes(request, current.ref.failedAttempts ?? []);
-								const served = servedRelayRouteKey(current.hosts, current.ref);
-								if (served !== null) request.recordRouteSuccess(served);
-							}
-							return;
-						} catch (error) {
-							if (params.signal?.aborted || !isRouteFailure(error)) throw error;
-							const attempt = getRelayAttemptInfo(error);
-							recordRemoteRouteOutcomes(request, getRelayRouteOutcomes(error, current.hosts));
-							if (delivered || attempt?.delivered) throw error;
-							for (const key of attempt?.attemptedRouteKeys ?? current.hosts.map(relayHostRouteKey))
-								consumed.add(key);
-							const next = resolveModel(modelId, modelRouter, ctx.db, ctx.siteId, undefined, {
-								excludeRouteIds: consumed,
-								sameLogicalModelOnly: true,
-							});
-							if (next.kind === "error") throw error;
-							if (next.kind === "local") {
-								ctx.logger.warn("[agent-loop] Summary relay failed pre-output; serving locally", {
-									from: [...consumed].join(","),
-									to: next.modelId,
-									errorKind: classifyRouteError(error),
-								});
-								yield* wrapLocalBackendLazyTrialClaim(next.backend, modelRouter, next.modelId).chat(
-									params,
-								);
-								return;
-							}
-							const ref: RelayMetadataRef = {};
-							current = { relay: createRelay(next, ref), hosts: next.hosts, ref };
-						}
-					}
-				},
-			}),
-		};
+		return createSummaryFailoverBackend(
+			{
+				db: this.ctx.db,
+				siteId: this.ctx.siteId,
+				logger: this.ctx.logger,
+				modelRouter: this.modelRouter,
+				localFailover: false,
+				createRelay: (route, ref) => this.createSummaryRelay(route, ref),
+			},
+			modelId,
+			{ kind: "remote", hosts, modelId },
+			{ relay, ref: servedRef },
+		);
 	}
 
 	/** Merge server tools and client tool definitions into a single LLM tool list. */

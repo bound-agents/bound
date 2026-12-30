@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import {
 	classifyRouteError,
 	createRelayBackend,
+	createSummaryFailoverBackend,
 	extractSummaryAndMemories,
 	resolveModel,
 	resolveTopologyRole,
@@ -257,7 +258,10 @@ interface StartupSummaryRecoveryOptions {
 	relayReady?: () => boolean;
 }
 
-/** Failures that say the account behind the model refuses every request (#1073). */
+/**
+ * Failures that end the catch-up (#1073). The walk has already tried every route
+ * of the model, so these mean no route of it will serve this run.
+ */
 const ACCOUNT_LEVEL_FAILURES = new Set(["rate_limit", "auth", "model_unavailable"]);
 
 /** The model stayed unreachable for the whole mid-run wait (#1073). */
@@ -291,9 +295,13 @@ interface StartupSummaryRecoveryHandle {
  * calling it throws "not directly invokable". While nothing callable resolves,
  * the catch-up polls, then selects the backlog and runs it, resolving the
  * model per thread. A model that never becomes callable ends the wait after
- * `readyTimeoutMs` with one warning. An account-level refusal (rate limit or
- * no credit, auth, model unavailable to the account, by `classifyRouteError`)
- * ends the catch-up with one warning. A model lost partway through is waited for
+ * `readyTimeoutMs` with one warning. A route that fails before any output hands
+ * the call to the next route of the same logical model, local or relayed, and
+ * each outcome is recorded in route health, so later threads skip a refused
+ * route. When every route of the model refused with a rate limit or no credit,
+ * auth, or model unavailable to the account (by `classifyRouteError`), the
+ * catch-up ends at once with one warning; it does not wait out the backoff those
+ * refusals record. A model lost partway through is waited for
  * again, for up to `readyTimeoutMs` in total, before one warning ends the
  * catch-up. A callable model runs in the same tick.
  */
@@ -318,25 +326,42 @@ export function startStartupSummaryRecovery(
 	});
 	const isStopped = () => stopped || isDbClosed(appContext.db);
 
-	const relayBackend =
-		options?.relayBackend ??
-		((hosts: Parameters<typeof createRelayBackend>[1], modelId: string): LLMBackend => {
-			const sync = appContext.optionalConfig?.sync;
-			const relay = resolveRelayConfig(sync?.ok ? sync.value : undefined);
-			return createRelayBackend(
-				{
-					db: appContext.db,
-					eventBus: appContext.eventBus,
-					siteId: appContext.siteId,
-					logger: appContext.logger,
-					topologyRole: resolveTopologyRole(appContext.optionalConfig),
-				},
-				hosts,
-				modelId,
-				relay.inference_timeout_ms,
-				{ firstTokenTimeoutMs: relay.first_token_timeout_ms },
-			);
-		});
+	const sync = appContext.optionalConfig?.sync;
+	const relayConfig = resolveRelayConfig(sync?.ok ? sync.value : undefined);
+	// Every target walks the remaining routes of its model on a refusal before
+	// output, recording each outcome in route health (#1073). This is the walk
+	// extraction after a run uses, with local routes walked as well.
+	const failover = (start: Parameters<typeof createSummaryFailoverBackend>[2]): LLMBackend =>
+		createSummaryFailoverBackend(
+			{
+				db: appContext.db,
+				siteId: appContext.siteId,
+				logger: appContext.logger,
+				modelRouter,
+				localFailover: true,
+				createRelay: (route, ref) =>
+					options?.relayBackend
+						? options.relayBackend(route.hosts, route.modelId)
+						: createRelayBackend(
+								{
+									db: appContext.db,
+									eventBus: appContext.eventBus,
+									siteId: appContext.siteId,
+									logger: appContext.logger,
+									topologyRole: resolveTopologyRole(appContext.optionalConfig),
+								},
+								route.hosts,
+								route.modelId,
+								relayConfig.inference_timeout_ms,
+								{
+									firstTokenTimeoutMs: relayConfig.first_token_timeout_ms,
+									relayMetadataRef: ref,
+								},
+							),
+			},
+			start.modelId,
+			start,
+		);
 
 	const isCallable = (backend: LLMBackend): boolean =>
 		!backend.readiness || backend.readiness.isReady();
@@ -359,13 +384,10 @@ export function startStartupSummaryRecovery(
 			resolution = null;
 		}
 		if (resolution?.kind === "local" && isCallable(resolution.backend)) {
-			return { backend: resolution.backend, modelId: resolution.modelId };
+			return { backend: failover(resolution), modelId: resolution.modelId };
 		}
 		if (resolution?.kind === "remote" && relayReady()) {
-			return {
-				backend: relayBackend(resolution.hosts, resolution.modelId),
-				modelId: resolution.modelId,
-			};
+			return { backend: failover(resolution), modelId: resolution.modelId };
 		}
 		const unreachableForNow =
 			resolution?.kind === "remote" ||
@@ -373,7 +395,9 @@ export function startStartupSummaryRecovery(
 		if (unreachableForNow && !useOwnWhileUnreachable) return null;
 		const id = modelRouter.getDefaultId();
 		const backend = modelRouter.tryGetBackend(id);
-		return backend && isCallable(backend) ? { backend, modelId: id } : null;
+		return backend && isCallable(backend)
+			? { backend: failover({ kind: "local", backend, modelId: id }), modelId: id }
+			: null;
 	};
 	const defaultCallable = (): boolean => resolveTarget() !== null;
 	// Set once the wait ends at its bound with only the host default callable.
