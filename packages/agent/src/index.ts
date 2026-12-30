@@ -1,3 +1,4 @@
+export { classifyRouteError } from "@bound/loop";
 export {
 	applyAdvisory,
 	approveAdvisory,
@@ -167,6 +168,7 @@ export {
 	type LateResponseTracker,
 	type ScalarResponseOutcome,
 } from "./relay-await-helpers.js";
+export { createRelayBackend } from "./relay-backend";
 export { recoverRelayOwnedClientToolCalls } from "./relay-client-reconcile.js";
 export { createRelayInferenceStream } from "./relay-inference-stream.js";
 export type {

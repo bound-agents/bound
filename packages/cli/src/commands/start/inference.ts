@@ -4,13 +4,20 @@
  */
 
 import { dirname, join } from "node:path";
-import { extractSummaryAndMemories } from "@bound/agent";
+import {
+	classifyRouteError,
+	createRelayBackend,
+	extractSummaryAndMemories,
+	resolveModel,
+	resolveTopologyRole,
+} from "@bound/agent";
 import type { AppContext } from "@bound/core";
-import { listModelAliases, updateRow } from "@bound/core";
+import { listModelAliases, resolveRelayConfig, updateRow } from "@bound/core";
 import type {
 	BackendConfig,
 	CatalogBackendInput,
 	DiscoveredModel,
+	LLMBackend,
 	MetadataLayer,
 	ModelBackendsConfig,
 	ModelDescriptor,
@@ -119,6 +126,12 @@ export interface InitInferenceOptions {
 	configDir?: string;
 	fs?: IFileSystem;
 	registerCleanup?: (stop: () => Promise<void>) => void;
+	/**
+	 * True once sync and the relay can carry inference to a peer. The startup
+	 * summary catch-up waits for it before using a default served by another
+	 * host (#1073). Omitted means ready.
+	 */
+	summaryRelayReady?: () => boolean;
 }
 
 /**
@@ -171,6 +184,12 @@ export async function runStartupSummaryRecovery(
 	extract: (threadId: string) => Promise<unknown>,
 	logger?: Pick<AppContext["logger"], "warn">,
 	isStopped?: () => boolean,
+	/**
+	 * Returns a warning when a failure means every later thread would fail the
+	 * same way (an account-level refusal); the catch-up then ends with that one
+	 * warning instead of one per thread (#1073).
+	 */
+	stopOn?: (err: unknown) => string | null,
 ): Promise<void> {
 	const tracer = trace.getTracer("bound.cli");
 	const recovery = tracer.startSpan("startup.summary-recovery", {
@@ -196,6 +215,13 @@ export async function runStartupSummaryRecovery(
 					extraction.setAttribute("outcome", "error");
 					extraction.recordException(err as Error);
 					extraction.setStatus({ code: SpanStatusCode.ERROR, message });
+					// Shutdown ended this thread's work, so its failure says nothing useful.
+					if (isStopped?.()) break;
+					const stopMessage = stopOn?.(err) ?? null;
+					if (stopMessage !== null) {
+						logger?.warn(stopMessage);
+						break;
+					}
 					logger?.warn(`[recovery] Summary extraction failed for ${threadId}:`, { error: message });
 				} finally {
 					extraction.end();
@@ -225,7 +251,17 @@ interface StartupSummaryRecoveryOptions {
 	readyTimeoutMs?: number;
 	/** How often to re-check the default while it is warming. */
 	pollIntervalMs?: number;
+	/** Builds the relay backend for a default served by another host (tests inject one). */
+	relayBackend?: (hosts: Parameters<typeof createRelayBackend>[1], modelId: string) => LLMBackend;
+	/** True once the relay is wired, though not always connected; until then the catch-up waits. */
+	relayReady?: () => boolean;
 }
+
+/** Failures that say the account behind the model refuses every request (#1073). */
+const ACCOUNT_LEVEL_FAILURES = new Set(["rate_limit", "auth", "model_unavailable"]);
+
+/** The model stayed unreachable for the whole mid-run wait (#1073). */
+class SummaryModelUnavailableError extends Error {}
 
 interface StartupSummaryRecoveryHandle {
 	/** Resolves when the catch-up finished, gave up, or was stopped. Never rejects. */
@@ -242,14 +278,24 @@ interface StartupSummaryRecoveryHandle {
 /**
  * Start the post-restart summary catch-up without blocking startup (#1070).
  *
+ * The model is the one a hintless turn would use (#1073): `resolveModel` with
+ * no hint, so the synced `routing.model_roles.default` wins and a model served
+ * only by another host is reached over the inference relay. A model the cluster
+ * knows but cannot serve right now is waited for: after time offline, this host's
+ * copy of the serving host's heartbeat is stale until sync refreshes it. The
+ * host's own default is used only when the role is unset or names an unknown
+ * model, or when the wait runs out.
+ *
  * A self-configuring namespace default is a placeholder until its lineup
  * lands (the registrar then redirects the default to a concrete model), and
- * calling it throws "not directly invokable". While the default backend is
- * such an unready placeholder (or not registered yet), the catch-up polls
- * until it can be called, then selects the backlog and runs it, resolving the
- * default per thread. A default that never becomes callable ends the wait
- * after `readyTimeoutMs` with one warning. A default that is callable at once
- * runs in the same tick, as before.
+ * calling it throws "not directly invokable". While nothing callable resolves,
+ * the catch-up polls, then selects the backlog and runs it, resolving the
+ * model per thread. A model that never becomes callable ends the wait after
+ * `readyTimeoutMs` with one warning. An account-level refusal (rate limit or
+ * no credit, auth, model unavailable to the account, by `classifyRouteError`)
+ * ends the catch-up with one warning. A model lost partway through is waited for
+ * again, for up to `readyTimeoutMs` in total, before one warning ends the
+ * catch-up. A callable model runs in the same tick.
  */
 export function startStartupSummaryRecovery(
 	appContext: AppContext,
@@ -260,6 +306,8 @@ export function startStartupSummaryRecovery(
 	const pollIntervalMs = options?.pollIntervalMs ?? STARTUP_RECOVERY_POLL_INTERVAL_MS;
 	let stopped = false;
 	let timer: ReturnType<typeof setTimeout> | null = null;
+	/** Ends a mid-run pause early, so shutdown does not leave the run suspended. */
+	let endPause: (() => void) | null = null;
 	let active = true;
 	let settle!: () => void;
 	const done = new Promise<void>((resolve) => {
@@ -270,10 +318,89 @@ export function startStartupSummaryRecovery(
 	});
 	const isStopped = () => stopped || isDbClosed(appContext.db);
 
-	const defaultCallable = (): boolean => {
-		const backend = modelRouter.tryGetBackend(modelRouter.getDefaultId());
-		if (!backend) return false;
-		return !backend.readiness || backend.readiness.isReady();
+	const relayBackend =
+		options?.relayBackend ??
+		((hosts: Parameters<typeof createRelayBackend>[1], modelId: string): LLMBackend => {
+			const sync = appContext.optionalConfig?.sync;
+			const relay = resolveRelayConfig(sync?.ok ? sync.value : undefined);
+			return createRelayBackend(
+				{
+					db: appContext.db,
+					eventBus: appContext.eventBus,
+					siteId: appContext.siteId,
+					logger: appContext.logger,
+					topologyRole: resolveTopologyRole(appContext.optionalConfig),
+				},
+				hosts,
+				modelId,
+				relay.inference_timeout_ms,
+				{ firstTokenTimeoutMs: relay.first_token_timeout_ms },
+			);
+		});
+
+	const isCallable = (backend: LLMBackend): boolean =>
+		!backend.readiness || backend.readiness.isReady();
+
+	const relayReady = options?.relayReady ?? (() => true);
+
+	/**
+	 * The model a hintless turn would use, else the host default; null while
+	 * nothing is callable. A cluster default that is only unreachable for now (the
+	 * relay is not up, or no route can serve it yet) is waited for, unless
+	 * `useOwnWhileUnreachable`, which takes the host default.
+	 */
+	const resolveTarget = (
+		useOwnWhileUnreachable = false,
+	): { backend: LLMBackend; modelId: string } | null => {
+		let resolution: ReturnType<typeof resolveModel> | null = null;
+		try {
+			resolution = resolveModel(undefined, modelRouter, appContext.db, appContext.siteId);
+		} catch {
+			resolution = null;
+		}
+		if (resolution?.kind === "local" && isCallable(resolution.backend)) {
+			return { backend: resolution.backend, modelId: resolution.modelId };
+		}
+		if (resolution?.kind === "remote" && relayReady()) {
+			return {
+				backend: relayBackend(resolution.hosts, resolution.modelId),
+				modelId: resolution.modelId,
+			};
+		}
+		const unreachableForNow =
+			resolution?.kind === "remote" ||
+			(resolution?.kind === "error" && resolution.reason === "transient-unavailable");
+		if (unreachableForNow && !useOwnWhileUnreachable) return null;
+		const id = modelRouter.getDefaultId();
+		const backend = modelRouter.tryGetBackend(id);
+		return backend && isCallable(backend) ? { backend, modelId: id } : null;
+	};
+	const defaultCallable = (): boolean => resolveTarget() !== null;
+	// Set once the wait ends at its bound with only the host default callable.
+	let useOwnDefault = false;
+	let currentModel = modelRouter.getDefaultId();
+
+	const pause = (): Promise<void> =>
+		new Promise((resolve) => {
+			endPause = resolve;
+			timer = setTimeout(resolve, pollIntervalMs);
+			(timer as { unref?: () => void }).unref?.();
+		});
+	let midRunWaitMs = 0;
+	/**
+	 * The next thread's model. A route can drop out briefly between threads (another
+	 * caller's failure backs it off, or a heartbeat is late), so wait for it again.
+	 * Null once stopped, or once the waits add up to `readyTimeoutMs`.
+	 */
+	const waitForTarget = async (): Promise<ReturnType<typeof resolveTarget>> => {
+		while (!isStopped()) {
+			const target = resolveTarget(useOwnDefault);
+			if (target || midRunWaitMs >= readyTimeoutMs) return target;
+			const pausedAt = performance.now();
+			await pause();
+			midRunWaitMs += performance.now() - pausedAt;
+		}
+		return null;
 	};
 
 	const run = (): void => {
@@ -300,11 +427,16 @@ export function startStartupSummaryRecovery(
 		runStartupSummaryRecovery(
 			threadIds,
 			async (id) => {
+				const target = await waitForTarget();
+				if (!target) {
+					throw new SummaryModelUnavailableError("the model is no longer reachable");
+				}
+				currentModel = target.modelId;
 				// #480: surface returned failures so recovery counts them.
 				const result = await extractSummaryAndMemories(
 					appContext.db,
 					id,
-					modelRouter.getDefault(),
+					target.backend,
 					appContext.siteId,
 				);
 				if (!result.ok) throw result.error;
@@ -312,6 +444,14 @@ export function startStartupSummaryRecovery(
 			},
 			appContext.logger,
 			isStopped,
+			(err) => {
+				if (err instanceof SummaryModelUnavailableError) {
+					return `[recovery] Ended startup summary catch-up: model ${currentModel} is no longer reachable`;
+				}
+				const kind = classifyRouteError(err);
+				if (!ACCOUNT_LEVEL_FAILURES.has(kind)) return null;
+				return `[recovery] Ended startup summary catch-up: model ${currentModel} refused the request (${kind}): ${formatError(err as Error)}`;
+			},
 		)
 			.catch(() => {
 				// The recovery span already recorded it; never an unhandled rejection.
@@ -335,8 +475,14 @@ export function startStartupSummaryRecovery(
 				return;
 			}
 			if (performance.now() >= deadline) {
+				// The cluster default stayed unreachable for the whole wait: use the host default.
+				if (resolveTarget(true) !== null) {
+					useOwnDefault = true;
+					run();
+					return;
+				}
 				appContext.logger.warn(
-					`[recovery] Skipped startup summary catch-up: default model ${modelRouter.getDefaultId()} was not callable after ${Math.round(readyTimeoutMs / 1000)}s`,
+					`[recovery] Skipped startup summary catch-up: neither the cluster default model nor this host's default ${modelRouter.getDefaultId()} was callable after ${Math.round(readyTimeoutMs / 1000)}s`,
 				);
 				settle();
 				return;
@@ -354,6 +500,7 @@ export function startStartupSummaryRecovery(
 			stopped = true;
 			if (timer) clearTimeout(timer);
 			timer = null;
+			endPause?.();
 			settle();
 		},
 		isActive: () => active,
@@ -1350,7 +1497,9 @@ export async function initInference(
 	// whose only backend is a warming namespace still owes the catch-up once
 	// its lineup lands (#1070).
 	if (modelRouter && modelRouter.listAllBackendIds().length > 0) {
-		const recovery = startStartupSummaryRecovery(appContext, modelRouter);
+		const recovery = startStartupSummaryRecovery(appContext, modelRouter, {
+			...(options?.summaryRelayReady && { relayReady: options.summaryRelayReady }),
+		});
 		// Only a catch-up still waiting or running needs teardown.
 		if (recovery.isActive()) {
 			options?.registerCleanup?.(async () => {

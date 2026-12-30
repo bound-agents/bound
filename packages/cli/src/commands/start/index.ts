@@ -567,6 +567,9 @@ async function bootNode(
 	stack.defer(() => mcpConnectRetry.stop());
 
 	// Phase 4: Model router and inference setup
+	// Relay and sync come up after inference; the summary catch-up waits for
+	// them before using a default served by another host (#1073).
+	let summaryRelayUp = false;
 	const { modelRouter, modelsDevRefresh, modelsDevCache, refreshModelsDev } = await timePhase(
 		appContext.logger,
 		"inference",
@@ -575,6 +578,7 @@ async function bootNode(
 				configDir,
 				fs: clusterFsObj?.fs,
 				registerCleanup: (stop) => stack.defer(stop),
+				summaryRelayReady: () => summaryRelayUp,
 			}),
 	);
 	// Cancel catalog backoff before stopping the cache: its result hook may
@@ -1088,6 +1092,7 @@ async function bootNode(
 	if (wsTransport && serverResult.wsTransportHolder) {
 		wireWsTransportHolder(serverResult.wsTransportHolder, wsTransport);
 	}
+	summaryRelayUp = true;
 
 	// Phase 9: Host heartbeat, cron seeding, scheduler
 	const heartbeatHandle = startHostHeartbeat(appContext.db, appContext.siteId, {
