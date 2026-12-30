@@ -11,6 +11,7 @@ import {
 import { annotateMessages, createAnnotationState } from "../annotation/annotate";
 import { substitutePurgedMessages } from "../purge-substitution";
 import { sanitizeToolPairs } from "../tool-pair-sanitize";
+import { MISSING_RESULT_TEXT } from "../tool-pair-sanitize/sanitize";
 import { buildOffloadMessage } from "../tool-result-offload";
 
 const nowMs = Date.parse("2026-12-31T23:59:59Z");
@@ -126,7 +127,7 @@ test.each([
 );
 test("B3 a late result forces cold even when the prefix has a synthetic result", () => {
 	const prefix = annotateMessages({
-		messages: [call, row("synthetic", "tool_result", "Tool execution completed", "c")],
+		messages: [call, row("synthetic", "tool_result", MISSING_RESULT_TEXT, "c")],
 		nowMs,
 	});
 	expect(

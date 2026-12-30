@@ -62,6 +62,14 @@ function isStray(
 
 const resultKey = (callId: string, toolUseId: string | null) => `${callId}\0${toolUseId}`;
 
+/**
+ * Text of a filled-in result (#1061). The sanitizer only knows that no result row exists: the call
+ * may have finished before a restart, never started, or still be running (a deferred client tool
+ * whose turn the user followed up). It never says the call completed or failed.
+ */
+export const MISSING_RESULT_TEXT =
+	"Tool execution result not recorded: the call may or may not have run, and may still be running. Check its effects before repeating it.";
+
 export interface SanitizeToolPairsParams {
 	messages: ReadonlyArray<Message>;
 	/**
@@ -352,7 +360,7 @@ function repairPass(messages: ReadonlyArray<Message>, threadId: string, nowIso: 
 
 	for (const msg of messages) {
 		if (msg.role === "tool_call") {
-			flushPendingIds("synthetic", "Tool execution was interrupted");
+			flushPendingIds("synthetic", MISSING_RESULT_TEXT);
 			inActiveToolCall = true;
 			lastToolId = msg.id;
 			lastToolUseIds = extractToolUseIds(msg.content);
@@ -372,13 +380,13 @@ function repairPass(messages: ReadonlyArray<Message>, threadId: string, nowIso: 
 				if (named !== null && answeredCalls.has(resultKey(named, msg.tool_name))) continue;
 				// Its call is not here. Close the current one, then give the result a call of its own.
 				for (const id of activePendingIds) answeredIds.add(id);
-				flushPendingIds("synthetic", "Tool execution was interrupted");
+				flushPendingIds("synthetic", MISSING_RESULT_TEXT);
 				inActiveToolCall = false;
 				lastSyntheticToolCall = null;
 			} else if (msg.tool_name && answeredIds.has(msg.tool_name)) continue;
 			if (activePendingIds.size > 0 && isStray(msg, named, callIds, lastToolUseIds)) {
 				for (const id of activePendingIds) answeredIds.add(id);
-				flushPendingIds("synthetic", "Tool execution was interrupted");
+				flushPendingIds("synthetic", MISSING_RESULT_TEXT);
 				inActiveToolCall = false;
 			}
 			if (!foreign && (activePendingIds.size > 0 || inActiveToolCall)) {
@@ -444,16 +452,12 @@ function repairPass(messages: ReadonlyArray<Message>, threadId: string, nowIso: 
 
 		// Non-tool message — flush any remaining pending IDs first.
 		if (inActiveToolCall) {
-			const results = makeSyntheticResults(
-				"synthetic",
-				lastToolUseIds,
-				"Tool execution was interrupted",
-			);
+			const results = makeSyntheticResults("synthetic", lastToolUseIds, MISSING_RESULT_TEXT);
 			for (const r of results) sanitized.push(r);
 			activePendingIds.clear();
 			inActiveToolCall = false;
 		} else {
-			flushPendingIds("synthetic", "Tool execution was interrupted");
+			flushPendingIds("synthetic", MISSING_RESULT_TEXT);
 		}
 		lastSyntheticToolCall = null;
 		sanitized.push(msg);
@@ -461,14 +465,10 @@ function repairPass(messages: ReadonlyArray<Message>, threadId: string, nowIso: 
 	}
 
 	if (inActiveToolCall) {
-		const results = makeSyntheticResults(
-			"synthetic-close",
-			lastToolUseIds,
-			"Tool execution completed",
-		);
+		const results = makeSyntheticResults("synthetic-close", lastToolUseIds, MISSING_RESULT_TEXT);
 		for (const r of results) sanitized.push(r);
 	} else {
-		flushPendingIds("synthetic-close", "Tool execution completed");
+		flushPendingIds("synthetic-close", MISSING_RESULT_TEXT);
 	}
 
 	return sanitized;

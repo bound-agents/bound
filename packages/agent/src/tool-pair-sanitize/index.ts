@@ -45,8 +45,8 @@
  *     - `tool_call` rows whose results were never persisted
  *       (interrupted execution, agent crashed mid-tool, the assistant
  *       streamed the request but the loop yielded before the result
- *       was returned). Synthesize stub `tool_result` rows with
- *       `"Tool execution was interrupted"` content, one per pending
+ *       stub `tool_result` rows with `MISSING_RESULT_TEXT` content
+ *       ("result not recorded", #1061), one per pending
  *       `tool_use_id`.
  *     - `tool_result` rows with no preceding `tool_call` (orphans,
  *       typically from a slice-off after truncation). Synthesize a

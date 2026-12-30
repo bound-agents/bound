@@ -8,6 +8,7 @@ import type { BoundPreparedFrame } from "../bound-agent-loop";
 import { assembleContext } from "../context-assembly";
 import { RelayProcessor } from "../relay-processor";
 import { sanitizeToolPairs } from "../tool-pair-sanitize";
+import { MISSING_RESULT_TEXT } from "../tool-pair-sanitize/sanitize";
 
 // A model can reuse a call ID, so an answer goes by the call it names (#1016).
 
@@ -157,7 +158,7 @@ function assembledPairs(): string[] {
 	const { messages } = assembleContext({ db, threadId: THREAD, userId: "u" } as never);
 	return messages
 		.filter((m) => m.role === "tool_call" || m.role === "tool_result")
-		.map((m) => JSON.stringify(m.content).match(/answer-\w+|interrupted|name\W+(one|two)/)?.[0])
+		.map((m) => JSON.stringify(m.content).match(/answer-\w+|not recorded|name\W+(one|two)/)?.[0])
 		.map((text) => String(text).replace(/name\W+(\w+)/, "call:$1"));
 }
 
@@ -177,7 +178,7 @@ describe("context assembly pairs a result with the call it names (#1016)", () =>
 		store("u2", "user", "more");
 		store("B", "tool_call", useBlock("two"));
 		store("rB", "tool_result", "answer-two", { call_message: "B" });
-		expect(assembledPairs()).toEqual(["call:one", "interrupted", "call:two", "answer-two"]);
+		expect(assembledPairs()).toEqual(["call:one", "not recorded", "call:two", "answer-two"]);
 	});
 
 	it("keeps the order rule for rows without the link", () => {
@@ -256,7 +257,7 @@ describe("sanitizeToolPairs with named results (#1016)", () => {
 			row("r", "tool_result", "new"),
 		]);
 		expect(out.map((m) => m.id)).toEqual(["old", "synthetic-old-0", "new", "r"]);
-		expect(out[1].content).toBe("Tool execution was interrupted");
+		expect(out[1].content).toBe(MISSING_RESULT_TEXT);
 	});
 
 	it("still gives a late result to its call when no newer call reused the ID (#896)", () => {
