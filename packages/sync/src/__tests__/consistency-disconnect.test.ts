@@ -131,6 +131,8 @@ describe("consistency requests across disconnect (#306)", () => {
 			);
 		}
 		connect("old");
+		// The full exchange's resume is under test, not the tasks-only pass (#954).
+		(transport as unknown as { tasksCaughtUp: boolean }).tasksCaughtUp = true;
 		const first = transport.runBackfill({ trigger: "initial" });
 		expect(requests).toHaveLength(1);
 		partialPage(lastRequestId());

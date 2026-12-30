@@ -5184,6 +5184,8 @@ export class WsTransport {
 	/**
 	 * True once a backfill in this process has covered `tasks`, so any takeover the
 	 * hub knew of is applied here (#942). Never true on a hub, which does not pull.
+	 * A spoke asks for `tasks` alone before the rest of its first backfill, so a
+	 * long backfill after days offline does not delay this (#954).
 	 */
 	hasCaughtUpTasks(): boolean {
 		return this.tasksCaughtUp;
@@ -5275,9 +5277,42 @@ export class WsTransport {
 		const hubPeer = this.peerConnections.values().next().value as PeerConnection | undefined;
 		const stopGeneration = this.backfillStopGeneration;
 		try {
-			const { coveredTables, ...result } = await operation.run(() =>
-				this.executeBackfill(operation),
-			);
+			// #954: `tasks` alone first, on the initial and reconnect passes the
+			// startup hold waits on. Not while a full exchange is being resumed, whose
+			// cursor belongs to the full table list.
+			let early = { backfilled: 0, requested: 0, pulled: 0 };
+			if (
+				!this.config.isHub &&
+				!this.tasksCaughtUp &&
+				trigger !== "periodic" &&
+				this.consistencyResumeState === null
+			) {
+				try {
+					const tasks = await this.executeBackfill(undefined, ["tasks"]);
+					early = tasks;
+					if (stopGeneration === this.backfillStopGeneration && tasks.coveredTables.has("tasks")) {
+						this.tasksCaughtUp = true;
+					}
+				} catch (error) {
+					// Its cursor belongs to `tasks` alone, never to the full list.
+					this.consistencyResumeState = null;
+					this.checkBackfillNotStopped(stopGeneration);
+					// The connection is gone, so the full exchange cannot run either.
+					if (this.peerConnections.values().next().value !== hubPeer) throw error;
+					this.config.logger?.warn("[backfill] Tasks catch-up failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
+			const { coveredTables, ...full } = await operation.run(() => this.executeBackfill(operation));
+			const result = {
+				...full,
+				backfilled: full.backfilled + early.backfilled,
+				// The full pass sees the same `tasks` drift again; count it once.
+				tables: full.tables,
+				requested: full.requested + early.requested,
+				pulled: full.pulled + early.pulled,
+			};
 			if (stopGeneration === this.backfillStopGeneration && coveredTables.has("credentials")) {
 				this.markCredentialsCaughtUpByBackfill(hubPeer);
 			}
@@ -5439,6 +5474,7 @@ export class WsTransport {
 		}
 		const coveredTables = new Set<string>();
 		for (const [table, data] of remoteTables) {
+			if (onlyTables && !onlyTables.includes(table)) continue;
 			if (!data.digestRejected) coveredTables.add(table);
 		}
 
@@ -5447,6 +5483,8 @@ export class WsTransport {
 		const remoteOnlyByTable: Array<{ table: string; pks: string[] }> = [];
 
 		for (const table of CONSISTENCY_TABLES) {
+			// A narrowed exchange acts only on what it asked for.
+			if (onlyTables && !onlyTables.includes(table)) continue;
 			const remote = remoteTables.get(table);
 			if (!remote) continue;
 			// #248: a verified digest match means both sides hold identical state;
