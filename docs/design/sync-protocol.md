@@ -110,6 +110,10 @@ A redaction owns a memory's `value`, `deleted` and `last_accessed_at`; its tier,
 
 Writers find their row with `findMemoryWriteTarget`, within one agent namespace: a live row first, then a forgotten one. If the key has only a redacted row, the `memory` tool and operator curation return an error, and the file tracker and validators skip the write. Seed facts take the next `thread_<id>_fact_<n>` whose key is not redacted, because a redaction erases all of a thread's facts (#917). There is no replacement row for a redacted key yet, so the key stays unusable in that namespace.
 
+A new seed fact row takes the ID derived from its key (`memoryEntryId`, the one the `memory` tool uses), so two hosts that summarize a thread before receiving each other's facts write one row per key and last-writer-wins keeps one text (#1074). A fact a peer has already redacted is merged back to the redaction as above. Rows written earlier, or by a host on an older build, have random IDs and can still leave two live rows under one key.
+
+The `threads` summary columns are last-writer-wins too, so a summary from an older cursor that is written later replaces a newer one on every host. Nothing is lost for good: the cursor moves back with it, and the next extraction, which needs a new user or developer message to run, reads the uncovered messages again.
+
 A host on a build without this rule can still write to a redacted key. The first host with the rule that receives the write restores the redaction and sends it back, once per write. **The older host's new text is lost**; its other columns are kept. The same happens to a write from a current host that has not received the redaction yet. The text cannot be kept, because the row does not say whether it is new or the redacted original.
 
 #### Thread summaries

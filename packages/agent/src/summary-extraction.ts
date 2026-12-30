@@ -1,5 +1,4 @@
 import type { Database } from "bun:sqlite";
-import { randomUUID } from "node:crypto";
 import type { CrossThreadSummaryRow } from "@bound/core";
 import {
 	countLiveAssistantMessagesByThread,
@@ -49,6 +48,7 @@ import { escapeXmlAttr, safeSlice } from "@bound/shared";
 import { getClientSessions } from "./delegation";
 import { normalizeFilePathForKey } from "./file-thread-tracker";
 import { graphSeededRetrieval, MAX_GRAPH_KEYWORDS } from "./graph-queries";
+import { memoryEntryId } from "./memory-curation";
 import { clearStaleSummary } from "./redaction";
 import {
 	describeListedThreadAgent,
@@ -729,7 +729,9 @@ Keep the summary under 500 tokens. Focus on information that helps continue the 
 						db,
 						"semantic_memory",
 						{
-							id: randomUUID(),
+							// Derived from the key, so two hosts that extract the thread before
+							// syncing write one row, not two under one key (#1074).
+							id: memoryEntryId(key, null),
 							key,
 							value,
 							source: threadId,
