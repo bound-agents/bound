@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AppContext } from "@bound/core";
 import { applySchema, createDatabase, insertRow } from "@bound/core";
-import { TypedEventEmitter } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID, TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import type { MainAgentLoop } from "../agent-loop";
 import { Scheduler } from "../scheduler";
@@ -49,7 +49,9 @@ describe("R-O3: Task output delivered to original scheduling thread", () => {
 		};
 
 		// Create a test user
-		userId = randomUUID();
+		// The host operator: the fixture task is system-owned, and a system task
+		// runs in a bound thread only when it is this operator's or the system's (#915).
+		userId = deterministicUUID(BOUND_NAMESPACE, "test");
 		db.run(
 			"INSERT INTO users (id, display_name, platform_ids, first_seen_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, ?)",
 			[userId, "Test User", null, new Date().toISOString(), new Date().toISOString(), 0],

@@ -28,7 +28,12 @@ import {
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import { createClusterFs } from "@bound/sandbox";
-import { MAX_TOOL_RESULT_BYTES, TypedEventEmitter } from "@bound/shared";
+import {
+	BOUND_NAMESPACE,
+	deterministicUUID,
+	MAX_TOOL_RESULT_BYTES,
+	TypedEventEmitter,
+} from "@bound/shared";
 import { createAgentLoopFactory } from "../agent-factory.js";
 import { initServer, resolveThreadClientTools } from "../server.js";
 
@@ -151,7 +156,8 @@ function makeDb(): Database {
 			"threads",
 			{
 				id,
-				user_id: "operator",
+				// The host operator: users.id of allowlist.default_web_user.
+				user_id: deterministicUUID(BOUND_NAMESPACE, "operator"),
 				interface: agentId ? "aux" : "boundless",
 				host_origin: "laptop",
 				color: 0,

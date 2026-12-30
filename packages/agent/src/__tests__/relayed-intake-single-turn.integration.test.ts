@@ -26,7 +26,7 @@ import {
 	PlatformMcpRegistry,
 	registerConnectorEventDelivery,
 } from "@bound/platforms";
-import { TypedEventEmitter } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID, TypedEventEmitter } from "@bound/shared";
 import { decodeFrame, WsMessageType, WsTransport } from "@bound/sync";
 import { VirtualTimeScheduler } from "rxjs";
 import { RelayProcessor } from "../relay-processor";
@@ -101,7 +101,8 @@ function makeHost(
 		"threads",
 		{
 			id: THREAD,
-			user_id: "u",
+			// The host operator owns it: system tasks keep only operator or system threads (#915).
+			user_id: deterministicUUID(BOUND_NAMESPACE, "test"),
 			interface: "platform",
 			host_origin: LEADER,
 			created_at: now,

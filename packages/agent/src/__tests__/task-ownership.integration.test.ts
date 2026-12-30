@@ -458,6 +458,119 @@ describe("task ownership provenance (scheduler → child → notify)", () => {
 		expect(threadOwner(db, taskRow(db, id)?.thread_id ?? null)).toBe(OPERATOR);
 	});
 
+	it("a system task bound to another operator's thread runs in a new system-owned thread (#915)", async () => {
+		// Kara is the operator of the host that first ran it; this host's operator differs.
+		const foreign = randomUUID();
+		insertThread(db, foreign, KARA, "scheduler");
+		const own = randomUUID();
+		insertThread(db, own, OPERATOR, "scheduler");
+		const delivery = randomUUID();
+		insertThread(db, delivery, SYSTEM_TASK_OWNER, "webhook");
+		const [moved, kept, keptSystem] = [foreign, own, delivery].map((thread_id) => {
+			const id = randomUUID();
+			insertRawTask(db, { id, type: "deferred", owner_user_id: SYSTEM_TASK_OWNER, thread_id });
+			return id;
+		});
+		const runs = new Map<string, string>();
+		await runScheduler(
+			() => runs.size === 3 && taskRow(db, moved)?.status !== "running",
+			async (config) => {
+				if (config.taskId) runs.set(config.taskId, config.threadId);
+			},
+		);
+		const fresh = runs.get(moved) ?? null;
+		expect(fresh).not.toBe(foreign);
+		expect(threadOwner(db, fresh)).toBe(SYSTEM_TASK_OWNER);
+		expect(taskRow(db, moved)?.thread_id).toBe(fresh);
+		expect(db.query("SELECT id FROM messages WHERE thread_id = ?").all(foreign)).toEqual([]);
+		// One operator: threads of this operator or the system are kept.
+		expect(runs.get(kept)).toBe(own);
+		expect(runs.get(keptSystem)).toBe(delivery);
+	}, 20_000);
+
+	it("a system task alternating between hosts with different operators moves once and then keeps its thread (#915)", async () => {
+		const foreign = randomUUID();
+		insertThread(db, foreign, KARA, "scheduler");
+		const id = randomUUID();
+		insertRawTask(db, {
+			id,
+			type: "deferred",
+			owner_user_id: SYSTEM_TASK_OWNER,
+			thread_id: foreign,
+		});
+		const config = appContext.config as Record<string, unknown>;
+		const hosts = [
+			appContext,
+			{
+				...appContext,
+				config: {
+					...config,
+					allowlist: { default_web_user: "other", users: { other: { display_name: "Other" } } },
+				},
+			},
+		];
+		const threads: string[] = [];
+		for (const ctx of [...hosts, ...hosts]) {
+			db.run(
+				"UPDATE tasks SET status = 'pending', next_run_at = ?, claimed_by = NULL, claimed_at = NULL, lease_id = NULL WHERE id = ?",
+				[new Date(Date.now() - 60_000).toISOString(), id],
+			);
+			const before = threads.length;
+			await runScheduler(
+				() => threads.length > before && taskRow(db, id)?.status !== "running",
+				async (c) => {
+					if (c.taskId === id) threads.push(c.threadId);
+				},
+				{ ctx },
+			);
+		}
+		expect(threads).toHaveLength(4);
+		expect(threads[0]).not.toBe(foreign);
+		expect(new Set(threads).size).toBe(1);
+		expect(threadOwner(db, threads[0] ?? null)).toBe(SYSTEM_TASK_OWNER);
+		expect(taskRow(db, id)?.thread_id).toBe(threads[0]);
+	}, 60_000);
+
+	it("a run that lost its lease does not rebind the task to a new thread (#915)", async () => {
+		const foreign = randomUUID();
+		insertThread(db, foreign, KARA, "scheduler");
+		const id = randomUUID();
+		insertRawTask(db, {
+			id,
+			type: "deferred",
+			owner_user_id: SYSTEM_TASK_OWNER,
+			thread_id: foreign,
+		});
+		// A peer claims the task again after this run's lease check, just before the rebind.
+		let reclaimed = false;
+		const reclaimingLogger = {
+			...logger,
+			info: (message: string) => {
+				if (message.includes("another operator's thread")) {
+					db.run("UPDATE tasks SET lease_id = 'peer-lease', claimed_by = 'peer' WHERE id = ?", [
+						id,
+					]);
+					reclaimed = true;
+				}
+			},
+		};
+		let ran = false;
+		await runScheduler(
+			() => reclaimed,
+			async () => {
+				ran = true;
+			},
+			{ ctx: { ...appContext, logger: reclaimingLogger } },
+		);
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		expect(ran).toBe(false);
+		expect(taskRow(db, id)?.thread_id).toBe(foreign);
+		expect(
+			(db.query("SELECT lease_id FROM tasks WHERE id = ?").get(id) as { lease_id: string })
+				.lease_id,
+		).toBe("peer-lease");
+	}, 20_000);
+
 	it("system descendants: children of a system task are owned by its execution thread's user", async () => {
 		// A system task executes for the host operator, so a child it schedules
 		// is an operator-owned user task, never system-elevated.
@@ -593,6 +706,38 @@ describe("resolveTaskExecutionOwnership", () => {
 				OPERATOR,
 			).ok,
 		).toBe(false);
+	});
+
+	it("system tasks keep only operator or system threads; seeded types keep any thread (#915)", () => {
+		const kara = randomUUID();
+		insertThread(db, kara, KARA, "scheduler");
+		const resolve = (type: string, thread_id = kara) =>
+			resolveTaskExecutionOwnership(
+				db,
+				{ id: "x", type, thread_id, owner_user_id: SYSTEM_TASK_OWNER },
+				OPERATOR,
+			);
+		const base = {
+			ok: true,
+			ownerUserId: SYSTEM_TASK_OWNER,
+			threadUserId: OPERATOR,
+			backfill: false,
+		};
+		const system = { ...base, threadUserId: SYSTEM_TASK_OWNER };
+		for (const type of ["deferred", "cron", "event"]) {
+			expect(resolve(type)).toEqual({ ...system, freshThread: true });
+		}
+		// Heartbeat and consolidation fire on every host and keep one thread.
+		for (const type of ["heartbeat", "consolidation"]) {
+			expect(resolve(type)).toEqual(base);
+		}
+		const op = randomUUID();
+		insertThread(db, op, OPERATOR, "scheduler");
+		expect(resolve("deferred", op)).toEqual(base);
+		// A system-owned thread is kept.
+		const sys = randomUUID();
+		insertThread(db, sys, SYSTEM_TASK_OWNER, "scheduler");
+		expect(resolve("cron", sys)).toEqual(base);
 	});
 });
 

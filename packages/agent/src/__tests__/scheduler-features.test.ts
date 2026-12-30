@@ -35,7 +35,7 @@ import {
 	resetProcessingDurableWork,
 } from "@bound/core";
 import type { ChangeLogEntry, Task } from "@bound/shared";
-import { TypedEventEmitter } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID, TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { applyLWWReducer } from "@bound/sync";
 import { rescheduleCronTask, rescheduleHeartbeat, Scheduler } from "../scheduler";
@@ -850,7 +850,8 @@ describe("Scheduler features", () => {
 		});
 
 		it("persists an alert message on task failure", async () => {
-			const userId = randomUUID();
+			// The host operator: system tasks keep only operator or system threads (#915).
+			const userId = deterministicUUID(BOUND_NAMESPACE, "test");
 			const threadId = randomUUID();
 			const taskId = randomUUID();
 			const now = new Date().toISOString();

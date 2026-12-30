@@ -35,7 +35,7 @@ import type { AgentLoopConfig, AgentLoopResult } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import { applyMetricsSchema, applySchema, createDatabase, findTaskById } from "@bound/core";
 import type { ChangeLogEntry } from "@bound/shared";
-import { TypedEventEmitter } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID, TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { applyLWWReducer } from "@bound/sync";
 import { Scheduler } from "../scheduler";
@@ -157,8 +157,9 @@ describe("Scheduler: deterministic firing ids already present (#432)", () => {
 		const now = new Date().toISOString();
 		db.run(
 			`INSERT INTO threads (id, user_id, interface, host_origin, created_at, last_message_at, modified_at, deleted)
-			 VALUES (?, 'u', 'scheduler', ?, ?, ?, ?, 0)`,
-			[id, siteId, now, now, now],
+			 VALUES (?, ?, 'scheduler', ?, ?, ?, ?, 0)`,
+			// The host operator owns it: system tasks keep only operator or system threads (#915).
+			[id, deterministicUUID(BOUND_NAMESPACE, "test"), siteId, now, now, now],
 		);
 	}
 

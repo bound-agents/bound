@@ -23,6 +23,11 @@ export type TaskExecutionOwnership =
 			threadUserId: string;
 			/** True when the owner was resolved from legacy state and must be persisted. */
 			backfill: boolean;
+			/**
+			 * Set when a system task is bound to a thread another operator owns: the
+			 * firing must mint a new system-owned thread and rebind the task.
+			 */
+			freshThread?: true;
 	  }
 	| { ok: false; error: string };
 
@@ -64,7 +69,13 @@ function resolveLegacyOwner(
  *   user; an already-bound execution thread owned by someone else fails closed.
  * - A system-owned task (`SYSTEM_TASK_OWNER`) mints execution threads as the
  *   executing host's operator. That is the system-task policy: heartbeat and
- *   binding handlers act for the operator of the host running them.
+ *   binding handlers act for the operator of the host running them. A bound
+ *   thread owned by anyone other than this operator or the system belongs to
+ *   another host's operator, so the firing gets a new thread owned by the
+ *   system (#915), which every host keeps: a task that alternates between
+ *   hosts with different operators moves once, not on every firing. The
+ *   seeded heartbeat and consolidation tasks fire on every host and keep
+ *   their one thread; their runs are system work, not any operator's.
  * - A legacy row (NULL owner) resolves only through `resolveLegacyOwner`.
  *   `origin_thread_id` and legacy execution threads are never trusted.
  */
@@ -88,6 +99,23 @@ export function resolveTaskExecutionOwnership(
 	}
 
 	if (ownerUserId === SYSTEM_TASK_OWNER) {
+		if (task.thread_id && !SYSTEM_SEEDED_TASK_TYPES.has(task.type)) {
+			const bound = findThreadById(db, task.thread_id);
+			if (
+				bound &&
+				bound.deleted !== 1 &&
+				bound.user_id !== SYSTEM_TASK_OWNER &&
+				bound.user_id !== operatorUserId
+			) {
+				return {
+					ok: true,
+					ownerUserId,
+					threadUserId: SYSTEM_TASK_OWNER,
+					backfill,
+					freshThread: true,
+				};
+			}
+		}
 		return { ok: true, ownerUserId, threadUserId: operatorUserId, backfill };
 	}
 

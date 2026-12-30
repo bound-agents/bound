@@ -33,7 +33,7 @@ import {
 } from "@bound/core";
 import type { LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
-import { TypedEventEmitter } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID, TypedEventEmitter } from "@bound/shared";
 import { initServer } from "../server.js";
 
 const MODEL = "test-model";
@@ -182,8 +182,9 @@ function makeDb(threadId: string): Database {
 		[SITE, now, now],
 	);
 	db.run(
-		"INSERT INTO threads (id, user_id, interface, host_origin, color, title, created_at, modified_at, last_message_at, deleted) VALUES (?, 'operator', 'boundless', 'laptop', 0, 't', ?, ?, ?, 0)",
-		[threadId, now, now, now],
+		"INSERT INTO threads (id, user_id, interface, host_origin, color, title, created_at, modified_at, last_message_at, deleted) VALUES (?, ?, 'boundless', 'laptop', 0, 't', ?, ?, ?, 0)",
+		// The host operator's thread: users.id of allowlist.default_web_user.
+		[threadId, deterministicUUID(BOUND_NAMESPACE, "operator"), now, now, now],
 	);
 	return db;
 }

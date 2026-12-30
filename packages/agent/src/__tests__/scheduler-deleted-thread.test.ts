@@ -25,7 +25,7 @@ import { join } from "node:path";
 import type { AgentLoopConfig, AgentLoopResult } from "@bound/agent";
 import type { AppContext } from "@bound/core";
 import { applyMetricsSchema, applySchema, createDatabase, insertDurableWork } from "@bound/core";
-import { TypedEventEmitter } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID, TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { Scheduler } from "../scheduler";
 import { ownFixtureTasksAsSystem, sleep, waitFor } from "./helpers";
@@ -143,8 +143,18 @@ describe("Scheduler: task bound to a soft-deleted thread", () => {
 		const now = new Date().toISOString();
 		db.run(
 			`INSERT INTO threads (id, user_id, interface, host_origin, created_at, last_message_at, modified_at, deleted, model_hint)
-			 VALUES (?, 'u', 'web', ?, ?, ?, ?, ?, ?)`,
-			[id, siteId, now, now, now, opts.deleted ?? 0, opts.modelHint ?? null],
+			 VALUES (?, ?, 'web', ?, ?, ?, ?, ?, ?)`,
+			// The host operator owns it: system tasks keep only operator or system threads (#915).
+			[
+				id,
+				deterministicUUID(BOUND_NAMESPACE, "test"),
+				siteId,
+				now,
+				now,
+				now,
+				opts.deleted ?? 0,
+				opts.modelHint ?? null,
+			],
 		);
 	}
 

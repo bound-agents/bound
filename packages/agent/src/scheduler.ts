@@ -2378,13 +2378,22 @@ export class Scheduler {
 					);
 				}
 
-				let threadId = task.thread_id || randomUUID();
+				// #915: a system task bound to another operator's thread gets a new
+				// system-owned thread instead of writing into theirs.
+				const boundThreadId = ownership.freshThread ? null : task.thread_id;
+				if (ownership.freshThread) {
+					this.ctx.logger.info(
+						"[scheduler] System task bound to another operator's thread; running in a new thread",
+						{ taskId: task.id, oldThreadId: task.thread_id },
+					);
+				}
+				let threadId = boundThreadId || randomUUID();
 				const taskNow = new Date().toISOString();
 
 				// Rotate cron task threads that have grown too large.
 				// Large threads cause slow context assembly and long LLM calls,
 				// making them vulnerable to heartbeat timeout eviction.
-				if (task.type === "cron" && task.thread_id) {
+				if (task.type === "cron" && boundThreadId) {
 					const countRow = this.ctx.db
 						.query("SELECT COUNT(*) as count FROM messages WHERE thread_id = ?")
 						.get(task.thread_id) as { count: number };
@@ -2395,7 +2404,18 @@ export class Scheduler {
 							`[scheduler] Rotating cron task thread: ${countRow.count} messages exceeds threshold of ${CRON_THREAD_ROTATION_THRESHOLD}`,
 							{ taskId: task.id, oldThreadId: task.thread_id, newThreadId },
 						);
-						updateRow(this.ctx.db, "tasks", task.id, { thread_id: newThreadId }, this.ctx.siteId);
+						const rotated = updateRowIf(
+							this.ctx.db,
+							"tasks",
+							task.id,
+							{ status: "running", lease_id: leaseId, deleted: 0 },
+							{ thread_id: newThreadId },
+							this.ctx.siteId,
+						);
+						if (!rotated) {
+							schedulerOutcome = "lease_lost";
+							return;
+						}
 						threadId = newThreadId;
 					}
 				}
@@ -2403,9 +2423,25 @@ export class Scheduler {
 				// Persist thread_id back to the task row so the UI can find the
 				// thread later. Without this, tasks created without a thread_id
 				// would run fine but the detail view couldn't show their messages.
-				if (!task.thread_id) {
-					updateRow(this.ctx.db, "tasks", task.id, { thread_id: threadId }, this.ctx.siteId);
+				// Gated on this firing's lease: a run whose task a peer has claimed
+				// again must not rebind it (#915).
+				if (!boundThreadId) {
+					const rebound = updateRowIf(
+						this.ctx.db,
+						"tasks",
+						task.id,
+						{ status: "running", lease_id: leaseId, deleted: 0 },
+						{ thread_id: threadId },
+						this.ctx.siteId,
+					);
+					if (!rebound) {
+						schedulerOutcome = "lease_lost";
+						return;
+					}
 				}
+				// Later steps of this firing (event fold, failure alert) address the
+				// thread it actually runs in.
+				if (ownership.freshThread) task.thread_id = threadId;
 
 				// Bug #4: Ensure a thread row exists for the threadId.
 				// The thread may not exist if this is a system task with no pre-created thread.
