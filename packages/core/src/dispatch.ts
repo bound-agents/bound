@@ -1404,53 +1404,109 @@ export function setAsideUnreadableMessages(
 	return { input: entries.filter((entry) => !aside.has(entry)), parked: waiting.length };
 }
 
-/** Return parked message wakes whose message is here now to `pending`, also one whose wait ended. Returns their threads. */
+/** `last_error` of work for a thread whose row has not synced to this host yet (#971). */
+const THREAD_AWAITING_SYNC_LAST_ERROR = "waiting for the thread to sync";
+/** `last_error` of work that stopped waiting for its thread. `workspool redrive` puts it back. */
+const THREAD_SYNC_WAIT_ENDED_LAST_ERROR = "the thread did not sync within 24 hours";
+
+/**
+ * Park claimed work for a thread whose row is not here yet (#971). Without the row
+ * this host cannot tell an aux thread from a main one, so nothing runs: each entry
+ * waits as a dead letter until {@link reopenMessagesAwaitingSync} finds the row.
+ * Other threads are not held up. Returns how many were parked.
+ */
+export function parkClaimsAwaitingThread(db: Database, entries: DispatchEntry[]): number {
+	let parked = 0;
+	withTx(db, () => {
+		for (const entry of entries) {
+			if (!entry.durable_work_id || !entry.durable_claim_token) continue;
+			if (
+				deadLetterClaimedDurableWork(
+					db,
+					entry.durable_work_id,
+					entry.durable_claim_token,
+					THREAD_AWAITING_SYNC_LAST_ERROR,
+				)
+			)
+				parked++;
+		}
+	});
+	return parked;
+}
+
+/**
+ * Return parked wakes whose message, or for #971 whose thread, is here now to
+ * `pending`, also one whose wait ended. Returns their threads.
+ */
 export function reopenMessagesAwaitingSync(db: Database): string[] {
-	const rows = db
+	const reopen = `UPDATE durable_work SET claim_state = 'pending', last_error = NULL, dead_lettered_at = NULL, expires_at = NULL
+		 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'dead_letter' AND last_error IN (?, ?)`;
+	const returning = "RETURNING json_extract(payload, '$.thread_id') AS thread_id";
+	const messages = db
 		.query(
-			`UPDATE durable_work SET claim_state = 'pending', last_error = NULL, dead_lettered_at = NULL, expires_at = NULL
-			 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'dead_letter' AND last_error IN (?, ?)
+			`${reopen}
 			   AND EXISTS (SELECT 1 FROM messages m WHERE m.id = json_extract(durable_work.payload, '$.message_id'))
-			 RETURNING json_extract(payload, '$.thread_id') AS thread_id`,
+			 ${returning}`,
 		)
 		.all(MESSAGE_AWAITING_SYNC_LAST_ERROR, MESSAGE_SYNC_WAIT_ENDED_LAST_ERROR) as Array<{
 		thread_id: string;
 	}>;
-	return [...new Set(rows.map((row) => row.thread_id))];
+	const threads = db
+		.query(
+			`${reopen}
+			   AND EXISTS (SELECT 1 FROM threads t WHERE t.id = json_extract(durable_work.payload, '$.thread_id'))
+			 ${returning}`,
+		)
+		.all(THREAD_AWAITING_SYNC_LAST_ERROR, THREAD_SYNC_WAIT_ENDED_LAST_ERROR) as Array<{
+		thread_id: string;
+	}>;
+	return [...new Set([...messages, ...threads].map((row) => row.thread_id))];
 }
 
 /**
- * End the wait of message wakes parked longer than {@link MESSAGE_SYNC_WAIT_MS}, so
- * the caller can log each once. Each stays a dead letter for the rest of its
- * retention: a message that arrives in that time still wakes the aux, and
- * `workspool redrive` can run it too. The message itself is stored in its thread
- * whenever it arrives.
+ * End the wait of wakes parked longer than {@link MESSAGE_SYNC_WAIT_MS} for their
+ * message or their thread, so the caller can log each once. Each stays a dead
+ * letter for the rest of its retention: a row that arrives in that time still
+ * wakes the thread, and `workspool redrive` can run it too.
  */
 export function endMessageSyncWaits(
 	db: Database,
 	nowMs = Date.now(),
-): Array<{ message_id: string; thread_id: string }> {
-	return db
-		.query(
-			`UPDATE durable_work SET last_error = ?
-			 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'dead_letter' AND last_error = ? AND dead_lettered_at <= ?
-			 RETURNING json_extract(payload, '$.message_id') AS message_id, json_extract(payload, '$.thread_id') AS thread_id`,
-		)
-		.all(
-			MESSAGE_SYNC_WAIT_ENDED_LAST_ERROR,
-			MESSAGE_AWAITING_SYNC_LAST_ERROR,
-			new Date(nowMs - MESSAGE_SYNC_WAIT_MS).toISOString(),
-		) as Array<{ message_id: string; thread_id: string }>;
+): Array<{ message_id: string; thread_id: string; awaiting: "message" | "thread" }> {
+	const cutoff = new Date(nowMs - MESSAGE_SYNC_WAIT_MS).toISOString();
+	const end = (ended: string, waiting: string) =>
+		db
+			.query(
+				`UPDATE durable_work SET last_error = ?
+				 WHERE ${EXECUTOR_SCOPE} AND claim_state = 'dead_letter' AND last_error = ? AND dead_lettered_at <= ?
+				 RETURNING json_extract(payload, '$.message_id') AS message_id, json_extract(payload, '$.thread_id') AS thread_id`,
+			)
+			.all(ended, waiting, cutoff) as Array<{ message_id: string; thread_id: string }>;
+	return [
+		...end(MESSAGE_SYNC_WAIT_ENDED_LAST_ERROR, MESSAGE_AWAITING_SYNC_LAST_ERROR).map((row) => ({
+			...row,
+			awaiting: "message" as const,
+		})),
+		...end(THREAD_SYNC_WAIT_ENDED_LAST_ERROR, THREAD_AWAITING_SYNC_LAST_ERROR).map((row) => ({
+			...row,
+			awaiting: "thread" as const,
+		})),
+	];
 }
 
-/** Whether any message wake is parked for its message, also past the end of its wait. */
+/** Whether any wake is parked for its message or its thread, also past the end of its wait. */
 export function hasMessagesAwaitingSync(db: Database): boolean {
 	return (
 		db
 			.query(
-				`SELECT 1 FROM durable_work WHERE ${EXECUTOR_SCOPE} AND claim_state = 'dead_letter' AND last_error IN (?, ?) LIMIT 1`,
+				`SELECT 1 FROM durable_work WHERE ${EXECUTOR_SCOPE} AND claim_state = 'dead_letter' AND last_error IN (?, ?, ?, ?) LIMIT 1`,
 			)
-			.get(MESSAGE_AWAITING_SYNC_LAST_ERROR, MESSAGE_SYNC_WAIT_ENDED_LAST_ERROR) !== null
+			.get(
+				MESSAGE_AWAITING_SYNC_LAST_ERROR,
+				MESSAGE_SYNC_WAIT_ENDED_LAST_ERROR,
+				THREAD_AWAITING_SYNC_LAST_ERROR,
+				THREAD_SYNC_WAIT_ENDED_LAST_ERROR,
+			) !== null
 	);
 }
 

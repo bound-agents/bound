@@ -65,6 +65,7 @@ import {
 	insertMessageRow,
 	isBackgroundToolWake,
 	listThreadsWithPendingDispatch,
+	parkClaimsAwaitingThread,
 	readMessageMetadata,
 	reopenMessagesAwaitingSync,
 	resolveDeferredToolResult,
@@ -1234,6 +1235,18 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			);
 		};
 
+		const parkWorkAwaitingThread = (threadId: string): Promise<boolean> =>
+			threadExecutor.execute(threadId, async () => {
+				const entries = claimPending(appContext.db, threadId, appContext.siteId);
+				if (entries.length === 0) return { noTurn: true };
+				const parked = parkClaimsAwaitingThread(appContext.db, entries);
+				appContext.logger.info("[agent] Work waits for its thread to sync", {
+					threadId,
+					parked,
+				});
+				return { claimedIds: entries.map((e) => e.message_id), noTurn: true };
+			});
+
 		// #967: this host has the errand's replicated seed but did not dispatch it.
 		const settleForeignAuxThread = (threadId: string, ownerSiteId: string): Promise<boolean> =>
 			threadExecutor.execute(threadId, async () => {
@@ -1295,6 +1308,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			// Keyed on `agent_id IS NOT NULL`, never the `interface` tag — `interface`
 			// is descriptive only. An archived aux thread is still one (#968).
 			const auxOwner = findThreadAgentIdById(appContext.db, thread_id);
+			// #971: without the thread's row this host cannot tell an aux thread from a
+			// main one. Its work waits, parked, until the row syncs; nothing runs meanwhile.
+			if (!auxOwner) return parkWorkAwaitingThread(thread_id);
 			if (auxOwner?.agent_id) {
 				const seed = findBackgroundAuxSeed(appContext.db, thread_id);
 				if (!seed) {
@@ -1662,7 +1678,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			);
 		});
 
-		// #970: a message wake parked for its message runs once the row has synced. The
+		// #970: a message wake parked for its message runs once the row has synced, and
+		// #971: work parked for its thread runs once the thread's row has. The
 		// expiry scan below covers rows that landed without a change event.
 		const wakeMessagesAwaitingSync = (): void => {
 			try {
@@ -1682,7 +1699,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		const MESSAGE_WAKE_CHECK_DELAY_MS = 250;
 		let messageWakeTimer: ReturnType<typeof setTimeout> | undefined;
 		appContext.eventBus.on("changelog:written", ({ tableName }) => {
-			if (tableName !== "messages" || messageWakeTimer) return;
+			if ((tableName !== "messages" && tableName !== "threads") || messageWakeTimer) return;
 			messageWakeTimer = setTimeout(() => {
 				messageWakeTimer = undefined;
 				wakeMessagesAwaitingSync();
@@ -1707,7 +1724,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			try {
 				for (const ended of endMessageSyncWaits(appContext.db)) {
 					appContext.logger.warn(
-						`[agent] Stopped waiting for message ${ended.message_id} to sync; it wakes the aux if it arrives within the dead-letter retention`,
+						ended.awaiting === "thread"
+							? `[agent] Stopped waiting for thread ${ended.thread_id} to sync; its work runs if the thread arrives within the dead-letter retention`
+							: `[agent] Stopped waiting for message ${ended.message_id} to sync; it wakes the aux if it arrives within the dead-letter retention`,
 						{ threadId: ended.thread_id, messageId: ended.message_id },
 					);
 				}

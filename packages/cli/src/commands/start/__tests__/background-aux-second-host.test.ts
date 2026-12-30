@@ -704,3 +704,66 @@ describe("an archived aux thread (#968)", () => {
 		expect(owner.mainRuns()).toBe(1);
 	});
 });
+
+describe("work for a thread whose row has not synced (#971)", () => {
+	it("waits for the row, holds back nothing else, and runs the aux once it arrives", async () => {
+		const db = ownerDb();
+		const row = db.query("SELECT * FROM threads WHERE id = ?").get(AUX) as Record<string, unknown>;
+		db.run("DELETE FROM threads WHERE id = ?", [AUX]);
+		const owner = await startHost(db, OWNER);
+		owner.notify();
+		await owner.idle();
+		await sleep(300);
+		expect(owner.mainRunsOnAux()).toBe(0);
+		expect(owner.runs()).toBe(0);
+		expect(new Set(claimStates(db))).toEqual(new Set(["dead_letter"]));
+
+		// Another thread's work is not held up.
+		enqueueNotification(db, PARENT, NOTE, "parent-note");
+		owner.wake(PARENT);
+		await until(() => claimStates(db, PARENT).join() === "consumed", "parent ran");
+		expect(owner.mainRuns()).toBe(1);
+
+		// The row lands, as sync writes it.
+		const cols = Object.keys(row);
+		db.run(
+			`INSERT INTO threads (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
+			cols.map((c) => row[c]) as never,
+		);
+		owner.bus.emit("changelog:written", { hlc: "h", tableName: "threads", siteId: OTHER });
+		await until(owner.reported, "errand reported");
+		await owner.idle();
+		expect(owner.runs()).toBe(1);
+		expect(owner.mainRunsOnAux()).toBe(0);
+		expect(owner.rows("developer")).toEqual([expect.stringContaining("PING")]);
+		expect(new Set(claimStates(db))).toEqual(new Set(["consumed"]));
+
+		// Redelivery runs nothing more.
+		owner.wake();
+		await owner.idle();
+		expect(owner.runs()).toBe(1);
+	});
+
+	it("stops waiting for a row that never syncs, with a log line, and keeps the work", async () => {
+		const warned: string[] = [];
+		const db = ownerDb();
+		db.run("DELETE FROM threads WHERE id = ?", [AUX]);
+		const owner = await startHost(db, OWNER, undefined, {
+			scanIntervals: { expiryScanIntervalMs: 20 },
+			warn: (m, c) => warned.push(`${m} ${JSON.stringify(c)}`),
+		});
+		await owner.idle();
+		await until(() => claimStates(db).join() === "dead_letter", "parked");
+		db.run("UPDATE durable_work SET dead_lettered_at = ? WHERE kind = 'dispatch_message'", [
+			new Date(Date.now() - 25 * 60 * 60_000).toISOString(),
+		]);
+		await until(() => warned.some((w) => w.includes(AUX)), "wait ended");
+		const ended = db
+			.query("SELECT claim_state, last_error FROM durable_work WHERE kind = 'dispatch_message'")
+			.get() as { claim_state: string; last_error: string };
+		expect(ended.claim_state).toBe("dead_letter");
+		expect(ended.last_error).toContain("did not sync");
+		expect(owner.mainRunsOnAux()).toBe(0);
+		expect(owner.runs()).toBe(0);
+	});
+});

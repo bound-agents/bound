@@ -145,6 +145,7 @@ export {
 	listThreadsWithPendingClientToolCalls,
 	listThreadsWithPendingDispatch,
 	noteCancelBoundary,
+	parkClaimsAwaitingThread,
 	type QueuedText,
 	releaseKeptNotifications,
 	reopenMessagesAwaitingSync,
