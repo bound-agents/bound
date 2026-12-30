@@ -238,6 +238,15 @@ function handleSchedule(input: TaskInput, ctx: ToolContext): string {
 	// foreign thread's identity or fall back to a host default user.
 	const owner = resolveCallerOwner(ctx);
 	if (!owner.ok) return owner.error;
+	// #889: `after` makes this task's firing depend on another task's status,
+	// so it names only tasks the caller may change. Missing and unauthorized ids
+	// answer alike, so ids cannot be probed.
+	if (input.after !== undefined) {
+		const dependency = findTaskById(ctx.db, input.after);
+		if (!dependency || dependency.deleted === 1 || !taskMutationAuthorizer(ctx)(dependency)) {
+			return `Error: task '${input.after}' not found`;
+		}
+	}
 	let threadId: string | null = ctx.threadId ?? null;
 	let originNote: string | null = null;
 	if (input.thread_id !== undefined && input.thread_id !== ctx.threadId) {

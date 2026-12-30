@@ -222,4 +222,43 @@ describe("task update and cancel ownership (#867)", () => {
 		expect(await update(ctx("gone"), "alice-task")).toBe("Error: task 'alice-task' not found");
 		expect(row("alice-task")).toEqual(before);
 	});
+
+	const schedule = async (context: ToolContext, after: string) =>
+		String(
+			await createTaskTool(context).execute?.({
+				action: "schedule",
+				task_description: "follow up",
+				delay: "1h",
+				after,
+			}),
+		).trim();
+	const taskCount = () => (db.query("SELECT COUNT(*) AS n FROM tasks").get() as { n: number }).n;
+
+	it("schedule treats another user's task in after as missing (#889)", async () => {
+		addTask("alice-task", ALICE);
+		addTask("bob-task", BOB);
+		const before = taskCount();
+		expect(await schedule(ctx("t-bob"), "alice-task")).toBe("Error: task 'alice-task' not found");
+		expect(await schedule(ctx("t-bob"), "missing")).toBe("Error: task 'missing' not found");
+		expect(taskCount()).toBe(before);
+		const own = await schedule(ctx("t-bob"), "bob-task");
+		expect(row(own)).toMatchObject({
+			owner_user_id: BOB,
+			depends_on: JSON.stringify(["bob-task"]),
+		});
+	});
+
+	it("operator and system callers schedule after operator, system and legacy tasks (#889)", async () => {
+		addTask("op-task", OPERATOR);
+		addTask("system-task", SYSTEM_TASK_OWNER);
+		addTask("legacy", null);
+		addTask("alice-task", ALICE);
+		for (const caller of ["t-operator", "t-system"]) {
+			for (const dep of ["op-task", "system-task", "legacy"]) {
+				const id = await schedule(ctx(caller), dep);
+				expect(row(id)).toMatchObject({ depends_on: JSON.stringify([dep]) });
+			}
+			expect(await schedule(ctx(caller), "alice-task")).toBe("Error: task 'alice-task' not found");
+		}
+	});
 });
