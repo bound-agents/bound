@@ -801,6 +801,42 @@ describe("a recovered task waits for this host to catch up", () => {
 		expect(spoke?.maxWaitMs).toBe(5 * MINUTE);
 		expect(resolveStartupHold(transport, false)?.maxWaitMs).toBe(MINUTE);
 	});
+
+	// #943: a retry scheduled in normal running syncs, but its deliveries stay here.
+	it("delivers a retry on the host holding the delivery when a peer wins the rendezvous (#943)", async () => {
+		const peer = await boot(await makeConfigDir());
+		const host = await boot(await makeConfigDir());
+		const here = track(host);
+		const there = track(peer);
+		await here.tick();
+		await there.tick();
+		const retryAt = new Date(Date.now() - 1000).toISOString();
+		const score = (id: string, site: string) =>
+			deterministicUUID(BOUND_NAMESPACE, `firing:${id}:${retryAt}:${site}`);
+		let id = randomUUID();
+		while (score(id, peer.ctx.siteId) <= score(id, host.ctx.siteId)) id = randomUUID();
+		seedTask(host.ctx, "event", {
+			id,
+			run_count: 1,
+			consecutive_failures: 1,
+			error: "model unavailable",
+			next_run_at: retryAt,
+		});
+		addIntake(host.ctx, id);
+		sync(host, peer);
+		sync(peer, host);
+		for (let i = 0; i < 4; i++) {
+			await there.tick();
+			sync(peer, host);
+			await here.tick();
+			sync(host, peer);
+			advance(30_000);
+		}
+		expect({ here: here.seen, there: there.seen }).toEqual({
+			here: { runs: 1, delivered: 1 },
+			there: { runs: 0, delivered: 0 },
+		});
+	});
 });
 
 describe("a restart before a task's run starts", () => {
@@ -970,6 +1006,83 @@ describe("restart recovery limits", () => {
 			await settle(scheduler);
 			expect(runs).toBe(tick);
 		}
+	});
+
+	function advisoriesFor(ctx: AppContext, taskId: string): string[] {
+		return (
+			ctx.db.query("SELECT title FROM advisories WHERE detail LIKE ?").all(`%${taskId}%`) as {
+				title: string;
+			}[]
+		).map((row) => row.title);
+	}
+
+	const claimByPeer = (): Partial<Task> => ({
+		status: "claimed",
+		claimed_by: "peer",
+		claimed_at: new Date().toISOString(),
+	});
+
+	it("keeps an event's deliveries and tells the operator when its retries run out (#943)", async () => {
+		const configDir = await makeConfigDir();
+		const taskId = await interruptAt(configDir, "event", "wakeup", {
+			consecutive_failures: 4,
+			alert_threshold: 9,
+		});
+		const second = await boot(configDir);
+		expect(readTask(second.ctx, taskId)).toMatchObject({
+			status: "pending",
+			consecutive_failures: 5,
+		});
+		expect(advisoriesFor(second.ctx, taskId)).toHaveLength(1);
+		// At the limit a retry waits for a new event, which then carries these too.
+		const seen = { runs: 0, delivered: 0 };
+		const { scheduler, internals } = second.schedule(async (config) => {
+			seen.runs++;
+			seen.delivered += config.eventWakeup?.fold(100_000).folded ?? 0;
+			return OK;
+		});
+		internals.tick();
+		await settle(scheduler);
+		expect(seen.runs).toBe(0);
+		scheduler.onEvent(EVENT, {});
+		internals.tick();
+		await settle(scheduler);
+		expect(seen).toEqual({ runs: 1, delivered: 1 });
+	});
+
+	for (const type of ["cron", "heartbeat"] as const) {
+		it(`${type}: files an advisory at the alert threshold after a restart (#943)`, async () => {
+			const configDir = await makeConfigDir();
+			const taskId = await interruptAt(configDir, type, "wakeup", { consecutive_failures: 4 });
+			const second = await boot(configDir);
+			expect(readTask(second.ctx, taskId).consecutive_failures).toBe(5);
+			expect(advisoriesFor(second.ctx, taskId)).toHaveLength(1);
+		});
+	}
+
+	it("does not count a firing a peer held as an interrupted run (#943)", async () => {
+		const configDir = await makeConfigDir();
+		const first = await boot(configDir);
+		const taskId = seedTask(first.ctx, "deferred");
+		const { scheduler, internals } = first.schedule(async () => OK);
+		internals.phase1Schedule();
+		updateRow(first.ctx.db, "tasks", taskId, { ...claimByPeer() }, "peer");
+		await scheduler.processPendingTaskFire();
+		expect(fireStates(first.ctx)).toEqual(["consumed"]);
+		// The peer gives the firing back without running it, at the same instant.
+		updateRow(
+			first.ctx.db,
+			"tasks",
+			taskId,
+			{ status: "pending", claimed_by: null, claimed_at: null },
+			"peer",
+		);
+		first.crash();
+
+		const second = await boot(configDir);
+		expect(readTask(second.ctx, taskId)).toMatchObject({ consecutive_failures: 0, error: null });
+		expect(await runFor(second, 2)).toBe(1);
+		expect(readTask(second.ctx, taskId).status).toBe("completed");
 	});
 
 	it("stops retrying a deferred task after the retry limit and files an advisory", async () => {

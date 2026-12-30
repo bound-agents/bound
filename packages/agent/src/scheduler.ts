@@ -24,6 +24,7 @@ import {
 	insertRow,
 	listEventTaskIdsWithPendingIntake,
 	listEventTasksByTrigger,
+	listHostsWithLiveness,
 	listRateLimitParkTasksWithoutThread,
 	listResumeWaits,
 	releaseDurableWorkClaim,
@@ -979,6 +980,9 @@ export function taskFireIdempotencyKey(payload: TaskFirePayload): string {
 /** Attempt budget before an infrastructure-failing firing is dead-lettered. */
 const TASK_FIRE_MAX_ATTEMPTS = 3;
 
+/** How long a host without an event retry's deliveries leaves it to the host with them (#943). */
+const EVENT_RETRY_HOLDER_GRACE_MS = 2 * 60_000;
+
 export interface SchedulerConfig {
 	pollInterval?: number;
 	syncEnabled?: boolean;
@@ -1612,10 +1616,44 @@ export class Scheduler {
 			// the pending→claimed CAS before runTask, so the synced tasks row
 			// lifecycle is unchanged (R-DW17). The INSERT OR IGNORE fence on
 			// (kind, idempotency_key) dedupes re-enqueues while next_run_at is unchanged.
-			if (shouldDispatchHere(this.ctx.db, task, this.ctx.hostName, this.ctx.siteId)) {
+			if (this.shouldScheduleHere(task)) {
 				this.enqueueTaskFire(task);
 			}
 		}
+	}
+
+	/**
+	 * An event retry's deliveries never sync, so the host holding them fires it
+	 * whatever the rendezvous says, and other hosts wait a grace period for that
+	 * claim to sync before they follow the rendezvous (#943).
+	 */
+	private shouldScheduleHere(task: Task): boolean {
+		if (task.type === "event" && task.thread_id !== null && task.next_run_at !== null) {
+			if (countPendingIntakeDurableWork(this.ctx.db, task.thread_id) > 0) {
+				return shouldDispatchHere(
+					this.ctx.db,
+					{ ...task, next_run_at: null },
+					this.ctx.hostName,
+					this.ctx.siteId,
+				);
+			}
+			if (
+				Date.parse(task.next_run_at) > Date.now() - EVENT_RETRY_HOLDER_GRACE_MS &&
+				this.hasLivePeer()
+			) {
+				return false;
+			}
+		}
+		return shouldDispatchHere(this.ctx.db, task, this.ctx.hostName, this.ctx.siteId);
+	}
+
+	/** Whether another host has been seen within the rendezvous liveness window. */
+	private hasLivePeer(): boolean {
+		const cutoff = Date.now() - EVENT_RETRY_HOLDER_GRACE_MS - 3 * 60_000;
+		return listHostsWithLiveness(this.ctx.db).some((row) => {
+			const ts = row.modified_at ?? row.online_at;
+			return row.site_id !== this.ctx.siteId && !!ts && Date.parse(ts) >= cutoff;
+		});
 	}
 
 	/**

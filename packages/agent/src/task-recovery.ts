@@ -82,14 +82,40 @@ function interruptedRunUpdates(
 			: { ...updates, next_run_at: retryAt };
 	}
 	if (task.type === "event") {
-		const retry = failures < MAX_EVENT_TASK_FAILURE_BACKOFFS && task.thread_id !== null;
-		// The run already consumed its deliveries; without them a retry has no work.
-		if (retry && task.thread_id && startedAt) {
+		// The run already consumed its deliveries. Reopen them even at the retry
+		// limit: the next event then carries them, and none is lost (#943).
+		if (task.thread_id && startedAt) {
 			reopenConsumedIntakeDurableWork(db, siteId, task.thread_id, startedAt);
 		}
 		return { ...updates, next_run_at: null };
 	}
 	return { ...updates, next_run_at: nextRecurringRun(task, logger) };
+}
+
+/**
+ * A firing this host consumed without evidence that it ran here: a peer may
+ * have held the task, which is no interruption (#943). It still needs a new
+ * instant, because the consumed row blocks enqueueing this one again.
+ */
+function spentInstantUpdates(task: Task, logger: Logger): Partial<Task> {
+	if (task.type === "deferred") {
+		return { next_run_at: new Date(Date.now() + RESTART_RETRY_DELAY_MS).toISOString() };
+	}
+	return { next_run_at: task.type === "event" ? null : nextRecurringRun(task, logger) };
+}
+
+/** Why the operator should hear about a recovered task, if at all (#943). */
+function recoveryAlert(task: Task, updates: Partial<Task>): string | null {
+	if (updates.status === "failed") return null;
+	const failures = updates.consecutive_failures;
+	if (failures === undefined || failures === (task.consecutive_failures ?? 0)) return null;
+	if (task.type === "event" && failures === MAX_EVENT_TASK_FAILURE_BACKOFFS) {
+		return `Event task ${task.id} was ${RESTART_ERROR} ${failures} times in a row and will not retry by itself. Its deliveries are kept and run with the next event.`;
+	}
+	if (task.type !== "deferred" && failures === task.alert_threshold) {
+		return `Task ${task.id} was ${RESTART_ERROR} ${failures} times in a row.`;
+	}
+	return null;
 }
 
 /**
@@ -111,7 +137,7 @@ export function recoverInterruptedTasks(db: Database, siteId: string, logger: Lo
 	discardUnfinishedTaskFires(db, siteId);
 	releaseProcessingIntakeDurableWork(db, siteId);
 
-	const candidates: Array<{ task: Task; startedAt: string | null }> = [];
+	const candidates: Array<{ task: Task; startedAt: string | null; spent?: boolean }> = [];
 	for (const task of listTasksHeldBySite(db, siteId)) {
 		candidates.push({ task, startedAt: task.claimed_at });
 	}
@@ -123,12 +149,12 @@ export function recoverInterruptedTasks(db: Database, siteId: string, logger: Lo
 		const ranHere = wakeup?.host_origin === siteId;
 		const key = taskFireIdempotencyKey({ task_id: task.id, scheduled_at: task.next_run_at });
 		if (ranHere || hasConsumedDurableWork(db, siteId, "task_fire", key)) {
-			candidates.push({ task, startedAt: ranHere ? wakeup.created_at : null });
+			candidates.push({ task, startedAt: ranHere ? wakeup.created_at : null, spent: !ranHere });
 		}
 	}
 
 	let recovered = 0;
-	for (const { task, startedAt } of candidates) {
+	for (const { task, startedAt, spent } of candidates) {
 		try {
 			const updates = withTx(db, () => {
 				let next: Partial<Task>;
@@ -140,6 +166,8 @@ export function recoverInterruptedTasks(db: Database, siteId: string, logger: Lo
 								? null
 								: new Date(Date.now() + RESTART_RETRY_DELAY_MS).toISOString(),
 					};
+				} else if (spent) {
+					next = spentInstantUpdates(task, logger);
 				} else {
 					const finishedAt =
 						startedAt && task.thread_id
@@ -171,21 +199,36 @@ export function recoverInterruptedTasks(db: Database, siteId: string, logger: Lo
 				status: updates.status,
 				nextRunAt: updates.next_run_at,
 			});
-			if (updates.status === "failed") {
+			const alert = recoveryAlert(task, updates);
+			if (updates.status === "failed" || alert) {
 				createAdvisory(
 					db,
-					{
-						type: "general",
-						status: "proposed",
-						title: "Task stopped after repeated interruptions",
-						detail: `Deferred task ${task.id} was ${RESTART_ERROR} with no retries left. It will not run again.`,
-						action: "Check what the task already did, then schedule a replacement if it is needed.",
-						impact: "The task's remaining work is not being done.",
-						evidence: JSON.stringify({
-							taskId: task.id,
-							consecutiveFailures: updates.consecutive_failures,
-						}),
-					},
+					alert
+						? {
+								type: "general",
+								status: "proposed",
+								title: `Task has failed ${updates.consecutive_failures} times consecutively`,
+								detail: alert,
+								action: "Check why the host keeps restarting during this task's runs.",
+								impact: "The task's work is delayed until it runs again.",
+								evidence: JSON.stringify({
+									taskId: task.id,
+									consecutiveFailures: updates.consecutive_failures,
+								}),
+							}
+						: {
+								type: "general",
+								status: "proposed",
+								title: "Task stopped after repeated interruptions",
+								detail: `Deferred task ${task.id} was ${RESTART_ERROR} with no retries left. It will not run again.`,
+								action:
+									"Check what the task already did, then schedule a replacement if it is needed.",
+								impact: "The task's remaining work is not being done.",
+								evidence: JSON.stringify({
+									taskId: task.id,
+									consecutiveFailures: updates.consecutive_failures,
+								}),
+							},
 					siteId,
 					task.thread_id ?? null,
 				);
