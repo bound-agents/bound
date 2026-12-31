@@ -4,7 +4,15 @@
  * read through {@link ToolCallDispatcherSource} on every access, never copied.
  */
 import type { AppContext } from "@bound/core";
-import { findThreadOwnerId, takeEarlyBackgroundResult, withTx } from "@bound/core";
+import {
+	enqueueClientToolCall,
+	expireClientToolCallIfInFlight,
+	findClientCallResult,
+	findThreadOwnerId,
+	getClientToolCallStatus,
+	takeEarlyBackgroundResult,
+	withTx,
+} from "@bound/core";
 import type { LoopWaitOutcome, ParsedToolCall, ToolExecutionResult } from "@bound/loop";
 import { shouldRetryRelayCall, traceLoopWait } from "@bound/loop";
 import type { McpAppBinding } from "@bound/sandbox";
@@ -14,11 +22,12 @@ import {
 	capToolResultContent,
 	describeRetiredShellTool,
 	formatError,
+	injectTraceContext,
 } from "@bound/shared";
 import { createShellOutputBuffer } from "@bound/shared/shell-output";
 import type { Context } from "@opentelemetry/api";
-import { SpanStatusCode, trace } from "@opentelemetry/api";
-import { firstValueFrom, type Observable } from "rxjs";
+import { context, SpanStatusCode, trace } from "@opentelemetry/api";
+import { filter, firstValueFrom, type Observable } from "rxjs";
 import {
 	buildCommandOutput,
 	insertThreadMessage,
@@ -26,11 +35,14 @@ import {
 } from "./agent-loop-utils";
 import type { BashLike } from "./bound-agent-loop";
 import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
+import { clientToolWaitMs } from "./client-tool-wait";
+import { resolveClientSessionHost } from "./delegation";
 import { isRelayRequest, type RelayToolCallRequest } from "./mcp-bridge";
 import { recordAgentOperationalMetric, recordAgentToolDuration } from "./operational-metrics";
-import { resolveTopologyRole } from "./relay-router";
+import { type EligibleHost, resolveTopologyRole } from "./relay-router";
 import { createRelayWait$, RELAY_TOOL_WAIT_TIMEOUT_MS, type RelayWaitResult } from "./relay-wait$";
-import { fromAbortSignal } from "./rx-utils";
+import { fromAbortSignal, fromEventBus, pollUntil$ } from "./rx-utils";
+import { routeClientToolCall } from "./satellite-routing";
 import { persistImageBlocksAsFileRefs } from "./tool-result-images";
 import {
 	buildOffloadMessage,
@@ -117,6 +129,22 @@ export interface ToolResolveOptions {
 	/** Runs the relay wait; the loop enters its RELAY_WAIT phase around it. */
 	duringRelayWait<T>(wait: () => Promise<T>): Promise<T>;
 }
+
+/** A client call's result; `sessionPersisted` means the client session already stored its row. */
+export type ClientInlineResult = ToolExecutionResult & { sessionPersisted?: boolean };
+
+/**
+ * Where an inline client call goes. `local` is waited on with
+ * {@link ToolCallDispatcher.awaitClientInline}; `remote` is relayed to the
+ * session host by the caller; `copy` is a satellite-to-satellite copy; `none`
+ * means no live session anywhere.
+ */
+export type ClientInlineRoute =
+	| { kind: "error"; content: string }
+	| { kind: "copy"; source: string }
+	| { kind: "local"; connectionId: string }
+	| { kind: "remote"; host: EligibleHost; ref?: string }
+	| { kind: "none" };
 
 /**
  * The state a dispatch reads. Each is a function so every access sees the
@@ -932,6 +960,145 @@ export class ToolCallDispatcher {
 				this.commandResultContent(result.stdout, result.stderr, result.exitCode),
 			),
 			exitCode: result.exitCode,
+		};
+	}
+
+	/**
+	 * Route one client call for an inline caller, as the loop routes it (#547,
+	 * #673, #1060). `sessionThreadIds` are the threads whose sessions serve the
+	 * call (an aux thread passes itself and its parent); the last one is looked up
+	 * for a session host when no local connection serves it. For a thread with no
+	 * parent that is the thread's own session host, as the main loop looks it up;
+	 * AuxAgentLoop returns no host in that case.
+	 */
+	routeClientInline(
+		toolCall: ParsedToolCall,
+		opts: { connectionId?: string; sessionThreadIds?: string[] } = {},
+	): ClientInlineRoute {
+		const threadIds = opts.sessionThreadIds ?? [this.config.threadId];
+		const route = routeClientToolCall(this.ctx.db, {
+			threadIds,
+			localSiteId: this.ctx.siteId,
+			toolName: toolCall.name,
+			args: toolCall.input,
+		});
+		if (route.kind === "error") return { kind: "error", content: route.error };
+		if (route.kind === "satellite-copy") return { kind: "copy", source: route.source };
+		let connectionId = opts.connectionId;
+		if (route.kind === "local" && route.connectionId) connectionId = route.connectionId;
+		if (connectionId && route.kind !== "remote") return { kind: "local", connectionId };
+		const host =
+			route.kind === "remote"
+				? route.host
+				: resolveClientSessionHost(
+						this.ctx.db,
+						threadIds[threadIds.length - 1] ?? this.config.threadId,
+						this.ctx.siteId,
+					);
+		if (!host) return { kind: "none" };
+		return route.kind === "remote"
+			? { kind: "remote", host, ref: route.ref }
+			: { kind: "remote", host };
+	}
+
+	/**
+	 * Run one client call on a local connection and wait for its answer without
+	 * stopping a loop. The call is queued under the model's call ID as
+	 * `inline_owned`; the client session's WS handler stores the synced
+	 * `tool_result` row, so a result comes back `sessionPersisted` and the caller
+	 * only pairs it. The wait budget starts when the call is sent (admission can
+	 * queue it). On timeout or `signal` the entry is expired, if still in flight,
+	 * with `client_tool_call:cancel`; the caller stores the returned error.
+	 */
+	async awaitClientInline(
+		toolCall: ParsedToolCall,
+		opts: { connectionId: string; signal?: AbortSignal; callMessage?: string },
+	): Promise<ClientInlineResult> {
+		const threadId = this.config.threadId;
+		const entryId = enqueueClientToolCall(
+			this.ctx.db,
+			threadId,
+			{ call_id: toolCall.id, tool_name: toolCall.name, arguments: toolCall.input },
+			opts.connectionId,
+			{ inlineOwned: true, callMessage: opts.callMessage },
+		);
+		const tracker = this.config.handleMessageTracker;
+		const dispatchCtx = tracker
+			? (tracker.openDispatch(threadId, toolCall.id, toolCall.name, entryId) as Context)
+			: context.active();
+		const traceContext = context.with(dispatchCtx, () => injectTraceContext());
+		this.ctx.eventBus.emit("client_tool_call:created", {
+			threadId,
+			callId: toolCall.id,
+			entryId,
+			toolName: toolCall.name,
+			arguments: toolCall.input,
+			traceContext,
+		});
+
+		const read = () => findClientCallResult(this.ctx.db, threadId, toolCall.id, entryId);
+		const waitMs = clientToolWaitMs(toolCall.input);
+		let deadline: number | undefined;
+		const outcome = await traceLoopWait(
+			"loop.client_tool_wait",
+			waitMs,
+			() =>
+				firstValueFrom(
+					pollUntil$(
+						() => {
+							if (read()) return "resolved" as const;
+							const status = getClientToolCallStatus(this.ctx.db, entryId);
+							if (status === "processing") {
+								deadline ??= performance.now() + waitMs;
+								if (performance.now() >= deadline) return "timeout" as const;
+							} else if (status !== "pending") {
+								return "dropped" as const;
+							}
+							return null;
+						},
+						{
+							pollIntervalMs: 150,
+							wake$: fromEventBus(this.ctx.eventBus, "message:created").pipe(
+								filter((event) => event.thread_id === threadId),
+							),
+							aborted$: fromAbortSignal(opts.signal),
+						},
+					),
+					{ defaultValue: "aborted" as const },
+				),
+			(value) => (value === "dropped" ? "aborted" : value),
+			{
+				attributes: { "tool.name": toolCall.name, "tool.call_id": toolCall.id },
+				detachFromPhase: true,
+			},
+		);
+		const row = read();
+		if (row) {
+			return {
+				content: row.content,
+				exitCode: row.isError ? 1 : 0,
+				durationMs: 0,
+				sessionPersisted: true,
+			};
+		}
+		if (expireClientToolCallIfInFlight(this.ctx.db, entryId)) {
+			this.ctx.eventBus.emit("client_tool_call:cancel", {
+				threadId,
+				entryId,
+				callId: toolCall.id,
+				reason: outcome === "aborted" ? "aborted" : "timeout",
+			});
+		}
+		const explanation =
+			outcome === "timeout"
+				? "timed out; check whether it ran before repeating it"
+				: outcome === "aborted"
+					? "was cancelled before returning a result"
+					: "lost its session before returning a result";
+		return {
+			content: `Error: client tool "${toolCall.name}" ${explanation}`,
+			exitCode: 1,
+			durationMs: 0,
 		};
 	}
 }
