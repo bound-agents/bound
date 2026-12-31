@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { acknowledgeBatch, type DispatchEntry } from "@bound/core";
+import { acknowledgeBatch, type DispatchEntry, FINISHED_TURN_SQL } from "@bound/core";
 import { isClientToolInterface } from "@bound/shared";
 import { z } from "zod";
 import { predictCacheState } from "./cache-prediction";
@@ -199,7 +199,9 @@ export function selectWarmPokeTargets(db: Database, options: WarmPokeSelectionOp
 
 		// Must have prior inference (something to keep cached).
 		const turnRow = db
-			.query("SELECT created_at FROM turns WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1")
+			.query(
+				`SELECT created_at FROM turns WHERE thread_id = ? AND ${FINISHED_TURN_SQL} ORDER BY created_at DESC LIMIT 1`,
+			)
 			.get(threadId);
 		if (!turnRow) continue;
 		const turn = turnRowSchema.parse(turnRow);

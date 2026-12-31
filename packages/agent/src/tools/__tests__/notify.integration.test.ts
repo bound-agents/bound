@@ -439,4 +439,34 @@ describe("notify synchronous integration", () => {
 			expect(meta.introspect_response_id).toContain(correlationId2);
 		});
 	});
+
+	describe("open turns (#1087)", () => {
+		it("keeps waiting when an open turn follows an error turn", async () => {
+			const tool = createNotifyTool(ctx);
+			const at = (ms: number) => new Date(Date.now() + ms).toISOString();
+			for (const [id, status, offset] of [
+				["err", "error", 0],
+				["open", "open", 1000],
+			] as const) {
+				insertRow(
+					db,
+					"turns",
+					{
+						id,
+						thread_id: targetThreadId,
+						model_id: "m",
+						tokens_in: 0,
+						tokens_out: 0,
+						status,
+						created_at: at(offset),
+						modified_at: at(offset),
+						deleted: 0,
+					},
+					ctx.siteId,
+				);
+			}
+			const result = await tool.execute({ thread_id: targetThreadId, message: "q", timeout: 150 });
+			expect(result).toContain("timed out");
+		});
+	});
 });

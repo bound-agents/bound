@@ -175,6 +175,25 @@ describe("emitted-content helpers", () => {
 			expect(m?.cost_usd).toBe(0.5);
 			expect(m?.tokens_in).toBe(10);
 			expect(m?.tokens_out).toBe(5);
+
+			// #1087: a later open turn has no usage yet and is not the latest finished turn.
+			insertRow(
+				env.db,
+				"turns",
+				{
+					id: crypto.randomUUID(),
+					thread_id: env.threadId,
+					model_id: "stub",
+					tokens_in: 0,
+					tokens_out: 0,
+					status: "open",
+					created_at: "2026-01-01T00:05:00.000Z",
+					modified_at: "2026-01-01T00:05:00.000Z",
+					deleted: 0,
+				},
+				env.siteId,
+			);
+			expect(latestTurnMetrics(env.db)?.cost_usd).toBe(0.5);
 		} finally {
 			env.close();
 		}

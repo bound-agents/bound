@@ -955,6 +955,55 @@ describe("LineView — live WS events and polling", () => {
 		expect(note?.textContent).toBe("\u00b7 fallback from opus-4.8");
 	});
 
+	it("keeps the substitution chip and original model when an open turn follows (#1087)", async () => {
+		const threadId = "thread-abc-1234567890";
+		dom = installDom();
+		dom.route("GET", new RegExp(`/api/threads/${threadId}$`), () => thread());
+		dom.route("GET", new RegExp(`/api/threads/${threadId}/messages`), () => [
+			{
+				id: "a1",
+				role: "assistant",
+				content: "answer",
+				model_id: "gpt-5.6-sol",
+				created_at: "2026-11-19T01:00:05.000Z",
+			},
+		]);
+		dom.route("GET", new RegExp(`/api/threads/${threadId}/status`), () => status());
+		dom.route("GET", "/api/status/models", () => ({ models: [], default: "" }));
+		dom.route("GET", new RegExp(`/api/threads/${threadId}/provenance`), () => ({
+			turns: [
+				{
+					id: "turn-1",
+					created_at: "2026-11-19T01:00:00.000Z",
+					model_id: "gpt-5.6-sol",
+					route_id: "site-hub:codex:sol",
+					substituted_from: "opus-4.8",
+					status: "ok",
+					cost_usd: 0.5,
+					attempts: null,
+				},
+				{
+					id: "turn-2",
+					created_at: "2026-11-19T01:05:00.000Z",
+					model_id: "gpt-5.6-sol",
+					route_id: "site-hub:codex:sol",
+					substituted_from: null,
+					status: "open",
+					cost_usd: null,
+					attempts: null,
+				},
+			],
+		}));
+		const Component = (await import("../../views/LineView.svelte")).default;
+		const { target } = await dom.mount(Component, { threadId });
+		await openSockets(dom);
+		await dom.settle();
+		const chip = target.querySelector(".chip");
+		expect(chip?.querySelector(".name")?.textContent).toBe("opus-4.8");
+		expect(chip?.querySelector(".sub")?.textContent).toContain("gpt-5.6-sol");
+		expect(chip?.querySelector(".via")).not.toBeNull();
+	});
+
 	// --- Live `llm:fallback` substitution notice lifetime (#391) ---
 
 	const normalTurn = (id: string, created_at: string) => ({

@@ -27,9 +27,11 @@ export function buildRouteFailover(
 	window = FAILOVER_WINDOW,
 	threshold = FAILOVER_THRESHOLD,
 ): RouteFailoverInfo | null {
-	const sorted = [...turns].sort((a, b) =>
-		a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0,
-	);
+	// An open turn has not finished (#1087): it neither takes a window slot nor
+	// names the serving route.
+	const sorted = turns
+		.filter((t) => t.status !== "open")
+		.sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0));
 	const recent = sorted.slice(-window);
 	if (recent.length === 0) return null;
 	const failures = new Map<string, { count: number; lastTurnId: string }>();

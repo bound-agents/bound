@@ -3,6 +3,18 @@ import { sql } from "kysely";
 import { getAll, getOne, queryBuilder } from "../query-builder";
 
 /**
+ * SQL condition that keeps only finished turns. An external turn writes its
+ * row with status `open` when it starts and updates it when it ends
+ * (2026-12-29-antigravity-external-turns.md R-ET143, R-ET146); until then it
+ * has zero usage and must not count as a completed turn in route selection,
+ * cache measurement, notifications, metrics, or labels (R-ET150). Legacy rows
+ * with a NULL status are finished.
+ */
+export const FINISHED_TURN_SQL = "(status IS NULL OR status <> 'open')";
+
+const finishedTurn = sql<boolean>`(status IS NULL OR status <> 'open')`;
+
+/**
  * Latest OK turn for a thread, projecting the columns thread-sticky routing
  * needs (2026-11-21-model-routing.md §5.3). "OK" follows the turns status
  * convention where legacy `NULL` means ok (`status IS NULL OR status = 'ok'`),
@@ -106,8 +118,10 @@ export function listTurnsByThread(db: Database, threadId: string): TurnProvenanc
 }
 
 /**
- * Latest live turn for a thread, projecting only the cache-state columns needed
- * by the predictor. Break timestamp ties by insertion order, as for routing.
+ * Latest live finished turn for a thread, projecting only the cache-state
+ * columns needed by the predictor. An open turn has not reported cache usage
+ * yet, so it is skipped (R-ET150). Break timestamp ties by insertion order, as
+ * for routing.
  */
 export function findLatestTurnCacheStateByThread(
 	db: Database,
@@ -124,6 +138,7 @@ export function findLatestTurnCacheStateByThread(
 			.select(["created_at", "tokens_cache_read", "tokens_cache_write"])
 			.where("thread_id", "=", threadId)
 			.where("deleted", "=", 0)
+			.where(finishedTurn)
 			.orderBy("created_at", "desc")
 			.orderBy(sql`rowid`, "desc")
 			.limit(1),
@@ -142,6 +157,9 @@ export function findLatestTurnCacheStateByThread(
  * milliseconds, or `null` when the route has no two-consecutive-turns-with-a-
  * following-read history (the caller then falls back to the last requested
  * lifetime).
+ *
+ * Open turns (R-ET150) are left out, so an open turn between two finished
+ * ones neither breaks nor shortens the gap between them.
  *
  * Lookback bound: only turns created within the last 24h (`nowIso - 24h`) are
  * considered. 24h is not an invented constant — it is the longest cache
@@ -165,6 +183,7 @@ export function computeEffectiveCacheWindowMs(
 			.where("route_id", "=", routeId)
 			.where("deleted", "=", 0)
 			.where("created_at", ">=", sinceIso)
+			.where(finishedTurn)
 			.orderBy("thread_id", "asc")
 			.orderBy("created_at", "asc")
 			.orderBy(sql`rowid`, "asc"),
@@ -219,6 +238,7 @@ export function listContextDebugTurnsByThread(
 			])
 			.where("thread_id", "=", threadId)
 			.where("context_debug", "is not", null)
+			.where(finishedTurn)
 			.orderBy("created_at", "asc"),
 	);
 }
@@ -235,14 +255,16 @@ export function findMaxTurnCreatedAtByThreadAndTask(
 			.selectFrom("turns")
 			.select((eb) => eb.fn.max<string | null>("created_at").as("last_turn_at"))
 			.where("thread_id", "=", threadId)
-			.where("task_id", "=", taskId),
+			.where("task_id", "=", taskId)
+			.where(finishedTurn),
 	);
 }
 
 /**
  * Site id of the host that recorded the thread's most recent turn. A loop
  * records every turn under its own site id, so this names the host that last
- * ran (or is running) the thread's loop. `null` when the thread has no turn,
+ * ran (or is running) the thread's loop. An open turn counts: it is the turn
+ * running now (R-ET149). `null` when the thread has no turn,
  * or when the database has no `turns` table: `turns` comes from
  * `applyMetricsSchema`, which a database set up by `applySchema` alone lacks.
  */

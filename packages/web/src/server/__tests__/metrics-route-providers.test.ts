@@ -42,6 +42,16 @@ async function fetchMetrics(): Promise<MetricsResponse> {
 }
 
 describe("metrics routes: byProvider", () => {
+	it("leaves open turns out of counts and totals (#1087)", async () => {
+		seed("a", "site1:copilot:gpt-6-sol", { cost: 0.5 });
+		seed("b", "site1:copilot:gpt-6-sol", { tin: 0, tout: 0, cost: 0, status: "open" });
+
+		const { tokens } = await fetchMetrics();
+		expect(tokens.totals.turn_count).toBe(1);
+		expect(tokens.byProvider[0]?.turn_count).toBe(1);
+		expect(tokens.byModel[0]?.turn_count).toBe(1);
+	});
+
 	it("groups turns by the provider segment of route_id across sites and backends", async () => {
 		seed("a", "site1:bedrock-main:anthropic.claude-opus-5-5", { cost: 0.5 });
 		seed("b", "site2:bedrock-main:amazon.nova-lite-v1:0", { cost: 0.25, status: "error" });

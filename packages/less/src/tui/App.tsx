@@ -51,6 +51,7 @@ import {
 	buildMessageProvenanceMap,
 	buildSiteHostIndex,
 	describeTurnProvenance,
+	latestFinishedTurn,
 	modelAvailability,
 	toLogicalModel,
 } from "./util/model-provenance";
@@ -640,9 +641,7 @@ export function App({
 	);
 	// Latest turn's failover host, for the status bar.
 	const latestProvenance = useMemo(() => {
-		const last = [...turnProvenance].sort(
-			(a, b) => Date.parse(a.created_at) - Date.parse(b.created_at),
-		)[turnProvenance.length - 1];
+		const last = latestFinishedTurn(turnProvenance);
 		return last ? describeTurnProvenance(last, siteHosts) : null;
 	}, [turnProvenance, siteHosts]);
 	// Serving model for the status bar: the live turn's model, else the latest

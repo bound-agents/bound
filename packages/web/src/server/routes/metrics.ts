@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { type ApiUsageBucket, summarizeApiUsage } from "@bound/core";
+import { type ApiUsageBucket, FINISHED_TURN_SQL, summarizeApiUsage } from "@bound/core";
 import { Hono } from "hono";
 
 /**
@@ -268,11 +268,11 @@ const CANONICAL_MODEL_SQL = `CASE
 	ELSE model_id
 END`;
 
-/** In-range, non-deleted turns with the canonical model key attached. */
+/** In-range, non-deleted, finished turns (R-ET150) with the canonical model key attached. */
 const canonicalTurnsSql = (extraWhere = "") =>
 	`(SELECT *, ${CANONICAL_MODEL_SQL} AS canonical_model_id
 		FROM turns
-		WHERE created_at BETWEEN ? AND ? AND deleted = 0${extraWhere ? ` AND ${extraWhere}` : ""})`;
+		WHERE created_at BETWEEN ? AND ? AND deleted = 0 AND ${FINISHED_TURN_SQL}${extraWhere ? ` AND ${extraWhere}` : ""})`;
 
 export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) {
 	const pricingById = new Map<string, BackendPricing>();
@@ -475,7 +475,7 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 					COUNT(*) as turn_count,
 					SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error_count
 				FROM turns
-				WHERE created_at BETWEEN ? AND ? AND deleted = 0`,
+				WHERE created_at BETWEEN ? AND ? AND deleted = 0 AND ${FINISHED_TURN_SQL}`,
 				)
 				.get(fromISO, toISO) as {
 				tokens_in: number | null;
@@ -501,7 +501,7 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 					COUNT(*) as turn_count,
 					SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END) as error_count
 				FROM turns
-				WHERE created_at BETWEEN ? AND ? AND deleted = 0
+				WHERE created_at BETWEEN ? AND ? AND deleted = 0 AND ${FINISHED_TURN_SQL}
 				GROUP BY route_id`,
 				)
 				.all(fromISO, toISO) as Array<
@@ -701,7 +701,7 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 					SUM(CASE WHEN json_extract(context_debug, '$.budgetPressure') = 1 THEN 1 ELSE 0 END) as budget_pressure_count,
 					AVG(COALESCE(CAST(json_extract(context_debug, '$.truncated') AS INTEGER), 0)) as avg_truncated_messages
 				FROM turns
-				WHERE created_at BETWEEN ? AND ? AND context_debug IS NOT NULL AND deleted = 0`,
+				WHERE created_at BETWEEN ? AND ? AND context_debug IS NOT NULL AND deleted = 0 AND ${FINISHED_TURN_SQL}`,
 				)
 				.get(fromISO, toISO) as {
 				total_turns_with_debug: number | null;
@@ -722,6 +722,7 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 				WHERE created_at BETWEEN ? AND ?
 					AND context_debug IS NOT NULL
 					AND deleted = 0
+					AND ${FINISHED_TURN_SQL}
 					AND COALESCE(tokens_cache_read, 0) + tokens_in > 0
 				ORDER BY created_at DESC
 				LIMIT 1`,
@@ -741,7 +742,7 @@ export function createMetricsRoutes(_db: Database, backends?: BackendPricing[]) 
 					AVG(CAST(json_extract(context_debug, '$.totalEstimated') AS REAL) /
 						NULLIF(CAST(json_extract(context_debug, '$.contextWindow') AS INTEGER), 0)) as avg_context_utilization
 				FROM turns
-				WHERE created_at BETWEEN ? AND ? AND context_debug IS NOT NULL AND deleted = 0
+				WHERE created_at BETWEEN ? AND ? AND context_debug IS NOT NULL AND deleted = 0 AND ${FINISHED_TURN_SQL}
 				GROUP BY date
 				ORDER BY date ASC`,
 				)

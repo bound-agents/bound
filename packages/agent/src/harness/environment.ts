@@ -298,7 +298,7 @@ export function latestTurnMetrics(db: Database): LatestTurnMetrics | null {
 	return (
 		db
 			.query<LatestTurnMetrics, []>(
-				"SELECT cost_usd, tokens_in, tokens_out FROM turns ORDER BY created_at DESC, rowid DESC LIMIT 1",
+				"SELECT cost_usd, tokens_in, tokens_out FROM turns WHERE (status IS NULL OR status <> 'open') ORDER BY created_at DESC, rowid DESC LIMIT 1",
 			)
 			.get() ?? null
 	);

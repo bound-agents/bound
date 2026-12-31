@@ -21,6 +21,7 @@ import {
 	classifyAlert,
 	describeTurnProvenance,
 	formatFallbackPolicy,
+	latestFinishedTurn,
 	modelAvailability,
 	readMessageProvenance,
 	toLogicalModel,
@@ -383,6 +384,22 @@ describe("turn provenance (#392)", () => {
 		});
 	});
 
+	it("never labels a reply with a later open turn (#1087)", () => {
+		const map = buildMessageProvenanceMap(
+			[msg({ id: "reply", created_at: "2026-12-03T00:00:10Z" })],
+			[
+				turn({
+					substituted_from: "claude-opus-5-5",
+					model_id: "sonnet-backend",
+					created_at: "2026-12-03T00:00:05Z",
+				}),
+				turn({ id: "open", model_id: "other", status: "open", created_at: "2026-12-03T00:00:08Z" }),
+			],
+			hosts,
+		);
+		expect(map.get("reply")?.servedModel).toBe("sonnet-backend");
+	});
+
 	it("pairs assistant messages to the latest prior turn and round-trips metadata", () => {
 		const messages = [
 			msg({ id: "early", created_at: "2026-12-03T00:00:01Z" }),
@@ -443,6 +460,18 @@ describe("turn provenance (#392)", () => {
 		const out = lastFrame() ?? "";
 		expect(out).toContain("fallback: sonnet-backend served (requested claude-opus-5-5)");
 		expect(out).toContain("failover: served via MSI");
+	});
+
+	it("latestFinishedTurn skips an open turn for the status bar (#1087)", () => {
+		const finished = turn({
+			id: "t1",
+			created_at: "2026-01-01T00:00:00Z",
+			substituted_from: "claude-opus-5-5",
+			status: "error",
+		});
+		const open = turn({ id: "t2", created_at: "2026-01-01T00:05:00Z", status: "open" });
+		expect(latestFinishedTurn([open, finished])?.id).toBe("t1");
+		expect(latestFinishedTurn([open])).toBeNull();
 	});
 });
 

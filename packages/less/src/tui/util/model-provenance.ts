@@ -181,8 +181,10 @@ export function messageWrittenAt(message: Pick<Message, "created_at" | "modified
 }
 
 /**
- * Pair each assistant message with the latest turn recorded at or before it
- * (the same rule attach uses for cache usage) and return the annotations.
+ * Pair each assistant message with the latest finished turn recorded at or
+ * before it (the same rule attach uses for cache usage) and return the
+ * annotations. An open turn (status `open`) has not served anything yet, so it
+ * never labels a reply.
  */
 export function buildMessageProvenanceMap(
 	messages: readonly Message[],
@@ -191,7 +193,9 @@ export function buildMessageProvenanceMap(
 ): Map<string, MessageProvenance> {
 	const out = new Map<string, MessageProvenance>();
 	if (turns.length === 0) return out;
-	const ordered = [...turns].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+	const ordered = turns
+		.filter((turn) => turn.status !== "open")
+		.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
 	for (const message of messages) {
 		if (message.role !== "assistant") continue;
 		const t = messageWrittenAt(message);
@@ -205,6 +209,21 @@ export function buildMessageProvenanceMap(
 		if (provenance) out.set(message.id, provenance);
 	}
 	return out;
+}
+
+/**
+ * The latest finished turn (#1087): an open turn has not served anything, so the
+ * status bar reads the newest turn of any other status.
+ */
+export function latestFinishedTurn(
+	turns: readonly TurnProvenanceInfo[],
+): TurnProvenanceInfo | null {
+	let latest: TurnProvenanceInfo | null = null;
+	for (const turn of turns) {
+		if (turn.status === "open") continue;
+		if (!latest || Date.parse(turn.created_at) >= Date.parse(latest.created_at)) latest = turn;
+	}
+	return latest;
 }
 
 /** Fold provenance annotations into message metadata (`metadata.provenance`). */

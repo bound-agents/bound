@@ -65,7 +65,7 @@ WHERE thread_id = '<thread_id>' AND deleted = 0
 ORDER BY created_at;
 ```
 
-`status` is `'ok'`, `'error'`, or `'aborted'`. `relay_target` is `NULL` when inference ran on `host_origin`.
+`status` is `'ok'`, `'error'`, `'aborted'`, or `'open'` (legacy rows may be `NULL`, meaning ok). An `open` turn has started and not ended yet and has zero usage; leave it out of cost and count queries with `status IS NULL OR status <> 'open'`. `relay_target` is `NULL` when inference ran on `host_origin`.
 
 **What tools ran in a thread, and which failed?**
 

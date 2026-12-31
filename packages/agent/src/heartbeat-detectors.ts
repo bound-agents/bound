@@ -65,7 +65,7 @@ function detectCostSpikes(db: Database, selfTaskId?: string): DetectorResult {
 		.prepare(
 			`SELECT task_id, COUNT(*) AS turns, SUM(tokens_in) AS tokens_in, SUM(tokens_out) AS tokens_out
 			 FROM turns
-			 WHERE created_at > ?
+			 WHERE created_at > ? AND (status IS NULL OR status <> 'open')
 			 GROUP BY task_id
 			 HAVING COUNT(*) > 20 OR SUM(tokens_in) > 500000
 			 ORDER BY tokens_in DESC`,

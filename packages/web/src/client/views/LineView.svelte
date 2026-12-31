@@ -909,8 +909,11 @@
 	// non-default route is in play — approximated here by a turn carrying a
 	// `substituted_from` (ran off its preferred model/route).
 	const latestTurn = $derived.by((): TurnProvenanceInfo | null => {
-		if (turnProvenance.length === 0) return null;
-		return turnProvenance.reduce((a, b) => (a.created_at >= b.created_at ? a : b));
+		// An open turn has not finished (#1087): it carries no outcome, so the
+		// chip and the next turn's requested model read the latest finished turn.
+		const finished = turnProvenance.filter((t) => t.status !== "open");
+		if (finished.length === 0) return null;
+		return finished.reduce((a, b) => (a.created_at >= b.created_at ? a : b));
 	});
 
 	// The model a hint-less thread's next turn requests (#390): a temporary

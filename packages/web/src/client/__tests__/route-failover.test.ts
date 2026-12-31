@@ -71,4 +71,25 @@ describe("buildRouteFailover", () => {
 		);
 		expect(out).toBeNull();
 	});
+
+	it("ignores open turns for the window and the serving route (#1087)", () => {
+		const out = buildRouteFailover(
+			[
+				turn("t1", "2026-01-01T00:00:00Z", { attempts: [failed("msi:codex:sol")] }),
+				turn("t2", "2026-01-01T00:01:00Z", { route_id: "msi:codex:sol", status: "open" }),
+			],
+			label,
+		);
+		expect(out).toMatchObject({ servingRoute: "hub / bedrock", windowSize: 1 });
+	});
+
+	it("does not let open turns push failures out of the window (#1087)", () => {
+		const turns = [
+			turn("t1", "2026-01-01T00:00:00Z", { attempts: [failed("msi:codex:sol")] }),
+			...["o1", "o2", "o3", "o4", "o5"].map((id, i) =>
+				turn(id, `2026-01-01T00:0${i + 1}:00Z`, { status: "open" }),
+			),
+		];
+		expect(buildRouteFailover(turns, label)?.failedCount).toBe(1);
+	});
 });

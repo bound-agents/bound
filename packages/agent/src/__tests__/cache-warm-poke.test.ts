@@ -186,6 +186,30 @@ describe("selectWarmPokeTargets", () => {
 		expect(selectWarmPokeTargets(db, baseOptions())).toEqual(["t1"]);
 	});
 
+	it("measures from the last finished turn, not a later open one (#1087)", () => {
+		insertThread("t1");
+		insertUserMessage("t1", 30 * 60_000);
+		insertWarmTurn("t1", NEAR_EXPIRY);
+		const openAt = new Date(Date.now() - 60_000).toISOString();
+		insertRow(
+			db,
+			"turns",
+			{
+				id: "open-turn",
+				thread_id: "t1",
+				model_id: "opus",
+				tokens_in: 0,
+				tokens_out: 0,
+				status: "open",
+				created_at: openAt,
+				modified_at: openAt,
+				deleted: 0,
+			},
+			"local-site",
+		);
+		expect(selectWarmPokeTargets(db, baseOptions())).toEqual(["t1"]);
+	});
+
 	it("skips a warm thread that is not yet near expiry", () => {
 		insertThread("t1");
 		insertUserMessage("t1", 10 * 60_000);

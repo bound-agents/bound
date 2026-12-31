@@ -182,6 +182,30 @@ describe("buildDetectorSection", () => {
 		expect(buildDetectorSection(db, selfTaskId)).toBeNull();
 	});
 
+	it("does not count open turns as cost spikes (#1087)", () => {
+		const now = new Date().toISOString();
+		for (let i = 0; i < 25; i++) {
+			insertRow(
+				db,
+				"turns",
+				{
+					id: randomUUID(),
+					thread_id: randomUUID(),
+					task_id: "open-task",
+					model_id: "test",
+					tokens_in: 0,
+					tokens_out: 0,
+					status: "open",
+					created_at: now,
+					deleted: 0,
+					host_origin: siteId,
+				},
+				siteId,
+			);
+		}
+		expect(buildDetectorSection(db)).toBeNull();
+	});
+
 	// ─── C. Unsurfaced completions ───────────────────────────────
 
 	it("detects completed tasks not surfaced in the grace window", () => {
