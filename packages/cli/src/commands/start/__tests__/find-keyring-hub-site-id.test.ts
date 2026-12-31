@@ -37,4 +37,23 @@ describe("findKeyringHubSiteId", () => {
 
 		expect(findKeyringHubSiteId(keyring, "https://hub.example.com")).toBeUndefined();
 	});
+
+	it("finds the hub beside an inbound-only peer that has no url", () => {
+		const keyring: KeyringConfig = {
+			hosts: {
+				"inbound-site": { public_keys: { "ml-dsa-87": key } },
+				"hub-site": { public_keys: { "ml-dsa-87": key }, url: "wss://hub.example.com" },
+			},
+		};
+
+		expect(findKeyringHubSiteId(keyring, "wss://hub.example.com")).toBe("hub-site");
+	});
+
+	it("never treats a peer without a url as the hub", () => {
+		const keyring: KeyringConfig = {
+			hosts: { "inbound-site": { public_keys: { "ml-dsa-87": key } } },
+		};
+
+		expect(findKeyringHubSiteId(keyring, "wss://hub.example.com")).toBeUndefined();
+	});
 });
