@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import type { Logger, NumberedMessage, TurnEnd, TypedEventEmitter } from "@bound/shared";
 import { formatError } from "@bound/shared";
 import {
@@ -13,6 +14,7 @@ import {
 	type ResultRef,
 	storeCallMessages,
 	storeTurnEnd,
+	storeTurnEnded,
 	TOOL_RESULT,
 	type WaitedCall,
 } from "./dispatch";
@@ -33,6 +35,11 @@ interface OpenTurn {
 	tookUnknown: boolean;
 	/** A cancel stopped it. Whatever is claimed next is another turn. */
 	cancelled: boolean;
+	/**
+	 * Stored on each client call it makes and copied to the call's result, so that after a restart
+	 * its calls are linked also when it took no numbered message (#1010).
+	 */
+	key: string;
 }
 
 interface ThreadTurns {
@@ -76,6 +83,7 @@ const newTurn = (): OpenTurn => ({
 	carried: [],
 	tookUnknown: false,
 	cancelled: false,
+	key: randomUUID(),
 });
 
 /** Report `turn:started` and `turn:ended` for executor turns on this database (#986). */
@@ -165,20 +173,22 @@ export function runningTurnMessages(db: Database, threadId: string): NumberedMes
 }
 
 /**
- * The thread's turn makes a client call that it will stop for. Returns the messages it has
- * taken, to store with the call (#998), or undefined when they are not all known.
+ * The thread's turn makes a client call that it will stop for. Returns the turn's key and the
+ * messages it has taken, to store with the call (#998, #1010). The messages are left out when
+ * they are not all known. Undefined when no turn runs.
  */
 export function noteTurnCall(
 	db: Database,
 	threadId: string,
 	entryId: string,
 	callId: string,
-): NumberedMessage[] | undefined {
+): { key: string; messages?: NumberedMessage[] } | undefined {
 	const turn = turnReports.get(db)?.open.get(threadId)?.current;
 	if (!turn) return undefined;
 	turn.calls.set(entryId, callId);
 	const taken = takenBy(turn);
-	return taken.length === 0 && (turn.resumed || turn.tookUnknown) ? undefined : taken;
+	const known = !(taken.length === 0 && (turn.resumed || turn.tookUnknown));
+	return known ? { key: turn.key, messages: taken } : { key: turn.key };
 }
 
 /** The calls that turns of this thread wait for, as the queue has them. */
@@ -198,7 +208,8 @@ function findWaits(
 	turns: ThreadTurns | undefined,
 	results = findQueuedResults(db, threadId),
 ): Waits {
-	const inFlight = findCallsWaitedFor(db, threadId);
+	// A call whose turn failed or was parked holds nothing (#1010).
+	const inFlight = findCallsWaitedFor(db, threadId).filter((call) => !call.turnEnded);
 	const answered = results.length > 0 ? findResumedCalls(db, threadId, results) : [];
 	const orphan = results.some(
 		(result) =>
@@ -244,17 +255,25 @@ function endFinishedWaits(
 
 /**
  * Whether the turn that made this call has ended, so that whoever takes its result does not
- * continue it: a turn can fail and leave calls behind. A turn that took no message is not known.
+ * continue it: a turn can fail and leave calls behind. The call is marked when its turn ends
+ * (#1010). One queued before that mark goes by its turn's messages; a turn that took none is not
+ * known then.
  */
 function isLeftover(
 	db: Database,
-	reports: TurnReports,
 	threadId: string,
-	{ messages = [] }: WaitedCall,
+	{ messages = [], turnEnded }: WaitedCall,
 ): boolean {
-	const hasEnded = (m: NumberedMessage) =>
-		reports.ended.has(keyOf(threadId, m)) || findStoredTurnEnd(db, threadId, m) !== null;
-	return messages.length > 0 && messages.every(hasEnded);
+	if (turnEnded) return true;
+	return messages.length > 0 && messages.every((m) => hasTurnEnded(db, threadId, m));
+}
+
+/** Whether the turn that took this message has ended, as far as this host remembers. */
+function hasTurnEnded(db: Database, threadId: string, message: NumberedMessage): boolean {
+	return (
+		turnReports.get(db)?.ended.has(keyOf(threadId, message)) === true ||
+		findStoredTurnEnd(db, threadId, message) !== null
+	);
 }
 
 /** Leaves out messages that are still queued: they will run (#993). */
@@ -289,13 +308,13 @@ export function noteTurnClaim(db: Database, threadId: string, entries: DispatchE
 	turns.current ??= newTurn();
 	const turn = turns.current;
 	const unheld = (waits?.answered ?? []).filter(
-		(call) =>
-			!allTurns(turns).some((t) => t.calls.has(call.id)) &&
-			!isLeftover(db, reports, threadId, call),
+		(call) => !allTurns(turns).some((t) => t.calls.has(call.id)) && !isLeftover(db, threadId, call),
 	);
 	for (const resumed of turns.waiting.filter(
 		(t) => waits && isAnswered(t, results, waits.inFlight),
 	)) {
+		// A new turn goes on as the one it resumes, so its later calls share that key.
+		if (!continued && turn.calls.size === 0 && turn.messages.length === 0) turn.key = resumed.key;
 		addTo(turn.messages, resumed.messages);
 		addTo(turn.carried, resumed.carried);
 		for (const [id, callId] of resumed.calls) turn.calls.set(id, callId);
@@ -304,6 +323,11 @@ export function noteTurnClaim(db: Database, threadId: string, entries: DispatchE
 		turns.waiting = turns.waiting.filter((t) => t !== resumed);
 	}
 	// Calls from before a restart. The turn may also still wait for others that it made.
+	const keys = new Set(unheld.flatMap((call) => (call.turnKey ? [call.turnKey] : [])));
+	if (!continued && turn.calls.size === 0 && turn.messages.length === 0) {
+		const [key] = keys;
+		if (key) turn.key = key;
+	}
 	for (const call of unheld) {
 		addTo(turn.carried, call.messages ?? []);
 		turn.resumed ||= call.messages === undefined;
@@ -312,9 +336,10 @@ export function noteTurnClaim(db: Database, threadId: string, entries: DispatchE
 	if (waits && unheld.length > 0) {
 		for (const call of waits.inFlight) {
 			if (allTurns(turns).some((t) => t.calls.has(call.id))) continue;
-			const own = call.messages
-				? call.messages.some((m) => includes(turn.carried, m))
-				: turn.resumed;
+			// Its key links it also when its turn took no numbered message (#1010).
+			const own =
+				(call.turnKey !== undefined && keys.has(call.turnKey)) ||
+				(call.messages ? call.messages.some((m) => includes(turn.carried, m)) : turn.resumed);
 			if (!own) continue;
 			turn.calls.set(call.id, call.callId);
 			addTo(turn.carried, call.messages ?? []);
@@ -345,6 +370,7 @@ function tryToStore(reports: TurnReports, threadId: string, what: string, store:
 /**
  * Add the messages that joined the turn to its calls that are still to resume it: those in
  * flight, and those answered whose result is queued. After a restart only they name the turn.
+ * Calls that it took over from a turn it resumed get its key (#1010).
  */
 function storeTaken(
 	db: Database,
@@ -355,10 +381,13 @@ function storeTaken(
 ): void {
 	const taken = takenBy(turn);
 	for (const call of [...waits.inFlight, ...waits.answered]) {
-		if (!turn.calls.has(call.id) || !call.messages) continue;
-		if (taken.every((m) => includes(call.messages, m))) continue;
+		if (!turn.calls.has(call.id)) continue;
+		const messages =
+			call.messages && !taken.every((m) => includes(call.messages, m)) ? taken : undefined;
+		const key = call.turnKey === turn.key ? undefined : turn.key;
+		if (!messages && !key) continue;
 		tryToStore(reports, threadId, "what an open turn has taken", () =>
-			storeCallMessages(db, call.id, taken),
+			storeCallMessages(db, call.id, messages, key),
 		);
 	}
 }
@@ -377,10 +406,15 @@ export function endTurn(db: Database, threadId: string, end: TurnEnd): void {
 	if (turn && result.outcome !== "completed") {
 		turns.current = undefined;
 		const { outcome } = result;
-		if (outcome === "failed" || outcome === "parked")
+		if (outcome === "failed" || outcome === "parked") {
 			tryToStore(reports, threadId, `that a turn ${outcome}`, () =>
 				storeTurnEnd(db, threadId, takenBy(turn), outcome),
 			);
+			// Its calls hold no later turn, also once its messages' rows are pruned (#1010).
+			tryToStore(reports, threadId, `that the calls of a turn that ${outcome} are over`, () =>
+				storeTurnEnded(db, [...turn.calls.keys()]),
+			);
+		}
 		emitEnd(reports, threadId, turn.messages, result);
 		forgetIfEmpty(reports, threadId);
 		if (turns.waiting.length === 0) return;
@@ -490,11 +524,12 @@ export function findTurnState(
 		if (carrier) return join(carrier);
 		const waits = findWaits(db, threadId, reports.open.get(threadId));
 		const calls = [...waits.inFlight, ...waits.answered].filter(
-			(call) => !open.some((turn) => turn.calls.has(call.id)),
+			(call) => !call.turnEnded && !open.some((turn) => turn.calls.has(call.id)),
 		);
 		const wait = (own: WaitedCall[], resumed: boolean): "running" => {
 			const turn = newTurn();
 			turn.resumed = resumed;
+			turn.key = own.find((call) => call.turnKey)?.turnKey ?? turn.key;
 			for (const call of own) {
 				turn.calls.set(call.id, call.callId);
 				addTo(turn.carried, call.messages ?? []);
@@ -502,7 +537,12 @@ export function findTurnState(
 			turnsOf(reports, threadId).waiting.push(turn);
 			return join(turn);
 		};
-		const own = calls.filter((call) => includes(call.messages, message));
+		const named = calls.filter((call) => includes(call.messages, message));
+		// Its turn's other calls share their key, also those stored before it joined (#1010).
+		const keys = new Set(named.flatMap((call) => (call.turnKey ? [call.turnKey] : [])));
+		const own = calls.filter(
+			(call) => named.includes(call) || (call.turnKey !== undefined && keys.has(call.turnKey)),
+		);
 		if (own.length > 0) return wait(own, false);
 		const unnamed = state === "unknown" && open.find((turn) => turn.tookUnknown);
 		if (unnamed) return join(unnamed);

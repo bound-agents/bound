@@ -4,14 +4,17 @@ import { type Logger, type NumberedMessage, TypedEventEmitter } from "@bound/sha
 import {
 	acknowledgeBatch,
 	acknowledgeClientToolCall,
+	cancelQueuedWork,
 	claimPending,
 	enqueueClientToolCall,
 	enqueueMessage,
+	enqueueNotification,
 	enqueueToolResult,
 	expireClientToolCalls,
 	findResumedCalls,
 	findWaitingTurnMessages,
 	hasPending,
+	isMessageCancelled,
 } from "../dispatch";
 import { applySchema } from "../schema";
 import { type ExecutorTimers, ThreadExecutor } from "../thread-executor";
@@ -629,6 +632,86 @@ describe("turn reports (#986)", () => {
 					expect({ seed, log, states: states() }).toEqual({ seed, log, states: before });
 				}
 			}
+		});
+
+		for (const restarted of [false, true]) {
+			const when = restarted ? " after a restart" : "";
+			it(`keeps a notification turn's other calls with a prompt claimed with one of its results${when} (#1010 item 6)`, async () => {
+				enqueueNotification(db, T, { type: "notice" });
+				const [a, b] = await runWithCalls("a", "b");
+				if (restarted) executor = newExecutor();
+				answer(a, "a");
+				send(1);
+				await run();
+				expect(ends()).toEqual([]);
+				executor = newExecutor();
+				expect(findTurnState(db, T, message(1))).toBe("running");
+				answer(b, "b");
+				await run();
+				expect(ends()).toEqual(["completed 1"]);
+			});
+
+			it(`leaves a failed or parked message alone on a later plain cancel${when} (#1010 item 7)`, async () => {
+				send(1);
+				await run(failure, () => callTool("c1"));
+				send(2);
+				await run({ outcome: "parked" }, () => callTool("c2"));
+				send(3);
+				await runWithCalls("c3");
+				if (restarted) executor = newExecutor();
+				const waiting = findWaitingTurnMessages(db, T);
+				executor.cancel(T);
+				cancelQueuedWork(db, T, { client_id: "c", last_seq: 3 }, waiting);
+				const cancelled = [1, 2, 3].map((n) => isMessageCancelled(db, T, message(n)));
+				expect(cancelled).toEqual([false, false, true]);
+				executor = newExecutor();
+				expect(findTurnState(db, T, message(1))).toMatchObject({ outcome: "failed" });
+				expect(findTurnState(db, T, message(2))).toEqual({ outcome: "parked" });
+			});
+		}
+
+		it("does not hold a later prompt for a failed turn's call after its message's row was pruned (#1010 item 5)", async () => {
+			send(1);
+			let first = "";
+			await run(failure, () => {
+				first = callTool("c1");
+				callTool("c2");
+			});
+			prune();
+			executor = newExecutor();
+			answer(first, "c1");
+			send(2);
+			await run();
+			expect(ends()).toEqual(["failed 1: no", "completed 2"]);
+		});
+
+		it("does not hold a later prompt for an upgraded call whose turn then failed (#1010 item 5)", async () => {
+			send(1);
+			const [c1, , c3] = await runWithCalls("c1", "c2", "c3");
+			// Queued by a daemon that did not store what its turn had taken.
+			db.run(
+				"UPDATE durable_work SET payload = json_remove(payload, '$.turn_messages', '$.turn_key')",
+			);
+			executor = newExecutor();
+			answer(c1, "c1");
+			enqueueNotification(db, T, { type: "notice" });
+			await run(failure);
+			answer(c3, "c3");
+			send(2);
+			await run();
+			expect(ends().at(-1)).toBe("completed 2");
+			executor = newExecutor();
+			expect(findTurnState(db, T, message(2))).toEqual({ outcome: "completed" });
+		});
+
+		it("holds a prompt's own answered result while another run's call is open (#947, #1010 item 4)", async () => {
+			send(1);
+			await runWithCalls("a");
+			send(2);
+			const [own] = await runWithCalls("b");
+			answer(own, "b");
+			expect(hasPending(db, T)).toBe(false);
+			expect(findTurnState(db, T, message(2))).toBe("running");
 		});
 	});
 

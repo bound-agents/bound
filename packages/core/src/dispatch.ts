@@ -117,6 +117,10 @@ export interface DispatchWorkPayload {
 	 * (#1002).
 	 */
 	turn_messages?: NumberedMessage[];
+	/** On a client call and its result: the turn that made the call, also one with no message (#1010). */
+	turn_key?: string;
+	/** Its turn ended without completing, so its result continues nothing (#1010). */
+	turn_ended?: boolean;
 	/** How the turn that took this message ended, unless it completed or was cancelled (#1002). */
 	turn_outcome?: StoredTurnOutcome;
 }
@@ -290,7 +294,7 @@ export function enqueueClientToolCall(
 	} = {},
 ): string {
 	const messageId = randomUUID();
-	const turnMessages =
+	const turn =
 		options.inlineOwned || options.relayOwned
 			? undefined
 			: noteTurnCall(db, threadId, messageId, payload.call_id);
@@ -311,7 +315,8 @@ export function enqueueClientToolCall(
 			...(options.originCallId ? { origin_call_id: options.originCallId } : {}),
 			...(options.callMessage ? { call_message: options.callMessage } : {}),
 			names_result: true,
-			...(turnMessages ? { turn_messages: turnMessages } : {}),
+			...(turn?.messages ? { turn_messages: turn.messages } : {}),
+			...(turn ? { turn_key: turn.key } : {}),
 		} satisfies DispatchWorkPayload),
 		idempotency_key: clientToolCallIdempotencyKey(messageId),
 	});
@@ -378,9 +383,14 @@ export function enqueueToolResult(
 			? null
 			: (db
 					.query(
-						`SELECT json_extract(payload, '$.turn_messages') AS messages FROM durable_work WHERE id = ? AND ${CLIENT_CALL_SCOPE}`,
+						`SELECT json_extract(payload, '$.turn_messages') AS messages, json_extract(payload, '$.turn_key') AS turn_key,
+						   json_extract(payload, '$.turn_ended') AS turn_ended FROM durable_work WHERE id = ? AND ${CLIENT_CALL_SCOPE}`,
 					)
-					.get(entryId) as { messages: string | null } | null);
+					.get(entryId) as {
+					messages: string | null;
+					turn_key: string | null;
+					turn_ended: number | null;
+				} | null);
 	insertDurableWork(db, {
 		id: randomUUID(),
 		target_site_id: LOCAL_WORK_TARGET,
@@ -391,6 +401,8 @@ export function enqueueToolResult(
 			event_type: TOOL_RESULT,
 			event_payload: JSON.stringify({ call_id: callId, entry_id: entryId }),
 			...(call?.messages ? { turn_messages: JSON.parse(call.messages) } : {}),
+			...(call?.turn_key ? { turn_key: call.turn_key } : {}),
+			...(call?.turn_ended ? { turn_ended: true } : {}),
 		} satisfies DispatchWorkPayload),
 		idempotency_key: key,
 	});
@@ -1789,7 +1801,8 @@ function messagesOfCalls(
 		.query(
 			`SELECT json_extract(payload, '$.turn_messages') AS messages FROM durable_work
 			 WHERE ${CLIENT_CALL_SCOPE} AND json_extract(payload, '$.thread_id') = ?
-			   AND json_extract(payload, '$.turn_messages') IS NOT NULL AND ${where}`,
+			   AND json_extract(payload, '$.turn_messages') IS NOT NULL
+			   AND json_extract(payload, '$.turn_ended') IS NULL AND ${where}`,
 		)
 		.all(threadId, ...params) as Array<{ messages: string }>;
 	return rows.flatMap((row) => JSON.parse(row.messages) as NumberedMessage[]);
@@ -1800,19 +1813,37 @@ export interface WaitedCall {
 	id: string;
 	callId: string;
 	messages?: NumberedMessage[];
+	/** The turn that made it, unless an older daemon queued it (#1010). */
+	turnKey?: string;
+	/** That turn failed or was parked (#1010). */
+	turnEnded?: boolean;
 }
 
-type WaitedCallRow = { id: string; call_id: string; messages: string | null };
+type WaitedCallRow = {
+	id: string;
+	call_id: string;
+	messages: string | null;
+	turn_key: string | null;
+	turn_ended: number | null;
+};
 
-function toWaitedCall({ id, call_id, messages }: WaitedCallRow): WaitedCall {
-	if (messages === null) return { id, callId: call_id };
-	return { id, callId: call_id, messages: JSON.parse(messages) as NumberedMessage[] };
+function toWaitedCall({ id, call_id, messages, turn_key, turn_ended }: WaitedCallRow): WaitedCall {
+	return {
+		id,
+		callId: call_id,
+		...(messages !== null && { messages: JSON.parse(messages) as NumberedMessage[] }),
+		...(turn_key !== null && { turnKey: turn_key }),
+		...(turn_ended ? { turnEnded: true } : {}),
+	};
 }
 
 const CALL_ID = "json_extract(json_extract(payload, '$.event_payload'), '$.call_id')";
 /** On a tool result: the row of the client call that it answers (#1010). */
 const ANSWERED_ENTRY = "json_extract(json_extract(payload, '$.event_payload'), '$.entry_id')";
-const WAITED_CALL_COLUMNS = `id, ${CALL_ID} AS call_id, json_extract(payload, '$.turn_messages') AS messages`;
+/** What a client call, or a result that copied them, says about its turn. */
+const TURN_COLUMNS = `json_extract(payload, '$.turn_messages') AS messages,
+	json_extract(payload, '$.turn_key') AS turn_key, json_extract(payload, '$.turn_ended') AS turn_ended`;
+const WAITED_CALL_COLUMNS = `id, ${CALL_ID} AS call_id, ${TURN_COLUMNS}`;
 const WAKES_TURN = `json_extract(payload, '$.inline_owned') IS NOT 1
 	AND json_extract(payload, '$.relay_owned') IS NOT 1`;
 
@@ -1842,12 +1873,13 @@ export function findResumedCalls(
 		if (entryId === undefined) return [];
 		const row = db
 			.query(
-				"SELECT json_extract(payload, '$.turn_messages') AS messages FROM durable_work WHERE kind = 'dispatch_message' AND idempotency_key = ?",
+				`SELECT ${TURN_COLUMNS} FROM durable_work WHERE kind = 'dispatch_message' AND idempotency_key = ?`,
 			)
-			.get(toolResultIdempotencyKey(threadId, callId, entryId)) as {
-			messages: string | null;
-		} | null;
-		return row ? [toWaitedCall({ id: entryId, call_id: callId, messages: row.messages })] : [];
+			.get(toolResultIdempotencyKey(threadId, callId, entryId)) as Omit<
+			WaitedCallRow,
+			"id" | "call_id"
+		> | null;
+		return row ? [toWaitedCall({ ...row, id: entryId, call_id: callId })] : [];
 	});
 	const callIds = results.flatMap((r) => (r.entryId === undefined ? [r.callId] : []));
 	if (callIds.length === 0) return named;
@@ -1899,26 +1931,56 @@ export function findCallsWaitedFor(db: Database, threadId: string): WaitedCall[]
 }
 
 /**
- * Replace the messages stored on a client call whose turn has taken more since (#1002). The call
- * can be answered already, while its result is queued, so the result's copy is replaced too
- * (#1010). Only this field changes.
+ * Replace the messages stored on a client call whose turn has taken more since (#1002), or the
+ * turn it belongs to, once another turn has taken it over (#1010). The call can be answered
+ * already, while its result is queued, so the result's copy is replaced too (#1010). Only these
+ * fields change.
  */
 export function storeCallMessages(
 	db: Database,
 	entryId: string,
-	messages: NumberedMessage[],
+	messages: NumberedMessage[] | undefined,
+	turnKey?: string,
 ): void {
+	const sets: string[] = [];
+	const params: string[] = [];
+	if (messages) {
+		sets.push("'$.turn_messages', json(?)");
+		params.push(JSON.stringify(messages));
+	}
+	if (turnKey) {
+		sets.push("'$.turn_key', ?");
+		params.push(turnKey);
+	}
+	if (sets.length === 0) return;
 	db.run(
-		`UPDATE durable_work SET payload = json_set(payload, '$.turn_messages', json(?))
+		`UPDATE durable_work SET payload = json_set(payload, ${sets.join(", ")})
 		 WHERE (id = ? AND ${CLIENT_CALL_SCOPE})
 		   OR (kind = 'dispatch_message' AND idempotency_key = ?)`,
-		[JSON.stringify(messages), entryId, toolResultIdempotencyKey("", "", entryId)],
+		[...params, entryId, toolResultIdempotencyKey("", "", entryId)],
+	);
+}
+
+/**
+ * Mark client calls whose turn failed or was parked, and their results (#1010). Neither holds a
+ * later turn nor continues one, also once the turn's message rows are pruned.
+ */
+export function storeTurnEnded(db: Database, entryIds: string[]): void {
+	if (entryIds.length === 0) return;
+	db.run(
+		`UPDATE durable_work SET payload = json_set(payload, '$.turn_ended', json('true'))
+		 WHERE (${CLIENT_CALL_SCOPE} AND id IN (SELECT value FROM json_each(?1)))
+		   OR (kind = 'dispatch_message'
+		     AND idempotency_key IN (SELECT 'tool-result-of:' || value FROM json_each(?1)))`,
+		[JSON.stringify(entryIds)],
 	);
 }
 
 /**
  * The numbered messages of a turn that waits for a client tool, or none (#998). A turn that a
- * notification started has none. Read it before a cancel expires the calls.
+ * notification started has none. Read it before a cancel expires the calls. Calls that a failed
+ * or parked turn left, and messages whose turn is stored as such, are left out: that turn has
+ * ended, and a cancel must not relabel it (#1010).
  */
 export function findWaitingTurnMessages(db: Database, threadId: string): NumberedMessage[] {
 	const answered = foregroundResults(db, threadId, IN_FLIGHT);
@@ -1926,10 +1988,10 @@ export function findWaitingTurnMessages(db: Database, threadId: string): Numbere
 	return [
 		...openTurnMessages(db, threadId),
 		...messagesOfCalls(db, threadId, IN_FLIGHT),
-		...(answered.length > 0 ? findResumedCalls(db, threadId, answered) : []).flatMap(
-			(call) => call.messages ?? [],
+		...(answered.length > 0 ? findResumedCalls(db, threadId, answered) : []).flatMap((call) =>
+			call.turnEnded ? [] : (call.messages ?? []),
 		),
-	];
+	].filter((m) => findStoredTurnEnd(db, threadId, m) === null);
 }
 
 /** Notifications that a cancel left waiting for the thread's next turn (#998). */
