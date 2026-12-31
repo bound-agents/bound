@@ -57,6 +57,7 @@ import {
 	RECENT_RATIO,
 	tieredHistoryTruncation,
 } from "./progressive-fidelity";
+import { listSkippedIndices } from "./progressive-fidelity/tool-cycle-fold";
 import { substitutePurgedMessages } from "./purge-substitution";
 import { projectToolResultRows } from "./row-projection";
 import { getMessageSourceId, recordMessageSourceId } from "./source-locator";
@@ -552,6 +553,112 @@ export interface ContextParams {
 	 * `context_debug.timing`.
 	 */
 	onPhaseTimings?: (timings: ContextAssemblyPhaseTimings) => void;
+	/**
+	 * #1088 (R-ET78, R-ET79): also return `parts`, the assembled context split
+	 * into its parts with the stored rows the history came from. Off by
+	 * default, so a native turn hashes nothing; the bytes in `systemPrompt`
+	 * and `messages` are the same either way.
+	 */
+	withParts?: boolean;
+	/**
+	 * Satellite (`name@host`) and directory that `frozenSessionPrompt` was read
+	 * in. Copied into `parts.project`; assembly does not derive it.
+	 */
+	projectInstructionsOrigin?: { satellite: string; directory: string };
+}
+
+/** One stored row an assembled history was made from (R-ET79). */
+interface AssembledHistorySource {
+	id: string;
+	/** SHA-256/16-hex of role, tool name, and content; an edit or redaction changes it. */
+	contentHash: string;
+	/**
+	 * `message`: shown as (part of) a history message, including the errand
+	 * row an errand pin repeats. `folded`: its text survives only inside
+	 * another message, as an action line of the middle digest or as the
+	 * payload of a merged task wakeup. `purged`: replaced by a purge summary.
+	 * `purge-record`: a purge record, never shown. `not-shown`: loaded but its
+	 * text is absent, e.g. dropped by truncation (the ancient marker carries
+	 * only the thread summary), a developer row the digest skips, or a forged
+	 * wakeup call.
+	 */
+	use: "message" | "folded" | "purged" | "purge-record" | "not-shown";
+}
+
+/** #1088: the parts of an assembled context, kept separate (R-ET78). */
+interface AssembledContextParts {
+	/** Persona, operating instructions, skill bodies, and the model-resolved suffix. */
+	identity: string;
+	/** The stable volatile subsection as sent (envelope included when one is sent). */
+	stable: string;
+	/** Session-frozen project instructions, or undefined when the session supplied none. */
+	project?: { text: string; satellite?: string; directory?: string };
+	/** History messages as sent, without the varying tail. */
+	history: LLMMessage[];
+	/** Stored rows the history was made from, oldest first. */
+	historySources: AssembledHistorySource[];
+	/** The varying tail as sent. */
+	varying: LLMMessage["content"];
+}
+
+function hashStoredRow(row: Message): string {
+	return hashSystemPromptString(JSON.stringify([row.role, row.tool_name ?? null, row.content]));
+}
+
+function buildAssembledParts(input: {
+	systemParts: readonly string[];
+	identityPartCount: number;
+	suffix: string | undefined;
+	stable: string;
+	frozen: string | undefined;
+	origin: ContextParams["projectInstructionsOrigin"];
+	sent: readonly LLMMessage[];
+	tail: LLMMessage;
+	storedRows: readonly Message[];
+	afterPurge: readonly Message[];
+	folded: ReadonlySet<string>;
+	pinned: string | undefined;
+}): AssembledContextParts {
+	const history = input.sent.filter((m) => m !== input.tail);
+	const shown = new Set<string>();
+	for (const m of history) {
+		const id = getMessageSourceId(m);
+		if (id) shown.add(id);
+	}
+	if (input.pinned) shown.add(input.pinned);
+	const survived = new Set(input.afterPurge.map((m) => m.id));
+	const historySources = input.storedRows.map((row): AssembledHistorySource => {
+		const use =
+			row.role === "purge"
+				? "purge-record"
+				: !survived.has(row.id)
+					? "purged"
+					: shown.has(row.id)
+						? "message"
+						: input.folded.has(row.id)
+							? "folded"
+							: "not-shown";
+		return { id: row.id, contentHash: hashStoredRow(row), use };
+	});
+	const identityParts = input.systemParts.slice(0, input.identityPartCount);
+	if (input.suffix) identityParts.push(input.suffix);
+	return {
+		identity: identityParts.join("\n\n"),
+		stable: input.stable,
+		...(input.frozen
+			? {
+					project: {
+						text: input.frozen,
+						...(input.origin
+							? { satellite: input.origin.satellite, directory: input.origin.directory }
+							: {}),
+					},
+				}
+			: {}),
+		history,
+		historySources,
+		varying: input.tail.content,
+	};
 }
 
 /** #750: the three phase durations `assembleContext` reports to its caller. */
@@ -598,6 +705,8 @@ export interface ContextAssemblyResult {
 	tailSources: PromptSources;
 	/** Volatile context token estimate for warm-path reuse */
 	volatileTokenEstimate?: number;
+	/** Present only when `ContextParams.withParts` was set (#1088). */
+	parts?: AssembledContextParts;
 }
 
 export interface VolatileContext {
@@ -1717,6 +1826,8 @@ function assembleContextInner(
 		"context.stage-1.5-retroactive-result-truncation",
 	);
 	eventOwner.stage = stage1_5;
+	// #1088: the rows as stored, before any projection, for R-ET79 hashes.
+	const storedRows = params.withParts ? messages.slice() : [];
 	messages = projectToolResultRows(messages, db, {
 		taskId: params.taskId,
 		operatorUserId: params.operatorUserId,
@@ -1760,6 +1871,10 @@ function assembleContextInner(
 	const stage2_5 = startContextStage(historySpan, "context.stage-2.5-role-filtering");
 	eventOwner.stage = stage2_5;
 	const DROP_ROLES = new Set(["purge", "system"]);
+	// #1088: rows whose content is carried into another row (R-ET79 `folded`),
+	// and the errand row whose content the pin repeats.
+	const foldedSourceIds = new Set<string>();
+	let pinnedSourceId: string | undefined;
 	const messagesFiltered = collapseTaskWakeups(
 		messagesAfterPurge
 			.filter((m) => !DROP_ROLES.has(m.role))
@@ -1768,6 +1883,7 @@ function assembleContextInner(
 				const labeled = typeof m.content === "string" ? `[system alert] ${m.content}` : m.content;
 				return { ...m, role: "developer", content: labeled };
 			}),
+		params.withParts ? (id) => foldedSourceIds.add(id) : undefined,
 	);
 	stage2_5.finish();
 	eventOwner.stage = undefined;
@@ -1979,6 +2095,9 @@ function assembleContextInner(
 	// covers it cross-thread (the cron-task cache reuse goal). The bridge
 	// would otherwise merge a pre-history developer message into the first
 	// user message and lose cross-thread byte stability.
+	// #1088: everything before this index is persona and operating instructions.
+	const identityPartCount = systemParts.length;
+	let stablePart = "";
 	const systemTokens = systemParts
 		.slice(0, systemPartCountBeforeSkill)
 		.reduce((sum, part) => sum + countTokens(part), 0);
@@ -2134,6 +2253,7 @@ function assembleContextInner(
 			// prefix-stable so the system-level cache breakpoint still hits.
 			const wrappedStable = wrapVolatileContext("stable", stableContentForWire);
 			systemParts.push(wrappedStable);
+			stablePart = wrappedStable;
 			sections[volatilePrefixSectionIndex] = {
 				name: "volatile-prefix",
 				tokens: cachedStable ? countTokens(wrappedStable) : volatileCtx.stableTokenEstimate,
@@ -2176,7 +2296,10 @@ function assembleContextInner(
 		stableSubsectionHash = hashSystemPromptString(volatileCtx.stableContent);
 		stableRenderedAtMs = assemblyNowMs;
 		promptSources = volatileCtx.stableSources;
-		if (volatileCtx.stableContent.length > 0) systemParts.push(volatileCtx.stableContent);
+		if (volatileCtx.stableContent.length > 0) {
+			systemParts.push(volatileCtx.stableContent);
+			stablePart = volatileCtx.stableContent;
+		}
 		// Stable and varying enrichment combined, for debug parity.
 		sections.push({ name: "volatile-enrichment", tokens: countEnrichmentTokens(volatileCtx) });
 	}
@@ -2196,6 +2319,25 @@ function assembleContextInner(
 	if (frozenSessionPrompt) systemParts.push(frozenSessionPrompt);
 	if (params.systemPromptSuffix) systemParts.push(params.systemPromptSuffix);
 	const systemPrompt = systemParts.join("\n\n");
+	const partsFor = (sent: readonly LLMMessage[]): { parts?: AssembledContextParts } =>
+		params.withParts
+			? {
+					parts: buildAssembledParts({
+						systemParts,
+						identityPartCount,
+						suffix: params.systemPromptSuffix,
+						stable: stablePart,
+						frozen: frozenSessionPrompt,
+						origin: params.projectInstructionsOrigin,
+						sent,
+						tail: tailMessage,
+						storedRows,
+						afterPurge: messagesAfterPurge,
+						folded: foldedSourceIds,
+						pinned: pinnedSourceId,
+					}),
+				}
+			: {};
 	// Drift-detector provenance, recorded on every debug return site. The
 	// detector compares `stableSubsectionHash` against the fingerprint (same
 	// scope, same rendered snapshot); `stablePrefixHash` is the whole-prompt
@@ -2424,6 +2566,7 @@ function assembleContextInner(
 				);
 
 			let tieredResult = runTiers(historyMessages);
+			let tieredHistory = historyMessages;
 			let errandPin: ReturnType<typeof buildErrandPin> = null;
 			let reservedTokens = 0;
 			const current = noHistory ? null : loadCurrentErrand(params.db, params.threadId);
@@ -2465,12 +2608,26 @@ function assembleContextInner(
 						errandPin = fit.pin;
 						reservedTokens = fit.reserved;
 						tieredResult = fit.tiers;
+						tieredHistory = unpinnedHistory;
 					}
 				}
 			}
 
 			const remaining = tieredResult.recentMessages;
 			truncatedCount = tieredResult.ancientDropped + tieredResult.middleFolded;
+			if (params.withParts) {
+				// #1088: the digest renders an action line for every non-skipped row
+				// of [ancientDropped, ancientDropped + middleFolded) of the array the
+				// tiers ran on, so the IDs come from that same array.
+				const start = tieredResult.ancientDropped;
+				const end = start + tieredResult.middleFolded;
+				const skipped = new Set(listSkippedIndices(tieredHistory, start, end));
+				for (let i = start; i < end; i++) {
+					const id = skipped.has(i) ? undefined : getMessageSourceId(tieredHistory[i]);
+					if (id) foldedSourceIds.add(id);
+				}
+				if (errandPin && current) pinnedSourceId = current.errand.id;
+			}
 
 			// Byte-stability requirement. The marker messages ride the cached
 			// prefix of every message-level cachePoint. The ancient marker's
@@ -2607,6 +2764,7 @@ function assembleContextInner(
 				tailMessage,
 				promptSources,
 				tailSources,
+				...partsFor(truncatedMessages),
 				...(suffixContent !== undefined
 					? { volatileTokenEstimate: countTokens(suffixContent) }
 					: {}),
@@ -2675,6 +2833,7 @@ function assembleContextInner(
 		tailMessage,
 		promptSources,
 		tailSources,
+		...partsFor(outMessages),
 		...(suffixContent !== undefined ? { volatileTokenEstimate: countTokens(suffixContent) } : {}),
 		debug: {
 			contextWindow: contextWindow,

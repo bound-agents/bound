@@ -303,9 +303,12 @@ type WakeupUnit =
  *   payload wrapped in `<task-wakeup legacy="true">` when latest. Either way the
  *   forged `retrieve_task` call never reaches the wire.
  *
+ * `onFold` receives the ID of each dropped row whose content is carried into
+ * the merged row (the latest legacy triplet's result).
+ *
  * Pure over its input; returns the same array when nothing changes.
  */
-export function collapseTaskWakeups(messages: Message[]): Message[] {
+export function collapseTaskWakeups(messages: Message[], onFold?: (id: string) => void): Message[] {
 	const units: WakeupUnit[] = [];
 	const consumed = new Set<number>();
 	for (let i = 0; i < messages.length; i++) {
@@ -363,6 +366,9 @@ export function collapseTaskWakeups(messages: Message[]): Message[] {
 		}
 		const anchor = unit.headerIndex ?? unit.callIndex;
 		const anchorMsg = messages[anchor];
+		if (isCurrent && onFold && unit.resultIndex !== null && unit.resultIndex !== anchor) {
+			onFold(messages[unit.resultIndex].id);
+		}
 		const content = isCurrent
 			? unit.resultIndex !== null
 				? wrapLegacyPayload(stripLegacyBanner(messages[unit.resultIndex].content), unit.fired)
