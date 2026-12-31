@@ -41,6 +41,22 @@ import { requestSatelliteTransfer } from "./satellite-transfer";
 
 const POLL_MS = 100;
 
+/**
+ * Local client call rows whose awaiter is running in this process: every call
+ * dispatched through `dispatchAwaitableClientTool` on a local connection,
+ * whether a background tool run, a yard call or a leg of a satellite copy
+ * started it. The awaiter times the call itself (its `timeoutMs`), so the TTL
+ * reaper must not expire the row while it waits, even after the thread's loop
+ * has ended its turn and its session looks dead. A restart empties the set and
+ * boot recovery expires the rows, so none outlives its awaiter.
+ */
+const inlineAwaitedEntryIds = new Set<string>();
+
+/** Client call row ids an in-process awaiter is still timing. */
+export function listInlineAwaitedClientCallEntryIds(): string[] {
+	return [...inlineAwaitedEntryIds];
+}
+
 export interface AwaitableClientToolDeps {
 	db: Database;
 	eventBus: TypedEventEmitter;
@@ -341,28 +357,33 @@ export async function dispatchAwaitableClientTool(
 			connectionId,
 			{ inlineOwned: true, originCallId: deps.originCallId },
 		);
-		deps.eventBus.emit("client_tool_call:created", {
-			threadId: deps.threadId,
-			callId,
-			entryId,
-			toolName: deps.toolName,
-			arguments: deps.args,
-			traceContext: null,
-		});
-		const result = await waitForLocalResult(deps, callId);
-		if (result === null && expireClientToolCallIfInFlight(deps.db, entryId)) {
-			// Abort or deadline while the call was queued or running: free its
-			// admission slot and stop the client (#315). This side won the
-			// expiry, so the WS layer discards any late result.
-			deps.eventBus.emit("client_tool_call:cancel", {
+		inlineAwaitedEntryIds.add(entryId);
+		try {
+			deps.eventBus.emit("client_tool_call:created", {
 				threadId: deps.threadId,
-				entryId,
 				callId,
-				reason: deps.signal?.aborted ? "aborted" : "timeout",
+				entryId,
+				toolName: deps.toolName,
+				arguments: deps.args,
+				traceContext: null,
 			});
+			const result = await waitForLocalResult(deps, callId);
+			if (result === null && expireClientToolCallIfInFlight(deps.db, entryId)) {
+				// Abort or deadline while the call was queued or running: free its
+				// admission slot and stop the client (#315). This side won the
+				// expiry, so the WS layer discards any late result.
+				deps.eventBus.emit("client_tool_call:cancel", {
+					threadId: deps.threadId,
+					entryId,
+					callId,
+					reason: deps.signal?.aborted ? "aborted" : "timeout",
+				});
+			}
+			acknowledgeToolResultForCall(deps.db, deps.threadId, callId);
+			return result;
+		} finally {
+			inlineAwaitedEntryIds.delete(entryId);
 		}
-		acknowledgeToolResultForCall(deps.db, deps.threadId, callId);
-		return result;
 	}
 
 	const sessionSiteId =

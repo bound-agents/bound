@@ -35,7 +35,11 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { formatNotification, registerRunningAuxLoop } from "@bound/agent";
+import {
+	dispatchAwaitableClientTool,
+	formatNotification,
+	registerRunningAuxLoop,
+} from "@bound/agent";
 import {
 	applyMetricsSchema,
 	applySchema,
@@ -2683,6 +2687,72 @@ describe("initServer — client-tool expiry scan", () => {
 			if (row?.status === "expired") break;
 		}
 		expect(row?.status).toBe("expired");
+	});
+
+	/**
+	 * A call an in-process awaiter is timing (a background tool run, a yard call)
+	 * has no session and no running aux loop once its thread's loop ends its
+	 * turn; only the awaited-entry exemption keeps the scan off it. A second
+	 * stale call on the same thread proves the scan was firing.
+	 */
+	it("does not expire a call an in-process awaiter is still timing", async () => {
+		const threadId = randomUUID();
+		seedThread(db, siteId, threadId, "web", "operator");
+		const staleAt = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+		const abandonedId = randomUUID();
+		db.prepare(
+			`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+			 VALUES (?1, 'local', 'dispatch_message', json_object('message_id', ?1, 'thread_id', ?2, 'event_type', 'client_tool_call', 'event_payload', ?3, 'connection_id', ?4), 'client-tool-call:' || ?1, 'pending', 0, ?5)`,
+		).run(
+			abandonedId,
+			threadId,
+			JSON.stringify({ call_id: "c-abandoned", tool_name: "read", arguments: {} }),
+			"dead-connection",
+			staleAt,
+		);
+
+		const agentLoopFactory: any = () => ({
+			run: async () => ({ messagesCreated: 0, toolCallsMade: 0, yielded: false }),
+		});
+		agentLoopFactory.createAuxLoopRunner = () => undefined;
+		const appContext = makeAppContext(db, siteId);
+		result = await initServer({
+			...makeDeps(appContext, agentLoopFactory, makeRelayProcessor()),
+			scanIntervals: { expiryScanIntervalMs: 20 },
+		});
+
+		const status = (id: string) =>
+			(
+				db
+					.query(
+						"SELECT CASE WHEN claim_state = 'consumed' THEN CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE 'acknowledged' END ELSE claim_state END AS status FROM durable_work WHERE id = ?",
+					)
+					.get(id) as { status: string } | null
+			)?.status;
+		let awaitedId = "";
+		let statusWhileAwaited: string | undefined;
+		appContext.eventBus.on("client_tool_call:created", (event) => {
+			awaitedId = event.entryId;
+			// Backdate past the TTL, then let the scan run several times.
+			db.prepare("UPDATE durable_work SET created_at = ? WHERE id = ?").run(staleAt, event.entryId);
+			setTimeout(() => {
+				statusWhileAwaited = status(event.entryId);
+			}, 250);
+		});
+		const answer = await dispatchAwaitableClientTool({
+			db,
+			eventBus: appContext.eventBus,
+			siteId,
+			threadId,
+			toolName: "read",
+			args: {},
+			connectionId: "awaited-conn",
+			timeoutMs: 400,
+		});
+		expect(answer).toBeNull();
+		expect(awaitedId).not.toBe("");
+		expect(statusWhileAwaited).toBe("pending");
+		expect(status(abandonedId)).toBe("expired");
 	});
 });
 

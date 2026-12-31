@@ -47,7 +47,10 @@ export {
 	WARM_POKE_MARKER,
 	WARM_POKE_MAX_OUTPUT_TOKENS,
 } from "./cache-warm-poke";
-export { dispatchAwaitableClientTool } from "./client-tool-dispatch";
+export {
+	dispatchAwaitableClientTool,
+	listInlineAwaitedClientCallEntryIds,
+} from "./client-tool-dispatch";
 export { ConcurrentCap } from "./concurrent-cap";
 export type { AssemblyClock, AssemblyContext, ContextParams } from "./context-assembly";
 export { assembleContext, frozenClock, realTimeClock } from "./context-assembly";

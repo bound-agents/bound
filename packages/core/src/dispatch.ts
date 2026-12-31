@@ -1002,7 +1002,9 @@ export function assignQueuedClientToolCallConnection(
  * disconnect will ever reap it, so another live session on its thread must not
  * keep it (and the results it holds back) waiting forever (#947).
  * `awaitedThreadIds` exempts threads whose running loop times its own calls,
- * bound or not.
+ * bound or not. `awaitedEntryIds` exempts single calls whose in-process awaiter
+ * (a background tool run) is still timing them, after the thread's loop has
+ * ended its turn and its session may look dead.
  */
 export function expireClientToolCalls(
 	db: Database,
@@ -1011,6 +1013,7 @@ export function expireClientToolCalls(
 	excludeThreadIds?: readonly string[],
 	excludeChildrenOfThreadIds?: readonly string[],
 	awaitedThreadIds?: readonly string[],
+	awaitedEntryIds?: readonly string[],
 ): DispatchEntry[] {
 	const cutoff = new Date(Date.now() - ttlMs).toISOString();
 	const threadExpr = "json_extract(payload, '$.thread_id')";
@@ -1041,6 +1044,11 @@ export function expireClientToolCalls(
 	if (awaited.length > 0) {
 		conditions.push(`${threadExpr} NOT IN (${awaited.map(() => "?").join(", ")})`);
 		params.push(...awaited);
+	}
+	const awaitedEntries = awaitedEntryIds?.filter((id) => id.length > 0) ?? [];
+	if (awaitedEntries.length > 0) {
+		conditions.push(`id NOT IN (${awaitedEntries.map(() => "?").join(", ")})`);
+		params.push(...awaitedEntries);
 	}
 	return expireAndReturnClientCalls(db, conditions.join(" AND "), params);
 }

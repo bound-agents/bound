@@ -21,6 +21,7 @@ import {
 	HandleMessageTracker,
 	injectTurnNotifications,
 	isWarmPokeBatch,
+	listInlineAwaitedClientCallEntryIds,
 	listRunningAuxLoopThreadIds,
 	ownsBackgroundAux,
 	recoverForegroundAuxErrands,
@@ -2106,6 +2107,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 					liveSessionThreadIds,
 					liveSessionThreadIds,
 					listRunningAuxLoopThreadIds(),
+					// Every call an in-process awaiter is timing (background tool runs,
+					// yard calls, satellite copy legs) outlives the turn that started it
+					// and expires at its own timeout.
+					listInlineAwaitedClientCallEntryIds(),
 				);
 				if (expired.length > 0) {
 					// Group by thread_id

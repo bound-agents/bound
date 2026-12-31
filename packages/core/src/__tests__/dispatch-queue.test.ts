@@ -632,6 +632,15 @@ describe("expireClientToolCalls", () => {
 		expect(getClientToolCallStatus(db, bound)).toBe("processing");
 	});
 
+	it("spares a call its in-process awaiter still times, after the loop ended its turn", () => {
+		const threadId = randomUUID();
+		const awaited = seedClientCall({ threadId, state: "processing", createdAt: hoursAgo(2) });
+		const abandoned = seedClientCall({ threadId, state: "processing", createdAt: hoursAgo(2) });
+		const expired = expireClientToolCalls(db, 3600_000, undefined, [], [], [], [awaited]);
+		expect(expired.map((e) => e.message_id)).toEqual([abandoned]);
+		expect(getClientToolCallStatus(db, awaited)).toBe("processing");
+	});
+
 	it("expires only entries for the specified thread", () => {
 		const thread1 = randomUUID();
 		const thread2 = randomUUID();

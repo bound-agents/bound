@@ -8,7 +8,10 @@ import {
 	insertRow,
 } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
-import { dispatchAwaitableClientTool } from "../client-tool-dispatch";
+import {
+	dispatchAwaitableClientTool,
+	listInlineAwaitedClientCallEntryIds,
+} from "../client-tool-dispatch";
 
 function seedThread(db: Database, threadId: string, siteId: string) {
 	const now = new Date().toISOString();
@@ -148,6 +151,30 @@ describe("dispatchAwaitableClientTool", () => {
 			signal: abort.signal,
 		});
 		expect(result).toBeNull();
+	});
+
+	it("lists a local call as awaited only while its awaiter waits", async () => {
+		const seen: string[][] = [];
+		eventBus.on("client_tool_call:created", (event) => {
+			setTimeout(
+				() => seen.push(listInlineAwaitedClientCallEntryIds().filter((id) => id === event.entryId)),
+				5,
+			);
+		});
+		const result = await dispatchAwaitableClientTool({
+			db,
+			eventBus,
+			siteId,
+			threadId,
+			toolName: "boundless_bash",
+			args: { target: LOCAL_REF, command: "sleep 10" },
+			connectionId: "conn-1",
+			timeoutMs: 50,
+		});
+		expect(result).toBeNull();
+		expect(seen).toHaveLength(1);
+		expect(seen[0]).toHaveLength(1);
+		expect(listInlineAwaitedClientCallEntryIds()).toEqual([]);
 	});
 
 	it("does not persist a duplicate result itself", async () => {
