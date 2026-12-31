@@ -31,6 +31,7 @@ import {
 	parseSha256Sums,
 	parseVersionCommit,
 	planSupervisorRestart,
+	preflight,
 	probeFreeSpace,
 	probeWritableDir,
 	pruneUpgradeLeftovers,
@@ -1739,6 +1740,171 @@ describe("runServiceUpgrade free-space check (#753)", () => {
 	it("the default probe reads a real volume and returns null for a missing path", () => {
 		expect(probeFreeSpace(binDir)).toBeGreaterThan(0);
 		expect(probeFreeSpace(join(root, "missing-dir"))).toBeNull();
+	});
+});
+
+describe("preflight database copy free-space check (#1081)", () => {
+	/** A live WAL database with rows only in the WAL (no checkpoint yet). */
+	function liveWalDb(): { db: Database; bytes: number } {
+		const db = new Database(join(dataDir, "bound.db"));
+		db.run("PRAGMA journal_mode = WAL");
+		db.run("PRAGMA wal_autocheckpoint = 0");
+		db.run("CREATE TABLE blob (v BLOB)");
+		for (let i = 0; i < 50; i += 1) db.run("INSERT INTO blob VALUES (zeroblob(4000))");
+		const pages = (db.query("PRAGMA page_count").get() as { page_count: number }).page_count;
+		const size = (db.query("PRAGMA page_size").get() as { page_size: number }).page_size;
+		return { db, bytes: pages * size };
+	}
+
+	function scratchRoot(): string {
+		const dir = join(root, "scratch");
+		mkdirSync(dir, { recursive: true });
+		return dir;
+	}
+
+	const paths = (): ServicePaths =>
+		({ configDir, dataDir, envFile: join(dataDir, "service.env") }) as ServicePaths;
+
+	it("refuses before the copy when the scratch volume is short, naming the bytes to free", async () => {
+		const { db, bytes } = liveWalDb();
+		// Pages that exist only in the WAL still count: the main file holds far fewer.
+		expect(statSync(join(dataDir, "bound.db")).size).toBeLessThan(bytes);
+		const scratch = scratchRoot();
+		const probed: string[] = [];
+		try {
+			const result = await preflight(
+				{
+					runPreflight: inProcessPreflight,
+					scratchRoot: scratch,
+					freeSpace: (dir) => {
+						probed.push(dir);
+						return bytes;
+					},
+					sameVolume: () => false,
+				},
+				paths(),
+				"staged-bound",
+			);
+			expect(result.ok).toBe(false);
+			const message = result.ok ? "" : result.error;
+			expect(message).toContain("not enough free space");
+			expect(message).toContain(`${bytes} bytes are available`);
+			const needed = Number(/needs (\d+) bytes/.exec(message)?.[1]);
+			expect(needed).toBeGreaterThan(bytes);
+			expect(message).toContain(`Free at least ${needed - bytes} bytes`);
+		} finally {
+			db.close();
+		}
+		expect(probed).toEqual([scratch]);
+		expect(preflightCalls).toEqual([]);
+		expect(readdirSync(scratch)).toEqual([]);
+	});
+
+	it("copies and preflights when the space covers the copy and headroom", async () => {
+		const { db, bytes } = liveWalDb();
+		const scratch = scratchRoot();
+		try {
+			const result = await preflight(
+				{
+					runPreflight: inProcessPreflight,
+					scratchRoot: scratch,
+					freeSpace: () => bytes * 2,
+					sameVolume: () => false,
+				},
+				paths(),
+				"staged-bound",
+			);
+			expect(result).toEqual({ ok: true, value: undefined });
+		} finally {
+			db.close();
+		}
+		expect(preflightCalls).toHaveLength(1);
+		expect(readdirSync(scratch)).toEqual([]);
+	});
+
+	it("keeps a margin for the running daemon when the scratch and data volumes are the same", async () => {
+		const { db, bytes } = liveWalDb();
+		const scratch = scratchRoot();
+		const run = (sameVolume: boolean) =>
+			preflight(
+				{
+					runPreflight: inProcessPreflight,
+					scratchRoot: scratch,
+					freeSpace: () => bytes * 2,
+					sameVolume: () => sameVolume,
+				},
+				paths(),
+				"staged-bound",
+			);
+		try {
+			expect((await run(false)).ok).toBe(true);
+			const shared = await run(true);
+			expect(shared.ok).toBe(false);
+			expect(shared.ok ? "" : shared.error).toContain("for the running daemon");
+		} finally {
+			db.close();
+		}
+		expect(readdirSync(scratch)).toEqual([]);
+	});
+
+	it("copies as before when the free space cannot be read", async () => {
+		const { db } = liveWalDb();
+		const scratch = scratchRoot();
+		try {
+			const result = await preflight(
+				{ runPreflight: inProcessPreflight, scratchRoot: scratch, freeSpace: () => null },
+				paths(),
+				"staged-bound",
+			);
+			expect(result.ok).toBe(true);
+		} finally {
+			db.close();
+		}
+		expect(preflightCalls).toHaveLength(1);
+	});
+
+	it("leaves no scratch files behind when the copy fails", async () => {
+		writeFileSync(join(dataDir, "bound.db"), "this is not a sqlite database".repeat(200));
+		const scratch = scratchRoot();
+		const result = await preflight(
+			{ runPreflight: inProcessPreflight, scratchRoot: scratch, freeSpace: () => 1 << 30 },
+			paths(),
+			"staged-bound",
+		);
+		expect(result.ok).toBe(false);
+		expect(result.ok ? "" : result.error).toContain("snapshotting");
+		expect(preflightCalls).toEqual([]);
+		expect(readdirSync(scratch)).toEqual([]);
+	});
+
+	it("runServiceUpgrade halts on a short scratch volume with the binaries unchanged", async () => {
+		const { db, bytes } = liveWalDb();
+		const probed: string[] = [];
+		let code: number;
+		try {
+			code = await runServiceUpgrade(
+				args(),
+				deps({
+					freeSpace: (dir) => {
+						probed.push(dir);
+						return dir === binDir ? 1 << 30 : bytes;
+					},
+				}),
+			);
+		} finally {
+			db.close();
+		}
+		expect(code).toBe(1);
+		expect(probed).toEqual([binDir, root]);
+		const message = errors.join("\n");
+		expect(message).toContain("not enough free space");
+		expect(message).toContain("unchanged");
+		expect(stagedFiles()).toEqual([]);
+		expect(read(execPath)).toBe("old-bound");
+		expect(restarts).toBe(0);
+		expect(readdirSync(root).some((name) => name.startsWith("bound-upgrade-preflight-"))).toBe(
+			false,
+		);
 	});
 });
 

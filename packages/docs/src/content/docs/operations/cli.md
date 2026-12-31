@@ -305,6 +305,12 @@ Notes on `upgrade`:
 - Before the swap, the new binary runs `bound service preflight` against a temporary copy of
   `<data_dir>/bound.db`. A failed preflight cleans up the staged files and exits `1` without
   restarting.
+- Before making that copy, it checks free space on the temporary directory's volume against the
+  database's in-use pages plus half again for the preflight's migration of the copy, plus 256 MiB
+  for the running daemon when the temporary directory and `<data_dir>` share a volume. When the
+  volume is short it exits `1` without copying, naming the required and available bytes. When
+  free space cannot be read, the copy goes ahead without the check. The daemon-side rollover
+  runs the same check.
 - After the restart, the new daemon must stay up for 10 seconds and then answer `GET /api/status`
   within two minutes. If it crashes, stops, times out, hits a restart loop, or never answers,
   `upgrade` restores the `.prev` binaries, restarts the daemon on them, and

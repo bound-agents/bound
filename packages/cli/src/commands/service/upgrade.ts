@@ -6,8 +6,9 @@
 //   3. Check the bin directory's volume has room for the staged binaries (and,
 //      off Windows, the `.prev` copies), then stage them as `<path>.next`
 //      beside the installed ones.
-//   4. Run the staged binary's `service preflight` against a VACUUM INTO copy
-//      of the live database; a failure removes the staged files and stops.
+//   4. Check the scratch volume has room for a VACUUM INTO copy of the live
+//      database (#1081), then run the staged binary's `service preflight`
+//      against the copy; a failure removes the staged files and stops.
 //   5. Keep each installed binary as `<path>.prev`, then rename `.next` over it.
 //      Rename gives the path a new inode, so no running process sees its
 //      mapped pages change (on macOS, AMFI kills a process whose signed pages
@@ -41,6 +42,7 @@ import {
 import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, win32 } from "node:path";
+import { readDatabasePageUsage } from "@bound/core";
 import { err, expandArtifactUrl, isAllowedDownloadRedirect, ok, type Result } from "@bound/shared";
 import { type CliIO, defaultCliIO, errorMessage } from "../../lib/cli-app.js";
 import { isPidAlive } from "../../lib/pid.js";
@@ -900,29 +902,105 @@ export function swapWin32ForTest(
 	);
 }
 
+/** Free space kept on the data volume for the running daemon when the copy shares it (#1081). */
+const DAEMON_WRITE_MARGIN_BYTES = 256 * 1024 * 1024;
+
+/** What the database copy needs on the scratch volume (#1081). */
+interface CopyRequirement {
+	copy: number;
+	headroom: number;
+	margin: number;
+	required: number;
+}
+
 /**
- * Snapshots the live database with VACUUM INTO (a consistent read while the
- * daemon keeps writing through WAL) and runs the staged binary's preflight on
- * the copy. Without a database the preflight still checks the config against a
- * fresh one.
+ * Bytes the preflight's copy of a database whose read transaction sees `pages`
+ * in-use pages of `pageSize` bytes needs (#1081). `page_count` read through a
+ * live connection counts the latest committed state, including pages that so
+ * far exist only in the WAL, and VACUUM INTO writes exactly the pages not on the
+ * freelist, so `pages * pageSize` bounds the copy. The preflight then migrates
+ * the copy, which writes its changes through the copy's own WAL beside it: half
+ * the copy again covers a migration that rewrites up to half the database. When
+ * the scratch volume also holds the live data directory, a fixed margin stays
+ * free so the running daemon can keep writing while the copy exists.
  */
+function copyRequirement(pages: number, pageSize: number, sameVolume: boolean): CopyRequirement {
+	const copy = pages * pageSize;
+	const headroom = Math.ceil(copy / 2);
+	const margin = sameVolume ? DAEMON_WRITE_MARGIN_BYTES : 0;
+	return { copy, headroom, margin, required: copy + headroom + margin };
+}
+
+function insufficientCopySpaceMessage(
+	scratchRoot: string,
+	liveDb: string,
+	need: CopyRequirement,
+	available: number,
+): string {
+	const parts = [
+		`${need.copy} for the database pages`,
+		`${need.headroom} for the preflight's migration of the copy`,
+	];
+	if (need.margin > 0) {
+		parts.push(
+			`${need.margin} kept free for the running daemon, whose data directory is on the same volume`,
+		);
+	}
+	return `not enough free space on the volume holding ${scratchRoot} for the preflight's copy of ${liveDb}: the copy needs ${need.required} bytes (${parts.join(", ")}) and ${available} bytes are available. Nothing was copied. Free at least ${need.required - available} bytes on that volume and retry.`;
+}
+
+/** True unless `a` and `b` are known to sit on different devices. */
+function onSameVolume(a: string, b: string): boolean {
+	try {
+		return statSync(a).dev === statSync(b).dev;
+	} catch {
+		return true;
+	}
+}
+
+/** What `preflight` needs: the preflight runner, plus where and how it checks space for the copy. */
+interface PreflightDeps {
+	runPreflight: ServiceUpgradeDeps["runPreflight"];
+	/** Where the scratch directory for the copy is created. Defaults to tmpdir(). */
+	scratchRoot?: string;
+	/** Free bytes on the volume holding a directory, or null when unreadable. */
+	freeSpace?: (dir: string) => number | null;
+	/** Whether two directories share a volume. */
+	sameVolume?: (a: string, b: string) => boolean;
+}
+
 /**
  * Runs `binary service preflight` against a VACUUM INTO copy of the live
- * database, in a scratch dir that catches the binary's logs. Also used by the
+ * database (a consistent read while the daemon keeps writing through WAL), in
+ * a scratch dir that catches the binary's logs. Before the copy, the free space
+ * on the scratch volume is checked against `copyRequirement` (#1081); when it
+ * cannot be read the copy goes ahead unchecked. Without a database the
+ * preflight still checks the config against a fresh one. The scratch dir is
+ * removed on every path, including a copy that fails partway. Also used by the
  * daemon-side rollover (#532) before it starts an upgrade.
  */
 export async function preflight(
-	deps: Pick<ServiceUpgradeDeps, "runPreflight">,
+	deps: PreflightDeps,
 	paths: ServicePaths,
 	stagedBinary: string,
 ): Promise<Result<void, string>> {
+	const scratchRoot = deps.scratchRoot ?? tmpdir();
 	let scratchDir: string | null = null;
 	try {
-		scratchDir = mkdtempSync(join(tmpdir(), "bound-upgrade-preflight-"));
+		scratchDir = mkdtempSync(join(scratchRoot, "bound-upgrade-preflight-"));
 		const scratchDb = join(scratchDir, "bound.db");
 		const liveDb = join(paths.dataDir, "bound.db");
 		if (existsSync(liveDb)) {
-			const snapshot = snapshotDatabase(liveDb, scratchDb);
+			const checkSpace = (pages: number, pageSize: number): Result<void, string> => {
+				const available = (deps.freeSpace ?? probeFreeSpace)(scratchRoot);
+				if (available === null) return ok(undefined);
+				const shared = (deps.sameVolume ?? onSameVolume)(scratchRoot, paths.dataDir);
+				const need = copyRequirement(pages, pageSize, shared);
+				return available < need.required
+					? err(insufficientCopySpaceMessage(scratchRoot, liveDb, need, available))
+					: ok(undefined);
+			};
+			const snapshot = snapshotDatabase(liveDb, scratchDb, checkSpace);
 			if (!snapshot.ok) return snapshot;
 		}
 		const serviceEnv = readServiceEnvFile(paths.envFile);
@@ -959,11 +1037,21 @@ export async function preflight(
 	}
 }
 
-/** Opens `liveDb` read-only and copies it to `scratchDb` with VACUUM INTO. */
-function snapshotDatabase(liveDb: string, scratchDb: string): Result<void, string> {
+/**
+ * Opens `liveDb` read-only, passes its in-use page count and page size to
+ * `checkSpace`, and copies it to `scratchDb` with VACUUM INTO when that passes.
+ */
+function snapshotDatabase(
+	liveDb: string,
+	scratchDb: string,
+	checkSpace: (pages: number, pageSize: number) => Result<void, string>,
+): Result<void, string> {
 	let db: Database | null = null;
 	try {
 		db = new Database(liveDb, { readonly: true });
+		const { pageCount, freePages, pageSize } = readDatabasePageUsage(db);
+		const space = checkSpace(Math.max(0, pageCount - freePages), pageSize);
+		if (!space.ok) return space;
 		db.run("VACUUM INTO ?", [scratchDb]);
 		return ok(undefined);
 	} catch (error) {
@@ -1478,7 +1566,15 @@ async function runUpgradeSteps(
 
 	let checked: Result<void, string>;
 	try {
-		checked = await preflight(deps, paths, nextPath(paths.execPath));
+		checked = await preflight(
+			{
+				runPreflight: deps.runPreflight,
+				scratchRoot: deps.downloadScratchRoot,
+				freeSpace: deps.freeSpace,
+			},
+			paths,
+			nextPath(paths.execPath),
+		);
 	} catch (error) {
 		checked = err(`preflight of the new binary could not run: ${errorMessage(error)}`);
 	}
