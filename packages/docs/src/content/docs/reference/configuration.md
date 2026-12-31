@@ -56,7 +56,7 @@ All configuration lives in one file, `config.js` or `config.json`, with one top-
 | `network` | [`network.js` / `network.json`](#networkjs--networkjson) | No | Sandbox network jail and host-name allowlist |
 | `platforms` | [`platforms.js` / `platforms.json`](#platformsjs--platformsjson) | No | Platform connectors (Discord, Telegram) |
 | `sync` | [`sync.js` / `sync.json`](#syncjs--syncjson) | No | Hub URL, relay, WebSocket sync tuning |
-| `keyring` | [`keyring.js` / `keyring.json`](#keyringjs--keyringjson) | No | Peer hosts' public keys and sync URLs (operator-managed) |
+| `keyring` | [`keyring.js` / `keyring.json`](#keyringjs--keyringjson) | No | Peer hosts' public keys, and the hub's sync URL on a spoke (operator-managed) |
 | `psk` | [`psk.js` / `psk.json`](#pskjs--pskjson) | No | Hub-side sync pre-shared keys per spoke (secret) |
 | `mcp` | [`mcp.js` / `mcp.json`](#mcpjs--mcpjson) | No | MCP server connections |
 | `memory` | [`memory.js` / `memory.json`](#memoryjs--memoryjson) | No | Pinned-memory caps |
@@ -502,7 +502,7 @@ Multi-host sync. Absent means single-host.
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `hub` | string (non-empty) | Reachable WebSocket URL of the hub this spoke syncs to. Absent on the hub itself. |
+| `hub` | string (non-empty) | Base URL of the hub this spoke syncs to, with an `http://` or `https://` scheme and no `/sync/ws` path. Bound switches to WebSocket itself; a spoke cannot connect with a `ws://` or `wss://` URL. Absent on the hub itself, which still needs a `sync` section (`{}` is enough). |
 | `crypto_suite` | `"mlkem1024-mldsa87"` | Sync authentication and encryption suite. Defaults to `mlkem1024-mldsa87`, the only accepted value; requires a restart to change. |
 | `relay` | relay block | Inference-relay tuning (see below). |
 | `ws` | ws block | WebSocket sync tuning (see below). |
@@ -545,7 +545,7 @@ the spoke tears down the connection and retries while the hub drops the unauthen
 
 ## `keyring.js` / `keyring.json`
 
-Peer public keys and sync URLs for sync trust. The operator writes and maintains every
+Peer public keys and the hub's sync URL for sync trust. The operator writes and maintains every
 entry. `bound start` generates the host's own ML-DSA-87 keypair, `data/host.ml-dsa-87.key`
 (mode 0600) and `data/host.ml-dsa-87.pub`, on first boot when either file is absent.
 `boundctl keygen --alg ml-dsa-87` generates the pair ahead of first boot and prints the value
@@ -559,10 +559,12 @@ its key. See the [multi-host guide](/bound/operations/multi-host/) for the setup
 |-------|------|---------|
 | `hosts` | map&lt;site-id, host&gt; | Each known host, keyed by its site id. |
 | `hosts.*.public_keys` | map&lt;`ml-dsa-87`, string&gt; | Required base64 SPKI public key under `ml-dsa-87` (an optional `ml-dsa-87:` prefix is stripped). Other algorithms fail validation. |
-| `hosts.*.url` | url | Sync endpoint. |
+| `hosts.*.url` | optional url | Peer's sync URL. Required on the hub's entry in a spoke's keyring, where it must match `sync.hub`; a trailing slash is ignored. Omit it for peers that only connect to this host, such as a spoke in the hub's keyring. |
 
 A host's site id is fixed the first time it boots and stays the same when it rotates its key,
 so its keyring entry stays keyed by it.
+
+On a spoke, the hub's entry has a `url`:
 
 ```json
 {
@@ -570,6 +572,18 @@ so its keyring entry stays keyed by it.
     "3f9c0d5e8a1b4c7d9e2f6a0b1c3d5e7f": {
       "public_keys": { "ml-dsa-87": "MIIKMjALBglghkgBZQMEAxMD..." },
       "url": "https://hub.example.com"
+    }
+  }
+}
+```
+
+On the hub, a spoke's entry needs only the key:
+
+```json
+{
+  "hosts": {
+    "c9c732759cd34cc4afdd7792a5b8b85c": {
+      "public_keys": { "ml-dsa-87": "MIIKMjALBglghkgBZQMEAxMD..." }
     }
   }
 }

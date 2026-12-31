@@ -967,7 +967,7 @@ async function checkSync(state: DoctorState): Promise<void> {
 				`keyring lists ${hosts.length} host(s) with ML-DSA-87 keys`,
 			);
 		}
-		if (hub && !hosts.some(([, h]) => sameUrl(h.url, hub))) {
+		if (hub && !hosts.some(([, h]) => h.url !== undefined && sameUrl(h.url, hub))) {
 			add(
 				state,
 				"sync",

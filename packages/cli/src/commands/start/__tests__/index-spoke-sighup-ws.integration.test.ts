@@ -106,13 +106,14 @@ describe("startNode — spoke SIGHUP ws-config reload (non-null wsClient)", () =
 		const spokePub = encodeKeyringPublicKey(spokeKp);
 
 		// Hub keyring lists both peers; hub sync.json has no hub URL → it IS the hub.
+		// The hub never dials the spoke, so the spoke's entry carries no url.
 		writeFileSync(
 			join(hubConfigDir, "keyring.json"),
 			`${JSON.stringify(
 				{
 					hosts: {
 						[hubKp.siteId]: { public_keys: { "ml-dsa-87": hubPub }, url: "http://localhost:0" },
-						[spokeKp.siteId]: { public_keys: { "ml-dsa-87": spokePub }, url: "http://localhost:0" },
+						[spokeKp.siteId]: { public_keys: { "ml-dsa-87": spokePub } },
 					},
 				},
 				null,
@@ -172,6 +173,21 @@ describe("startNode — spoke SIGHUP ws-config reload (non-null wsClient)", () =
 		expect(spoke?.webPort).toBeGreaterThan(0);
 		expect(spoke?.syncPort).toBeGreaterThan(0);
 	});
+
+	it("authenticates and syncs a spoke whose hub keyring entry has no url", async () => {
+		if (!hub || !spoke) throw new Error("expected both nodes to boot");
+		const hubNode = hub;
+		const spokeId = spoke.appContext.siteId;
+		const keyring = hubNode.appContext.optionalConfig.keyring;
+		if (!keyring?.ok) throw new Error("expected hub keyring");
+		expect(keyring.value.hosts[spokeId]).toBeDefined();
+		expect(keyring.value.hosts[spokeId]).not.toHaveProperty("url");
+		await waitFor(
+			() => !!hubNode.appContext.db.query("SELECT 1 FROM hosts WHERE site_id = ?").get(spokeId),
+			"the spoke's host row to reach the hub",
+			5_000,
+		);
+	}, 10_000);
 
 	it("runs the guarded onWsConfigChanged body against the live wsClient (290-300)", async () => {
 		// Change the spoke's sync.ws block so reloadConfigs detects a sync diff and

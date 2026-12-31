@@ -61,7 +61,7 @@ After `bound init`, `config/` holds the configuration. Bound reads one unified `
 | `sandbox` | No | Guest root filesystem for `bms_bash`, web terminals and BMS MCP servers: `distro` is `debian` (default), `alpine`, `builtin`, or `{ file }` naming a local `kwroot` image; `offline_fallback` (default `true`) boots the embedded base system when a named image can't be downloaded and nothing usable is cached; with no `sandbox` section an offline host first boots a cached Alpine image and keeps it until restart. Hosts that relied on the old `alpine` default boot Debian after upgrading; set `distro: "alpine"` to keep Alpine |
 | `platforms` | No | Platform connectors (Discord token, allowed users, leadership role, failover threshold) |
 | `sync` | No | Hub URL (on spokes), relay tuning, WebSocket settings |
-| `keyring` | No | Operator-managed map of peer hosts' ML-DSA-87 public keys and sync URLs; `bound init` and the sync handshake never write it |
+| `keyring` | No | Operator-managed map of peer hosts' ML-DSA-87 public keys, plus the hub's sync URL on a spoke; `bound init` and the sync handshake never write it |
 | `psk` | No | Hub-side sync pre-shared keys per spoke (secret) |
 | `mcp` | No | MCP server connections (`stdio` or `http`; `io.modelcontextprotocol/ui` tools render inline in the web UI) |
 | `memory` | No | Pinned-memory caps (`pinned_count_cap` default 10, `pinned_size_cap` default 2000 chars) |

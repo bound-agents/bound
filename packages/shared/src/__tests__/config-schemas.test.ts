@@ -1599,7 +1599,33 @@ describe("Config schemas", () => {
 			}
 		});
 
-		it("requires valid URLs", () => {
+		it("accepts an inbound-only host without a url and leaves the key out", () => {
+			const result = keyringSchema.parse({
+				hosts: {
+					spoke: { public_keys: { "ml-dsa-87": "a2V5MTIz" } },
+					hub: { public_keys: { "ml-dsa-87": "a2V5NDU2" }, url: "wss://hub.example.com" },
+				},
+			});
+			expect(result.hosts.spoke).toStrictEqual({ public_keys: { "ml-dsa-87": "a2V5MTIz" } });
+			expect(result.hosts.hub?.url).toBe("wss://hub.example.com");
+		});
+
+		it("still requires a valid key and known fields on a host without a url", () => {
+			for (const host of [
+				{},
+				{ public_keys: {} },
+				{ public_keys: { "ml-dsa-87": "not base64!" } },
+				{ public_keys: { "ml-dsa-87": "YQ==" }, extra: 1 },
+			]) {
+				const result = keyringSchema.safeParse({ hosts: { h: host } });
+				expect(result.success).toBe(false);
+				if (!result.success) {
+					expect(result.error.issues[0]?.message).toContain("keyring host 'h'");
+				}
+			}
+		});
+
+		it("rejects a url that is present but malformed", () => {
 			const config = {
 				hosts: {
 					host1: {

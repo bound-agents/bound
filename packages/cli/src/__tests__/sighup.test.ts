@@ -643,6 +643,47 @@ describe("SIGHUP handler", () => {
 		},
 	);
 
+	it.each(["added", "removed"] as const)(
+		"applies a peer url being %s without closing its session",
+		async (change) => {
+			const { reloadConfigs } = await import("../sighup.js");
+			const local = await ensureKeypair(join(tempDir, "local"));
+			const peer = await ensureKeypair(join(tempDir, "peer"));
+			const id = peer.siteId;
+			const entry = { public_keys: { "ml-dsa-87": encodeKeyringPublicKey(peer) } };
+			const inbound = keyringSchema.parse({ hosts: { [id]: entry } });
+			const withUrl = keyringSchema.parse({
+				hosts: { [id]: { ...entry, url: "http://peer.invalid" } },
+			});
+			const [before, after] = change === "added" ? [inbound, withUrl] : [withUrl, inbound];
+			writeFileSync(join(tempDir, "config.json"), JSON.stringify({ keyring: after }));
+
+			const keyManager = new KeyManager(local, local.siteId);
+			await keyManager.init(before);
+			const signingKey = keyManager.getPeerSigningKey(id);
+			expect(signingKey).not.toBeNull();
+
+			const logger = testLogger as unknown as Logger;
+			const appContext: TestAppContext = {
+				logger,
+				optionalConfig: { keyring: { ok: true, value: before } },
+			};
+			const closed: string[][] = [];
+			await reloadConfigs({
+				appContext: appContext as never,
+				configDir: tempDir,
+				logger,
+				keyManager,
+				onPeerCredentialsChanged: (affected) => closed.push([...affected]),
+			});
+
+			expect(appContext.optionalConfig.keyring?.value).toStrictEqual(after);
+			// The handshake compares this by identity, so the same object must survive.
+			expect(keyManager.getPeerSigningKey(id)).toBe(signingKey);
+			expect(closed).toEqual([]);
+		},
+	);
+
 	it("publishes model_backends.js to appContext even if shutdown aborts during the router rebuild", async () => {
 		const { reloadConfigs } = await import("../sighup.js");
 

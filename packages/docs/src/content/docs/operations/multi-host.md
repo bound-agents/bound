@@ -3,81 +3,137 @@ title: Configure a multi-host cluster
 description: Connect a hub and one or more spokes, then verify synchronized state and host capabilities.
 ---
 
-Use this guide to connect your first hub and spoke, verify the connection, and then add more
-spokes.
+Use this guide to connect two fresh Bound installs, a hub and a spoke, then add more spokes.
 
-A **host** is one Bound installation. The **hub** is the host whose `sync` section in
-`config/config.js` (or `config/config.json`) has no `hub` field. A **spoke** is a host whose `sync`
-section sets `hub` to the reachable URL of the hub. Standalone `sync.json` and `keyring.json` files
-are deprecated; run `boundctl config consolidate --write` to migrate legacy files. Model backend
-choices are independent of these sync roles: a hub or spoke can use any supported backend needed on
-that host.
+A **host** is one Bound installation. The **hub** accepts sync connections: its `sync` section in
+`config/config.js` has no `hub` field. A **spoke** connects to the hub: its `sync` section sets `hub`
+to the hub's URL. Either can run any supported model backend, or none.
+
+The hub and spoke identify each other by site ID and public key. Bound creates both on first start,
+so the order is: start each host once, exchange identities, then restart both.
 
 ## Prerequisites
 
-- Two or more machines
-- Bound installed on every host
-- Network reachability from each spoke to the hub's sync server
-- A unique host name for each installation
-- The hub's public key and reachable sync URL
-- A supported model backend for each host that provides inference
+- Two or more machines with Bound installed. See
+  [Install Bound](/bound/getting-started/quick-start/#1-install-bound).
+- A network path from each spoke to the hub's sync port, `3000` by default. The hub never connects to
+  a spoke.
+- A different operating system host name on each machine. Bound uses that name to label the host.
+  `bound init --name` sets the first web user's name, not the host name.
 
-If Bound is not yet installed, complete the installation step in the
-[quick start](/bound/getting-started/quick-start/#1-install-bound) on each machine.
+Every command below takes the same `--config-dir` for a given host. The examples use these paths:
 
-## 1. Initialize the hub
+| Platform | Config directory |
+| --- | --- |
+| macOS and Linux | `~/bound/config` |
+| Windows (PowerShell) | `"$HOME\bound\config"` |
 
-On the host that will be the hub, initialize Bound with a unique name. Do not use
-`--with-sync` on the hub:
+On Windows, replace `~/bound/config` with `"$HOME\bound\config"` in each command. Bound keeps its
+database and keys in the `data` directory beside `config`.
 
-```bash
-bound init --bedrock --region us-east-1 --name hub-host
-```
+## 1. Initialize both hosts
 
-This backend is only an example. Choose the backend preset appropriate for this host. The
-`--with-sync` option adds a spoke `sync` section (`{ hub: "primary-host" }`) to `config/config.js`,
-so do not use that template unchanged on a hub. If the hub has a `sync` section for other sync
-settings, omit the `hub` field.
-
-## 2. Initialize and configure the spoke
-
-On the second host, initialize Bound with a different name and create the spoke sync
-template:
+On the hub:
 
 ```bash
-bound init --ollama --with-sync --name spoke-1
+bound init --hub --config-dir ~/bound/config
 ```
 
-This example runs Ollama on the spoke. For a spoke that only uses models on other hosts, omit the
-preset: `bound init --with-sync --name spoke-1`.
-
-Replace the generated placeholder in the spoke's `sync` section of `config/config.js` (or
-`config/config.json`) with the full URL that this spoke can use to reach the hub. For example:
-
-```json
-{
-  "sync": {
-    "hub": "ws://hub.example.com:3000"
-  }
-}
-```
-
-Use `wss://` when the sync endpoint is configured for TLS. In the spoke's `keyring` section, add a
-matching entry for that exact hub URL and the hub's public key. Operators manage `keyring` entries
-directly. Follow the instructions printed by `bound init` and the
-[`sync` section reference](/bound/reference/configuration/#syncjs--syncjson) for the
-keyring and URL fields.
-
-## 3. Start the hub, then the spoke
-
-On the hub, start Bound with a bind address reachable by the spoke:
+On the spoke:
 
 ```bash
-BIND_HOST=0.0.0.0 bound start
+bound init --with-sync --config-dir ~/bound/config
 ```
 
-The sync server listens on port `3000` by default. Keep the process running while connecting
-the spoke.
+Neither command configures a model, and at least one host in the cluster needs one. To run models on
+the hub, use a [backend preset](/bound/operations/cli/#bound-init) such as `--ollama` in place of
+`--hub`. To run models on the spoke, add the preset to its command. You can also add a backend later.
+Do not use `--with-sync` on the hub.
+
+## 2. Start each host once
+
+On both hosts, start Bound and leave it running:
+
+```bash
+bound start --config-dir ~/bound/config
+```
+
+The hosts are not connected yet, and the spoke still has the placeholder hub `primary-host`. This
+start only creates each host's site ID and key pair.
+
+## 3. Collect each host's identity
+
+In a second terminal on each host, run:
+
+```bash
+boundctl sync-status --config-dir ~/bound/config
+boundctl pubkey --config-dir ~/bound/config
+```
+
+From each host, record:
+
+- **Site ID:** the full value after `Local site_id:`. Other IDs in the output are shortened and do not
+  work in the configuration.
+- **Public key:** the complete single line printed by `boundctl pubkey`, about 3,500 characters.
+
+Neither value is secret, but copy them over a channel you trust: each host accepts whichever key you
+enter for its peer.
+
+## 4. Configure both hosts
+
+Add these sections to the object in each host's `config.js`, beside `allowlist` and `models`.
+
+On the hub, add an empty `sync` section and a `keyring` entry for the spoke:
+
+```js
+  sync: {},
+  keyring: {
+    hosts: {
+      "SPOKE_SITE_ID": {
+        public_keys: { "ml-dsa-87": "SPOKE_PUBLIC_KEY" },
+      },
+    },
+  },
+```
+
+The `sync` section is required even when empty. The spoke's entry needs no `url`, because the hub
+never connects to it.
+
+On the spoke, replace the generated `sync` section and add a `keyring` entry for the hub:
+
+```js
+  sync: { hub: "http://hub.example.com:3000" },
+  keyring: {
+    hosts: {
+      "HUB_SITE_ID": {
+        url: "http://hub.example.com:3000",
+        public_keys: { "ml-dsa-87": "HUB_PUBLIC_KEY" },
+      },
+    },
+  },
+```
+
+Use the same URL in `sync.hub` and the hub's `url`; without a match, the spoke does not connect. Use
+the base URL with an `http://` or `https://` scheme. Bound adds the `/sync/ws` path and switches to
+WebSocket itself; a spoke cannot connect with a `ws://` or `wss://` URL. Use `https://` when a TLS
+proxy serves the hub.
+
+## 5. Restart the hub, then the spoke
+
+The first `keyring` takes effect only after a restart. Stop Bound on both hosts with Ctrl+C.
+
+Start the hub so that it listens beyond the local machine. On macOS or Linux:
+
+```bash
+BIND_HOST=0.0.0.0 bound start --config-dir ~/bound/config
+```
+
+On Windows:
+
+```powershell
+$env:BIND_HOST = "0.0.0.0"
+bound start --config-dir "$HOME\bound\config"
+```
 
 :::danger[Protect the sync server]
 A non-loopback bind makes the sync server reachable over the network. Configure the host
@@ -85,47 +141,58 @@ firewall and any network firewall to allow TCP traffic to the configured sync po
 known peer addresses. Do not expose the port broadly to the internet.
 :::
 
-After the hub is listening, start the spoke:
+Then start the spoke:
 
 ```bash
-bound start
+bound start --config-dir ~/bound/config
 ```
 
-## 4. Verify the connection
+To keep a host running after you close the terminal, stop it and
+[install the service](/bound/operations/run-as-service/). On the hub, pass
+`--env BIND_HOST=0.0.0.0` to `bound service install`.
 
-Inspect peer propagation state:
+## 6. Verify the connection
+
+On the **hub**, run:
 
 ```bash
-boundctl sync-status
+boundctl sync-status --config-dir ~/bound/config
 ```
 
-Open **Network** in the web UI. Confirm that the hub and spoke are online, that the spoke is
-connected to the intended hub, and that each expected model appears under its host.
+The spoke's shortened site ID should appear under **Peer sync status** with a recent **Last Sync** and
+`0` errors, and its host name under **Registered hosts**. Check on the hub: a spoke can list the hub
+as a peer after a failed attempt.
 
-## 5. Optionally record the cluster hub designation
+Then open `http://localhost:3001` on either host and select **Network**. Both hosts should be online,
+and each configured model should appear under its host.
 
-After the connection works, record the hub's host name in synchronized cluster
-configuration. Run this against the local data/config context whose cluster is being
-updated:
+If the spoke is missing, run this on each host:
 
 ```bash
-boundctl set-hub hub-host
+bound doctor --config-dir ~/bound/config
 ```
 
-`set-hub` records the hub designation in synchronized cluster configuration. Configure
-the `sync` and `keyring` sections separately.
+## 7. Optionally record the cluster hub designation
 
-Use `--wait` to wait for registered peers' sync timestamps to advance past the write:
+On the hub, record its host name as shown by `boundctl sync-status`:
 
 ```bash
-boundctl set-hub hub-host --wait
+boundctl set-hub HUB_HOST_NAME --config-dir ~/bound/config --wait
 ```
 
-## 6. Add more spokes
+This writes the designation to synchronized cluster configuration. `--wait` waits for registered peers
+to sync past the write. It does not change the `sync` or `keyring` sections.
 
-For each additional spoke, repeat steps 2 through 4 with a unique host name. Configure its
-full hub URL and matching hub URL/public-key entry before starting it, and verify its actual
-connection before proceeding to the next host.
+## Add another spoke
+
+1. On the new spoke, follow steps 1 to 3 to initialize it, start it once, and collect its identity.
+2. On the hub, add a second entry to `keyring.hosts` and keep the existing ones.
+3. Apply the change on the hub. On macOS or Linux, run
+   `boundctl config reload keyring --config-dir ~/bound/config`. On Windows, restart Bound.
+4. On the new spoke, add the same `sync` and `keyring` sections as the first spoke, then restart it.
+5. On the hub, repeat step 6.
+
+Spokes connect only to the hub, so existing spokes need no change.
 
 ## Remove or rotate a peer's credentials
 
@@ -195,7 +262,7 @@ while preserving its full hub URL:
 ```json
 {
   "sync": {
-    "hub": "ws://hub.example.com:3000",
+    "hub": "http://hub.example.com:3000",
     "relay": {
       "enabled": true,
       "inference_timeout_ms": 300000
