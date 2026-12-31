@@ -266,7 +266,7 @@ export async function runHarness(opts: HarnessRunOptions): Promise<HarnessRunRes
 		// Find the hub's siteId in the keyring by matching URL.
 		let hubSiteId: string | undefined;
 		for (const [sid, entry] of Object.entries(keyring.hosts)) {
-			if (new URL(entry.url).toString() === hubUrl) {
+			if (entry.url !== undefined && new URL(entry.url).toString() === hubUrl) {
 				hubSiteId = sid;
 				break;
 			}
