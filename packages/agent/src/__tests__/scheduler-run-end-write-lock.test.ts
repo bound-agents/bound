@@ -242,6 +242,8 @@ describe("scheduler run-end writes take the write lock first", () => {
 	});
 
 	const BUSY_RETRY = "Completion write found the database locked";
+	// Each attempt waits out busy_timeout, which can take several times 100 ms on a slow CI runner.
+	const LOCK_WAIT = { timeoutMs: 10_000 };
 
 	for (const [type, spec] of [
 		["deferred", "manual"],
@@ -265,7 +267,10 @@ describe("scheduler run-end writes take the write lock first", () => {
 			const settled = type === "cron" ? "pending" : "completed";
 			const { stop } = scheduler.start(20);
 			try {
-				await waitFor(() => runs === 1 && running(scheduler) === 0 && row(id).status === settled);
+				await waitFor(
+					() => runs === 1 && running(scheduler) === 0 && row(id).status === settled,
+					LOCK_WAIT,
+				);
 				await Bun.sleep(100);
 			} finally {
 				stop();
@@ -303,7 +308,7 @@ describe("scheduler run-end writes take the write lock first", () => {
 		};
 		const { stop } = scheduler.start(20);
 		try {
-			await waitFor(() => row(id).status === "completed" && running(scheduler) === 0);
+			await waitFor(() => row(id).status === "completed" && running(scheduler) === 0, LOCK_WAIT);
 		} finally {
 			stop();
 		}
@@ -365,7 +370,7 @@ describe("scheduler run-end writes take the write lock first", () => {
 		error = (msg) => errors.push(msg);
 		const { stop } = scheduler.start(20);
 		try {
-			await waitFor(() => retries === 1 && running(scheduler) === 0);
+			await waitFor(() => retries === 1 && running(scheduler) === 0, LOCK_WAIT);
 			await Bun.sleep(100);
 		} finally {
 			stop();
@@ -394,7 +399,7 @@ describe("scheduler run-end writes take the write lock first", () => {
 		error = (msg) => errors.push(msg);
 		const { stop } = scheduler.start(20);
 		try {
-			await waitFor(() => runs === 1 && running(scheduler) === 0);
+			await waitFor(() => runs === 1 && running(scheduler) === 0, LOCK_WAIT);
 			await Bun.sleep(50);
 		} finally {
 			stop();
