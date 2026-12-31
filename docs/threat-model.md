@@ -197,10 +197,11 @@ Gaps and residual risk:
 - An unsaved file exists only in one host's memory, and a restart loses it. Until a postponed
   deletion is stored, other hosts still have the file and a restart restores it, so deleting a file
   is not proof that its content is gone.
-- Agent runs that overlap on one host share a live workspace, and Bound infers who changed a file by
-  comparing snapshots. The first run to save can be credited with another run's edit. If that edit
-  cannot be saved, its path and size, but not its contents, go to the wrong conversation, which can
-  belong to another user.
+- Agent runs that overlap on one host share a live workspace. Bound records which agent run or terminal
+  made each change and credits the edit to it. A change made outside those paths, such as a web upload,
+  has no recorded writer, so it can be credited to the run that saves it or to the path's previous
+  writer. If that edit cannot be saved, its path and size, but not its contents, can go to the wrong
+  conversation, which can belong to another user.
 - A named image's size and SHA-256 come from an index in the same release, so the check detects a
   corrupted download, not a compromised publisher.
 

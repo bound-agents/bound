@@ -23,6 +23,10 @@ import {
 } from "./cluster-fs";
 import { addNews, dropNews, type UnsavedEdit, unsavedEditsOf } from "./unsaved-edits";
 import type { IFileSystem } from "./vfs";
+import { workspaceAuthorOf } from "./workspace-writers";
+
+/** Owner of an unsaved edit no known writer made; it is credited and reported to no one. */
+const NOBODY = "";
 
 /** A change that was not stored. The stored version, if any, is untouched. */
 interface UnsavedFile {
@@ -509,12 +513,25 @@ export async function saveWorkspaceEdits(input: {
 	// A run can overlap the one that made and recorded an edit; the edit is not its own.
 	// A caller that names an owner wrote the file itself, so a record without one is
 	// an overlapping run's guess and gives way.
-	const editedHere = (path: string) => {
+	const changedHere = (path: string) => {
 		if (!differs(path)) return false;
 		const edit = edits.get(path) ?? retried.get(path);
 		if (!edit || edit.hash !== after.get(path)) return true;
 		return input.createdBy !== undefined && edit.createdBy === undefined;
 	};
+	// The filesystem records who made each change (#907). A change by another writer,
+	// or in a scope with no known author, is saved here as before but is neither
+	// credited nor reported to this writer. A change with no record at all (a path
+	// written outside every writer scope) keeps the snapshot rule: the saving writer's.
+	const authorOf = (path: string) => workspaceAuthorOf(input.fs, path);
+	const madeBy = (path: string) => {
+		const author = authorOf(path);
+		return author === undefined ? writer : (author?.writer ?? NOBODY);
+	};
+	const editedHere = (path: string) => changedHere(path) && madeBy(path) === writer;
+	/** Whose an edit is that a save stores or leaves out; NOBODY when no writer is known. */
+	const ownerOf = (path: string) =>
+		editedHere(path) ? writer : ((edits.get(path) ?? retried.get(path))?.owner ?? madeBy(path));
 
 	const waitsFor = (path: string, outcome: Outcome): ReadonlySet<string> => {
 		const edit = edits.get(path);
@@ -523,7 +540,7 @@ export async function saveWorkspaceEdits(input: {
 		// A refused retry is undone, so its content will never be stored: the deletion
 		// waits until this path itself is changed again.
 		const waitOn = (holder: string) =>
-			waits.add(outcome.refused.has(holder) && !editedHere(holder) ? path : holder);
+			waits.add(outcome.refused.has(holder) && !changedHere(holder) ? path : holder);
 		if (outcome.storedHashes.has(savedHash)) return waits;
 		let mayHaveMoved = differs(path);
 		for (const holder of edit?.waitsFor ?? []) {
@@ -559,7 +576,7 @@ export async function saveWorkspaceEdits(input: {
 		policy: {
 			// Hydration can settle a record while the contents are read, so its absence
 			// does not make the change this run's own.
-			isRetry: (path) => !editedHere(path),
+			isRetry: (path) => !changedHere(path),
 			createdBy: (path) =>
 				editedHere(path) ? input.createdBy : (edits.get(path) ?? retried.get(path))?.createdBy,
 			waitsFor,
@@ -590,7 +607,7 @@ export async function saveWorkspaceEdits(input: {
 	if (result.ok) recordSaved(input.fs, input.db, outcome, after);
 	// A refused edit made here is the caller's to undo, which brings back the edit
 	// recorded before it. A refused retry is undone below.
-	const refusedHere = new Set([...outcome.refused].filter(editedHere));
+	const refusedHere = new Set([...outcome.refused].filter(changedHere));
 	const refusedRetries = [...outcome.refused]
 		.filter((path) => !refusedHere.has(path))
 		.flatMap((path) => {
@@ -600,8 +617,11 @@ export async function saveWorkspaceEdits(input: {
 	const notForWriter = new Set(
 		refusedRetries.filter(({ edit }) => edit.owner !== writer).map(({ path }) => path),
 	);
+	// A conflict on another writer's edit is not this writer's to hear about.
 	const conflictPaths = result.ok
-		? result.value.conflictPaths.filter((path) => !notForWriter.has(path))
+		? result.value.conflictPaths.filter(
+				(path) => !notForWriter.has(path) && (!changedHere(path) || editedHere(path)),
+			)
 		: [];
 
 	// Read every record before changing any: they refer to each other.
@@ -627,7 +647,13 @@ export async function saveWorkspaceEdits(input: {
 		if (edit.peerChanged && !committed.has(path)) refetch.add(path);
 		if (!committed.has(path) || here.has(path)) continue;
 		addNews(savedLater, edit, path);
-		if (edit.owner !== writer) input.onStoredForOwner?.(path, edit.owner);
+		if (edit.owner !== writer && edit.owner !== NOBODY) input.onStoredForOwner?.(path, edit.owner);
+	}
+	// Another writer's fresh edit this save stored is credited to that writer.
+	for (const path of changedPaths) {
+		if (retried.has(path) || here.has(path)) continue;
+		const author = authorOf(path);
+		if (author && author.writer !== writer) input.onStoredForOwner?.(path, author.writer);
 	}
 
 	const newlyUnsaved = new Set<string>();
@@ -635,14 +661,19 @@ export async function saveWorkspaceEdits(input: {
 	for (const file of unsaved) {
 		const previous = edits.get(file.path) ?? retried.get(file.path);
 		const kept = previous && !here.has(file.path) ? previous : undefined;
+		const author = here.has(file.path) ? undefined : authorOf(file.path);
 		const state = `${file.reason}${file.conflict ? ":conflict" : ""}`;
 		const lastTold = previous?.told.get(writer);
 		const edit: UnsavedEdit = {
 			savedHash: previous ? previous.savedHash : baseline.get(file.path),
 			hash: after.get(file.path),
-			owner: kept ? kept.owner : writer,
-			dispatchedBy: kept ? kept.dispatchedBy : input.dispatchedBy,
-			createdBy: kept ? kept.createdBy : input.createdBy,
+			owner: kept ? kept.owner : here.has(file.path) ? writer : (author?.writer ?? NOBODY),
+			dispatchedBy: kept
+				? kept.dispatchedBy
+				: here.has(file.path)
+					? input.dispatchedBy
+					: author?.dispatchedBy,
+			createdBy: kept ? kept.createdBy : here.has(file.path) ? input.createdBy : undefined,
 			state,
 			told: kept?.told ?? new Map(lastTold === undefined ? [] : [[writer, lastTold]]),
 			peerChanged: previous?.peerChanged ?? false,
@@ -691,9 +722,7 @@ export async function saveWorkspaceEdits(input: {
 		return holder?.owner === writer || holder?.dispatchedBy === writer;
 	});
 
-	const own = changedPaths.filter(
-		(path) => here.has(path) || (retried.get(path)?.owner ?? writer) === writer,
-	);
+	const own = changedPaths.filter((path) => here.has(path) || ownerOf(path) === writer);
 	const later = [...(savedLater.get(writer) ?? [])];
 	const gaveWay = [...(abandoned.get(writer) ?? [])];
 

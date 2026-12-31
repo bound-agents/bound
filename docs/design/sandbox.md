@@ -84,6 +84,8 @@ A pass removes redacted files first, then applies deletions, then loads rows, so
 
 Concurrent main loops and nested auxiliary loops share the live VFS without overwriting each other's OCC baselines.
 
+A run's snapshots also show files that overlapping writers changed, so the filesystem records who made each change (`packages/sandbox/src/workspace-writers.ts`, #907). File tools, `bms_bash` write-back, tool-result offloads and terminal flushes run inside `asWorkspaceWriter`, and callbacks they schedule keep that writer. A save stores every difference it finds, but credits and reports each edit to its recorded writer, not to the run that saves first. A removal, move or copy counts for every path below it. The record is in memory and holds the latest scoped change per path. A change made outside any scope, such as a web upload, is not recorded: it is credited to the path's previous recorded writer, or to the saving run if there is none.
+
 ---
 
 ### Filesystem Persistence (OCC)

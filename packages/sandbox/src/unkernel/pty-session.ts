@@ -28,6 +28,7 @@ import { isCapturePath, snapshotWorkspace } from "../cluster-fs";
 import { saveWorkspaceEdits, type WorkspaceSave } from "../fs-persist";
 import { forgetWriter, openBaseline } from "../unsaved-edits";
 import type { IFileSystem } from "../vfs";
+import { asWorkspaceWriter } from "../workspace-writers";
 import { loadUnkernelKernel } from "./assets";
 import { protectGuestCaptures } from "./capture-mount";
 import {
@@ -303,7 +304,10 @@ export async function createUnkernelPtySession(
 		}
 		const beforeGuest = synced;
 		const afterGuest = readGuestTree(guest);
-		const summary = await writeGuestTreeBack(fs, root, beforeGuest, afterGuest);
+		// The terminal is the writer of what its shell changed (#907).
+		const summary = await asWorkspaceWriter({ writer }, () =>
+			writeGuestTreeBack(fs, root, beforeGuest, afterGuest),
+		);
 		synced = summary.synced;
 		if (!pre || !options.persistence || !options.eventBus) return;
 		if (summary.written.length === 0 && summary.removed.length === 0) return;

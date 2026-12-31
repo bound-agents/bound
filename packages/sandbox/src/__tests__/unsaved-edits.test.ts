@@ -10,6 +10,7 @@ import { TypedEventEmitter } from "@bound/shared";
 import { createClusterFs, rehydrateWorkspaceIncremental, snapshotWorkspace } from "../cluster-fs";
 import { persistWorkspaceChanges, saveWorkspaceEdits } from "../fs-persist";
 import { unsavedEditsOf } from "../unsaved-edits";
+import { asWorkspaceWriter } from "../workspace-writers";
 
 const LIMIT = 1024 * 1024;
 const big = (fill = "x") => fill.repeat(LIMIT + 1);
@@ -48,7 +49,7 @@ function setup() {
 		const view = async () =>
 			new Map([...(await snapshot()).hashes].filter(([path]) => covers?.(path) ?? true));
 		const before = await view();
-		await edit();
+		await asWorkspaceWriter(who, edit);
 		const after = await view();
 		const saved = await saveWorkspaceEdits({
 			db,
@@ -240,7 +241,10 @@ describe("retries and file ownership (#865)", () => {
 	});
 	test("an offload another run's save recorded first still gets its owner", async () => {
 		const t = setup();
-		const told = await t.run(aliceOwned, () => t.run(bob, () => t.fs.writeFile(dest, big())));
+		// Alice's offload is written while Bob's run is open and saves first.
+		const told = await t.run(aliceOwned, () =>
+			t.run(bob, () => asWorkspaceWriter(aliceOwned, () => t.fs.writeFile(dest, big()))),
+		);
 		expect(paths(told)).toEqual([dest]);
 		await t.fs.writeFile(dest, "fits");
 		await t.run(bob);

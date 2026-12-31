@@ -120,3 +120,4 @@ export {
 	type RmOptions,
 	type WriteFileOptions,
 } from "./vfs";
+export { asWorkspaceWriter, type WorkspaceAuthor } from "./workspace-writers";

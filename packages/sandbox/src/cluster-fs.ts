@@ -13,6 +13,7 @@ import type { TypedEventEmitter } from "@bound/shared";
 import { USER_OWNED_DIRECTORIES, workspaceLocation } from "@bound/shared/file-ownership";
 import { addNews, unsavedEditsOf, willBeSaved } from "./unsaved-edits";
 import { type IFileSystem, InMemoryFs, MountableFs, type WriteGuard } from "./vfs";
+import { recordWorkspaceWriters } from "./workspace-writers";
 
 /**
  * Whether `err` means the path holds no file content: missing, a directory, or a
@@ -167,6 +168,8 @@ export function createClusterFs(config: ClusterFsConfig): MountableFs | ClusterF
 		},
 	});
 	fs.mount(HOME, homeUserFs);
+	// Before the mutation counter, so the writer is known when a change starts.
+	recordWorkspaceWriters(fs);
 	captureAccess.set(fs, {
 		seed: (path, content, mtime) =>
 			homeUserFs.seedFileSync(path.slice(HOME.length), content, mtime),

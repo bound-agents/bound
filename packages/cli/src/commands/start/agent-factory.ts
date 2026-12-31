@@ -37,6 +37,7 @@ import type { ModelRouter, ToolDefinition } from "@bound/llm";
 import type { PlatformRegisteredTool } from "@bound/platforms";
 import {
 	advanceBaseline,
+	asWorkspaceWriter,
 	type ClusterFsResult,
 	createVfsRehydrator,
 	hasUnsavedWork,
@@ -337,16 +338,25 @@ export function createAgentLoopFactory(
 			warn: (message: string, context: Record<string, unknown>) =>
 				appContext.logger.warn(`[workspace] ${message}`, context),
 		});
+		// Every workspace change this run makes is recorded as its own (#907).
+		const author = { writer: store.threadId, dispatchedBy: store.parentThreadId };
 		// The agent's own view of the workspace (#865), used by every host-side file
 		// tool. Built from the same VFS handle the memory tracker wraps, so writes
 		// through these tools reach FS_PERSIST.
-		const fs = clusterFsObj
+		const callerFs = clusterFsObj
 			? createCallerFs(clusterFsObj.fs, appContext.db, {
 					threadId: store.threadId,
 					taskId: store.taskId,
 					operatorUserId: webToolCtx.operatorUserId,
 				})
 			: undefined;
+		const fs = callerFs && {
+			...callerFs,
+			writeFile: (...args: Parameters<typeof callerFs.writeFile>) =>
+				asWorkspaceWriter(author, () => callerFs.writeFile(...args)),
+			mkdir: (...args: Parameters<typeof callerFs.mkdir>) =>
+				asWorkspaceWriter(author, () => callerFs.mkdir(...args)),
+		};
 		const builtInTools = fs ? createBuiltInTools(fs) : undefined;
 		// bms_bash runs in the unkernel Linux guest, inside the loop store.
 		const executor = sandbox?.executor ?? null;
@@ -398,7 +408,9 @@ export function createAgentLoopFactory(
 							mcpApp: undefined as McpAppBinding | undefined,
 							mcpCalls: undefined as McpCallRecord[] | undefined,
 						};
-						const result = await loopContextStorage.run(loopStore, () => runCommand(cmd, opts));
+						const result = await loopContextStorage.run(loopStore, () =>
+							asWorkspaceWriter(author, () => runCommand(cmd, opts)),
+						);
 						// MCP dispatches the command made (#682) ride on every return shape,
 						// relay requests included, so the loop can stamp them on the row.
 						const mcpCalls =
@@ -427,7 +439,7 @@ export function createAgentLoopFactory(
 				? async (path: string, content: string): Promise<void> => {
 						const fs = clusterFsObj.fs;
 						const replaced = (await fs.exists(path)) ? await fs.readFileBuffer(path) : null;
-						await fs.writeFile(path, content);
+						await asWorkspaceWriter(author, () => fs.writeFile(path, content));
 						// This adapter writes tool offloads, whose pointers are published before
 						// FS_PERSIST. Commit just this file; ordinary workspace edits stay staged.
 						const previousHash = preSnapshot?.get(path);
@@ -450,8 +462,10 @@ export function createAgentLoopFactory(
 							// The stored file was kept, e.g. because another user owns it (#865).
 							// Undo the write so the end-of-loop flush cannot store it there. If it
 							// repeated a refused edit, the save has undone it already.
-							if (!replaced) await fs.rm(path, { force: true });
-							else if (!Buffer.from(content).equals(replaced)) await fs.writeFile(path, replaced);
+							await asWorkspaceWriter(author, async () => {
+								if (!replaced) await fs.rm(path, { force: true });
+								else if (!Buffer.from(content).equals(replaced)) await fs.writeFile(path, replaced);
+							});
 						}
 						const hash = after.get(path);
 						if (!hash || findFileByPathActive(appContext.db, path)?.content !== content) {
