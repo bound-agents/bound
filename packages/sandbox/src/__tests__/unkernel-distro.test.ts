@@ -271,6 +271,100 @@ describe("resolveUnkernelDistro", () => {
 		);
 	});
 
+	test("offline, a cached offlineAlternate boots under its own name", async () => {
+		const image = join(dir, "alt-alpine.erofs");
+		writeFileSync(image, "img");
+		const names: string[] = [];
+		const fallbacks: unknown[] = [];
+		const fetchDistro: FetchUnkernelDistro = async (name) => {
+			names.push(name);
+			if (name === "alpine") return image;
+			throw new DistroFetchError("network unreachable and nothing cached", { offline: true });
+		};
+		const resolved = await resolveUnkernelDistro(
+			{ kind: "named", name: "debian", offlineFallback: true, offlineAlternate: "alpine" },
+			{ fetchDistro: async () => fetchDistro, onFallback: (f) => fallbacks.push(f) },
+		);
+		expect(names).toEqual(["debian", "alpine"]);
+		expect(resolved).toEqual({ kind: "named", name: "alpine", path: image });
+		expect(fallbacks).toEqual([
+			{ name: "debian", alternate: "alpine", reason: "network unreachable and nothing cached" },
+		]);
+	});
+
+	test("offline, an uncached offlineAlternate still takes the base-system fallback", async () => {
+		const names: string[] = [];
+		const fallbacks: unknown[] = [];
+		const fetchDistro: FetchUnkernelDistro = async (name) => {
+			names.push(name);
+			throw new DistroFetchError("network unreachable and nothing cached", { offline: true });
+		};
+		const resolved = await resolveUnkernelDistro(
+			{ kind: "named", name: "debian", offlineFallback: true, offlineAlternate: "alpine" },
+			{ fetchDistro: async () => fetchDistro, onFallback: (f) => fallbacks.push(f) },
+		);
+		expect(names).toEqual(["debian", "alpine"]);
+		expect(resolved).toBeNull();
+		expect(fallbacks).toEqual([
+			{ name: "debian", reason: "network unreachable and nothing cached" },
+		]);
+	});
+
+	test("an abort during the offlineAlternate fetch rejects instead of falling back", async () => {
+		const controller = new AbortController();
+		const fallbacks: unknown[] = [];
+		const fetchDistro: FetchUnkernelDistro = (name, opts) => {
+			if (name === "debian") {
+				return Promise.reject(
+					new DistroFetchError("network unreachable and nothing cached", { offline: true }),
+				);
+			}
+			return new Promise((_resolve, reject) => {
+				opts?.signal?.addEventListener("abort", () => reject(new Error("download aborted")));
+				controller.abort();
+			});
+		};
+		const error = await resolveUnkernelDistro(
+			{ kind: "named", name: "debian", offlineFallback: true, offlineAlternate: "alpine" },
+			{
+				fetchDistro: async () => fetchDistro,
+				signal: controller.signal,
+				onFallback: (f) => fallbacks.push(f),
+			},
+		).catch((e: unknown) => e);
+		expect(error).toBeInstanceOf(UnkernelDistroError);
+		expect((error as UnkernelDistroError).code).toBe("UNKERNEL_DISTRO_FETCH");
+		expect((error as Error).message).toBe("unkernel distro: cannot fetch alpine: download aborted");
+		expect(fallbacks).toEqual([]);
+	});
+
+	test("a non-offline failure never tries the offlineAlternate", async () => {
+		const names: string[] = [];
+		const fetchDistro: FetchUnkernelDistro = async (name) => {
+			names.push(name);
+			throw new DistroFetchError("SHA-256 mismatch", { offline: false });
+		};
+		await expect(
+			resolveUnkernelDistro(
+				{ kind: "named", name: "debian", offlineFallback: true, offlineAlternate: "alpine" },
+				{ fetchDistro: async () => fetchDistro },
+			),
+		).rejects.toThrow("cannot fetch debian: SHA-256 mismatch");
+		expect(names).toEqual(["debian"]);
+	});
+
+	test("validation rejects an offlineAlternate that is unknown or the same name", () => {
+		for (const alt of ["centos", "debian"]) {
+			expect(() =>
+				validateUnkernelDistroSpec({
+					kind: "named",
+					name: "debian",
+					offlineAlternate: alt as "alpine",
+				}),
+			).toThrow(UnkernelDistroError);
+		}
+	});
+
 	test("a checksum failure is never replaced by the fallback", async () => {
 		const corrupt: FetchUnkernelDistro = async () => {
 			throw new DistroFetchError("SHA-256 mismatch", { offline: false });
@@ -381,6 +475,38 @@ describe("unkernel executor distro wiring (host-independent)", () => {
 		await executor.dispose();
 	});
 
+	test("offline, an offlineAlternate boot is reported once and kept until restart", async () => {
+		let online = false;
+		const fetchDistro: FetchUnkernelDistro = async (name) => {
+			if (name === "debian" && !online) {
+				throw new DistroFetchError("network unreachable and nothing cached", { offline: true });
+			}
+			return image;
+		};
+		const { fake, executor } = executorWith(
+			{ kind: "named", name: "debian", offlineFallback: true, offlineAlternate: "alpine" },
+			{ fetchDistro, idleTimeoutMs: 0 },
+		);
+		const first = await executor.exec("true");
+		expect(first.exitCode).toBe(0);
+		expect(first.stderr).toContain("debian image unreachable");
+		expect(first.stderr).toContain("booted alpine until restart");
+		expect(executor.distroFallback).toEqual({
+			name: "debian",
+			alternate: "alpine",
+			reason: "network unreachable and nothing cached",
+		});
+		expect(executor.activeDistro?.name).toBe("alpine");
+
+		// Back online: the running executor stays on the alternate, and says so once.
+		online = true;
+		const second = await executor.exec("true");
+		expect(second.stderr).not.toContain("unreachable");
+		expect(executor.activeDistro?.name).toBe("alpine");
+		expect(fake.boots).toHaveLength(2);
+		await executor.dispose();
+	});
+
 	test("offline without offlineFallback rejects, then retries on the next exec", async () => {
 		let online = false;
 		const fetchDistro: FetchUnkernelDistro = async () => {
@@ -416,6 +542,38 @@ describe("unkernel executor distro wiring (host-independent)", () => {
 		expect(res.aborted).toBe(true);
 		expect(res.exitCode).toBe(130);
 		expect(fake.boots).toEqual([]);
+	});
+
+	test("an abort during the offlineAlternate download reports aborted and keeps no fallback", async () => {
+		const controller = new AbortController();
+		let online = false;
+		const fetchDistro: FetchUnkernelDistro = (name, opts) => {
+			if (online) return Promise.resolve(image);
+			if (name === "debian") {
+				return Promise.reject(new DistroFetchError("offline", { offline: true }));
+			}
+			return new Promise((_resolve, reject) => {
+				opts?.signal?.addEventListener("abort", () => reject(new Error("download aborted")));
+			});
+		};
+		const { fake, executor } = executorWith(
+			{ kind: "named", name: "debian", offlineFallback: true, offlineAlternate: "alpine" },
+			{ fetchDistro },
+		);
+		const pending = executor.exec("true", { signal: controller.signal });
+		await Bun.sleep(5);
+		controller.abort();
+		const res = await pending;
+		expect(res.aborted).toBe(true);
+		expect(fake.boots).toEqual([]);
+		expect(executor.distroFallback).toBeNull();
+
+		// The aborted resolution is not kept: the next exec resolves again.
+		online = true;
+		expect((await executor.exec("true")).exitCode).toBe(0);
+		expect(fake.boots[0]?.distro).toBe(image);
+		expect(executor.activeDistro).toEqual({ kind: "named", name: "debian", path: image });
+		await executor.dispose();
 	});
 
 	test("an abort after the image resolves skips the boot", async () => {

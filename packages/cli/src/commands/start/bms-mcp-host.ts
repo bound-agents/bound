@@ -14,7 +14,7 @@
  *
  * Root filesystem: each VM boots the host's `sandbox.distro` image, the same
  * one `bms_bash` boots, so a server sees the userland (CA roots, the distro's
- * wget/curl, apk) the agent tested it in. Without it the VMs booted the
+ * wget/curl, apt-get or apk) the agent tested it in. Without it the VMs booted the
  * embedded busybox base system, whose wget cannot fetch over TLS, so the kw
  * shims for `bun`/`node` exited 127 before the server ever started.
  *

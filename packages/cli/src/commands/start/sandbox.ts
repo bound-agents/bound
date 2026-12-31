@@ -83,7 +83,7 @@ export async function initSandbox(
 	internalRoutes?: () => readonly UnkernelInternalRoute[],
 	/**
 	 * Host directory for the guest's persistent data disk (#817): the root's
-	 * installed state (apk packages, runtimes) survives reboots there. Absent:
+	 * installed state (apt or apk packages, runtimes) survives reboots there. Absent:
 	 * the guest root is an in-memory overlay discarded at every reboot.
 	 */
 	dataDiskDir?: string,
@@ -199,6 +199,13 @@ export async function initSandbox(
 				...(internalRoutes && { internalRoutes }),
 				...(dataDiskDir && { dataDisk: { path: join(dataDiskDir, BMS_BASH_DATA_DISK_FILE) } }),
 				guestSetup: () => readGuestInstallSetup(appContext),
+				onDistroFallback: (fallback) =>
+					appContext.logger.warn(
+						fallback.alternate
+							? `[sandbox] ${fallback.name} image unreachable; booted the cached ${fallback.alternate} image until restart`
+							: `[sandbox] ${fallback.name} image unreachable; booted the embedded base system until restart`,
+						{ reason: fallback.reason },
+					),
 				...(layer && { guestLayer: { sync: layer.sync, stagingDir: layer.stagingDir } }),
 			},
 		});
@@ -464,7 +471,16 @@ export function resolveSandboxNetworkPolicy(
 export function resolveSandboxDistro(
 	result: AppContext["optionalConfig"]["sandbox"],
 ): UnkernelDistroSpec {
-	if (!result) return { kind: "named", name: DEFAULT_SANDBOX_DISTRO, offlineFallback: true };
+	// No section at all: offline, a cached image of the other named distro (a
+	// host that ran on alpine before debian became the default) boots before
+	// the base system. A configured section never switches distro by itself.
+	if (!result)
+		return {
+			kind: "named",
+			name: DEFAULT_SANDBOX_DISTRO,
+			offlineFallback: true,
+			offlineAlternate: DEFAULT_SANDBOX_DISTRO === "debian" ? "alpine" : "debian",
+		};
 	if (!result.ok) return { kind: "builtin" };
 	const { distro, offline_fallback } = result.value;
 	if (distro === "builtin") return { kind: "builtin" };

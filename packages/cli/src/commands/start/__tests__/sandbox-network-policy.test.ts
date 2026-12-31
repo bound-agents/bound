@@ -65,13 +65,24 @@ describe("resolveSandboxDistro (#599)", () => {
 		value: sandboxConfigSchema.parse(value),
 	});
 
-	it("defaults an unconfigured host to alpine with offline fallback", () => {
+	it("defaults an unconfigured host to debian with offline fallback (R-ET39)", () => {
+		// No sandbox section: offline, a cached alpine image boots before the base system.
 		expect(resolveSandboxDistro(undefined)).toEqual({
 			kind: "named",
-			name: "alpine",
+			name: "debian",
+			offlineFallback: true,
+			offlineAlternate: "alpine",
+		});
+		// A present section, even empty, never switches distro by itself.
+		expect(resolveSandboxDistro(section({}))).toEqual({
+			kind: "named",
+			name: "debian",
 			offlineFallback: true,
 		});
-		expect(resolveSandboxDistro(section({}))).toEqual({
+	});
+
+	it("keeps an explicitly configured alpine host on alpine", () => {
+		expect(resolveSandboxDistro(section({ distro: "alpine" }))).toEqual({
 			kind: "named",
 			name: "alpine",
 			offlineFallback: true,

@@ -442,21 +442,27 @@ Root filesystem for the `bms_bash` guest.
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
-| `distro` | `"alpine"` \| `"debian"` \| `"builtin"` \| `{ "file": string }` | `"alpine"` | `alpine` or `debian` downloads that image from the unkernel release once, checks its SHA-256, and reuses the cached copy. `builtin` boots the BusyBox base system embedded in Bound, which needs no download but has no CA certificates and no network access. `{ "file": path }` boots a local read-only erofs or ext4 image labelled `kwroot`. |
-| `offline_fallback` | bool | `true` | For `alpine` and `debian`: when the image cannot be downloaded because the network is unreachable and no cached copy exists, boot the embedded base system instead of failing every `bms_bash` command. The fallback system has no network access. A checksum mismatch always fails. |
+| `distro` | `"debian"` \| `"alpine"` \| `"builtin"` \| `{ "file": string }` | `"debian"` | `debian` or `alpine` downloads that image from the unkernel release once, checks its SHA-256, and reuses the cached copy. `builtin` boots the BusyBox base system embedded in Bound, which needs no download but has no CA certificates and no network access. `{ "file": path }` boots a local read-only erofs or ext4 image labelled `kwroot`. |
+| `offline_fallback` | bool | `true` | For `debian` and `alpine`: when the image cannot be downloaded because the network is unreachable and no cached copy exists, boot the embedded base system instead of failing every `bms_bash` command. The fallback system has no network access. A checksum mismatch always fails. A host with no `sandbox` section first tries a cached Alpine image (see below). |
 
 ```json
 {
   "sandbox": {
-    "distro": "debian",
+    "distro": "alpine",
     "offline_fallback": false
   }
 }
 ```
 
-With no `sandbox` section, the guest boots `alpine` with offline fallback. If the section is
-present but fails validation, the guest boots the embedded base system. Changing this section
-takes effect after a restart.
+With no `sandbox` section, the guest boots `debian` with offline fallback. When the Debian image
+cannot be downloaded because the network is unreachable, a cached Alpine image boots first, and
+the embedded base system only if no Alpine image is cached either. The daemon logs a warning and
+the first command's stderr says which image booted; the host keeps that image until restart, even
+once the network is back. If the section is present but fails validation, the guest boots the
+embedded base system. Changing this section takes effect after a restart.
+
+The default was `alpine` before. A host that relied on that default boots Debian after upgrading;
+set `distro: "alpine"` to keep Alpine.
 
 The embedded base system supplies BusyBox (`sh`, `grep`, `sed`, `awk`, `wget` and the other
 BusyBox applets), with no package manager, CA certificates, or network access.

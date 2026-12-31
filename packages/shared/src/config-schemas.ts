@@ -645,8 +645,12 @@ export type NetworkConfig = z.infer<typeof networkSchema>;
  */
 export const SANDBOX_DISTRO_NAMES = ["alpine", "debian", "builtin"] as const;
 
-/** The root filesystem a host boots when `sandbox.distro` is unset. */
-export const DEFAULT_SANDBOX_DISTRO = "alpine" as const;
+/**
+ * The root filesystem a host boots when `sandbox.distro` is unset. Debian, so
+ * that every guest has the GNU C library that the Linux build of `agy` needs
+ * (R-ET39). A host that set `alpine` explicitly keeps it.
+ */
+export const DEFAULT_SANDBOX_DISTRO = "debian" as const;
 
 /**
  * `sandbox.distro`: a named root filesystem, or `{ file }` naming a local
@@ -661,7 +665,7 @@ export type SandboxDistroConfig = z.infer<typeof sandboxDistroSchema>;
 
 /**
  * Settings for the bms_bash sandbox guest. `distro` selects its root
- * filesystem (default `alpine`); `offline_fallback` (default `true`) boots the
+ * filesystem (default `debian`); `offline_fallback` (default `true`) boots the
  * embedded base system when a named image cannot be downloaded and nothing
  * usable is cached.
  */

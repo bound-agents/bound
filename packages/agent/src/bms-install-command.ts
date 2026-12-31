@@ -26,7 +26,7 @@ import {
 } from "@bound/shared";
 
 const USAGE = `Usage:
-  bms-install add package <name>...     record distro packages (apk, or apt on Debian)
+  bms-install add package <name>...     record distro packages (apt on Debian, apk on Alpine)
   bms-install add runtime <name>...     record kw runtimes (${BMS_MCP_RUNTIMES.join(", ")})
   bms-install remove package|runtime <name>...
   bms-install list
@@ -37,7 +37,7 @@ different distro: there the next bms_bash command installs each recorded name
 that is missing through that distro's package manager (or the kw installer),
 under that host's network policy. Where the layer already arrived the check
 finds everything installed and does nothing. Names only. Removing a name stops
-reinstalls; it does not uninstall (use apk del or rm for that). At most
+reinstalls; it does not uninstall (use apt-get remove, apk del or rm for that). At most
 ${MAX_GUEST_INSTALL_ENTRIES} names per kind.`;
 
 function ok(stdout: string): CommandResult {
@@ -131,7 +131,7 @@ function change(
 	const next =
 		action === "add"
 			? "A host whose guest boots another distro installs these names before its next bms_bash command; a host that already has it does nothing."
-			: "Already-installed copies stay until removed with apk del or rm.";
+			: "Already-installed copies stay until removed with apt-get remove, apk del or rm.";
 	return ok(`${verb} ${kind}: ${names.join(" ")}\n${describe(stored)}\n${next}`);
 }
 export function createBmsInstallCommand(): CommandDefinition {

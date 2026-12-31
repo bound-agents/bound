@@ -75,7 +75,9 @@ export const GUEST_INSTALL_FAILED_EXIT_CODE = 3;
 /**
  * Guest shell script that makes the declaration true in this guest. It checks
  * first and touches the network only for what is missing: packages through
- * `apk` (or `apt-get` on Debian), runtimes through their kw installer.
+ * `apk` (or `apt-get` on Debian), runtimes through their kw installer. Missing
+ * packages go to one install; when that fails, each is installed alone, so a
+ * name the distro does not know fails by itself and the others still land.
  * Installer output goes to stderr. Exits 0 when everything is present, and
  * {@link GUEST_INSTALL_FAILED_EXIT_CODE} when any install failed.
  */
@@ -90,10 +92,14 @@ export function guestInstallScript(installs: ClusterGuestInstalls): string {
 			"m=",
 			"if command -v apk >/dev/null 2>&1; then",
 			`  for p in ${pkgs}; do apk info -e "$p" >/dev/null 2>&1 || m="$m $p"; done`,
-			'  [ -z "$m" ] || apk add --no-cache $m >&2 || { echo "apk add$m failed" >&2; f=1; }',
+			'  [ -z "$m" ] || apk add --no-cache $m >&2 || for p in $m; do apk add --no-cache "$p" >&2 || { echo "apk add $p failed" >&2; f=1; }; done',
 			"elif command -v apt-get >/dev/null 2>&1; then",
 			`  for p in ${pkgs}; do dpkg -s "$p" >/dev/null 2>&1 || m="$m $p"; done`,
-			'  [ -z "$m" ] || { apt-get update >&2 && DEBIAN_FRONTEND=noninteractive apt-get install -y $m >&2; } || { echo "apt-get install$m failed" >&2; f=1; }',
+			// apt's `_apt` sandbox user writes its temporary files under TMPDIR, and
+			// /tmp in a guest is the workspace mount, which it cannot write: every
+			// index fetch would fail. /var/tmp is the guest's own sticky directory.
+			'  [ -z "$m" ] || { TMPDIR=/var/tmp apt-get update >&2 || { echo "apt-get update failed" >&2; f=1; }; }',
+			'  [ -z "$m" ] || TMPDIR=/var/tmp DEBIAN_FRONTEND=noninteractive apt-get install -y $m >&2 || for p in $m; do TMPDIR=/var/tmp DEBIAN_FRONTEND=noninteractive apt-get install -y "$p" >&2 || { echo "apt-get install $p failed" >&2; f=1; }; done',
 			"else",
 			`  echo "no package manager for: ${pkgs}" >&2; f=1`,
 			"fi",

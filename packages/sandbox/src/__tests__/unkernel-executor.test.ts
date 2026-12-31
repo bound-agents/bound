@@ -817,6 +817,40 @@ describe("unkernel executor lifecycle (host-independent)", () => {
 		expect(fake.state.stops).toBe(1);
 	});
 
+	test("distro guests give apt a config that lets it work with the /tmp mount", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		let prelude = "";
+		const fake = fakeVm(async (_cmd, args) => {
+			prelude = String(args[1]);
+			return { stdout: "", stderr: "", exitCode: 0 };
+		});
+		const executor = createUnkernelExecutor({
+			clusterFs: fs,
+			...base,
+			guestTools: () => ({ tools: [], missing: [] }),
+			loadModule: fakeLoader(async () => fake.vm),
+		});
+		await executor.exec("true");
+		// Written under /run, which the guest root layer never replicates.
+		expect(prelude).toContain("/run/bound/apt.conf");
+		expect(prelude).toContain('APT::Sandbox::User "root";');
+		expect(prelude).toContain("export APT_CONFIG=/run/bound/apt.conf");
+		// An APT_CONFIG the command sets itself wins.
+		expect(prelude).toContain('[ -n "$APT_CONFIG" ]');
+		expect(await fs.exists("/tmp")).toBe(false);
+		await executor.dispose();
+
+		// Where /run/bound cannot be written, the apt line stays silent.
+		const aptLine = prelude.split("\n").find((l) => l.includes("APT_CONFIG")) ?? "";
+		const run = Bun.spawnSync([
+			"sh",
+			"-c",
+			`unset APT_CONFIG; ${aptLine.replaceAll("/run/bound/", "/nonexistent-p6/dir/")}; true`,
+		]);
+		expect(run.stderr.toString()).toBe("");
+		expect(run.exitCode).toBe(0);
+	});
+
 	test("concurrent exec calls run one at a time on the same VM", async () => {
 		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
 		let active = 0;

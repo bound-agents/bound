@@ -282,7 +282,7 @@ bms_bash: the guest root layer was not replicated: guest root layer of alpine at
 over the layer limit of 2048 MiB; the layer was not published
 ```
 
-Remove what is not needed (for example with `apk del`) and the next capture publishes again.
+Remove what is not needed (for example with `apt-get remove`, or `apk del` on Alpine) and the next capture publishes again.
 
 ### Distros, architectures, and versions
 

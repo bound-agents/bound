@@ -61,7 +61,7 @@
  *   root already).
  * - `dataDisk` (#817) attaches a host-local ext4 image labelled `kwdata`
  *   (see `./data-disk`) to image boots; unkernel then keeps the overlay's
- *   upper layer on it, so `apk add` and runtime installs survive reboots.
+ *   upper layer on it, so package installs (`apt-get`/`apk`) and runtime installs survive reboots.
  *   Teardown asks the guest to sync before stopping it.
  * - On image boots, programs get {@link UNKERNEL_GUEST_PATH}, which leaves
  *   out the kw first-call download shims (`/usr/lib/kw/bin`): a runtime is
@@ -155,8 +155,16 @@ function guestMountPoint(root: (typeof UNKERNEL_SYNCED_ROOTS)[number]): string {
  * already did, drop the guest's file caches when the host changed the
  * mounts since the last command, enter the working directory (after the
  * bind, so a cwd under `/tmp` sees the synced tree), then run the command.
+ *
+ * The synced `/tmp` stores every file as the workspace user, so apt's `_apt`
+ * sandbox user cannot read the signature files it fetches there and every
+ * `apt-get update` index fails. Unless the command sets its own APT_CONFIG,
+ * apt reads `/run/bound/apt.conf`, which runs those steps as root. It lives
+ * under `/run`, which the guest root layer never captures or replicates; the
+ * `apt.conf.d` parts are still read.
  */
 const GUEST_PRELUDE = `grep -qs '^[^ ]* /tmp 9p ' /proc/mounts || mount -o bind ${TMP_STAGING_MOUNT} /tmp || exit 125
+[ -n "$APT_CONFIG" ] || { [ -e /run/bound/apt.conf ] || { printf 'APT::Sandbox::User "root";\\n' > /run/bound/apt.conf; } 2>/dev/null; [ -e /run/bound/apt.conf ] && export APT_CONFIG=/run/bound/apt.conf; }
 [ "$3" = 1 ] && echo 3 > /proc/sys/vm/drop_caches
 cd "$2" || exit 1
 exec sh -c "$1"`;
@@ -386,6 +394,8 @@ export interface UnkernelExecutorOptions {
 	 * address is also reported on the running command's stderr.
 	 */
 	onNetworkBlocked?: (host: string, port: number, reason: HostRelayBlockReason) => void;
+	/** Called once when a `named` distro with `offlineFallback` boots its alternate or the base system instead. */
+	onDistroFallback?: (fallback: UnkernelDistroFallback) => void;
 }
 
 /** Most distinct metadata endpoints one exec's stderr names; the rest are counted. */
@@ -905,6 +915,8 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 	let distroResolution: Promise<ResolvedUnkernelDistro | null> | null = null;
 	let activeDistro: ResolvedUnkernelDistro | null = null;
 	let distroFallback: UnkernelDistroFallback | null = null;
+	/** One-time stderr note for the first command after an offlineAlternate boot. */
+	let fallbackNote: string | null = null;
 	let dataDiskResolution: Promise<ResolvedUnkernelDataDisk> | null = null;
 	let activeDataDisk: ResolvedUnkernelDataDisk | null = null;
 
@@ -935,6 +947,10 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 			signal,
 			onFallback: (fallback) => {
 				distroFallback = fallback;
+				if (fallback.alternate !== undefined) {
+					fallbackNote = `unkernel: ${fallback.name} image unreachable (${fallback.reason}); booted ${fallback.alternate} until restart`;
+				}
+				options.onDistroFallback?.(fallback);
 			},
 		});
 		try {
@@ -1438,7 +1454,12 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		}
 		const final = withHint(result(outcome, outcomeLimitMs));
 		// Bounded: at most METADATA_NOTICE_CAP short lines plus one count line.
-		const notices = [...takeMetadataNotices(), ...(setupWarning ? [setupWarning] : [])];
+		const notices = [
+			...(fallbackNote ? [fallbackNote] : []),
+			...takeMetadataNotices(),
+			...(setupWarning ? [setupWarning] : []),
+		];
+		fallbackNote = null;
 		return notices.length > 0
 			? {
 					...final,

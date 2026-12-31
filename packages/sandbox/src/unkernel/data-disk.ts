@@ -3,7 +3,8 @@
  *
  * A distro image boots read-only under an overlay root. Without a data disk
  * that overlay is a small tmpfs (about 120 MiB at the default guest memory),
- * discarded at every reboot, so `apk add` and the kw runtime installs under
+ * discarded at every reboot, so package installs (`apt-get install` on Debian,
+ * `apk add` on Alpine) and the kw runtime installs under
  * `~/.local/bin` vanish when the VM idles out. unkernel keeps the overlay's
  * upper layer on a data disk instead when one labelled `kwdata` is attached:
  * each distro's changes live in `/data/distros/<name>/` on it, and survive
@@ -119,7 +120,7 @@ export function guestDiskFullHint(
 	if (!DISK_FULL.test(stderr)) return null;
 	if (dataDisk) {
 		const mib = Math.round(dataDisk.sizeBytes / (1024 * 1024));
-		return `bms_bash: the guest root (/) keeps its changes on the persistent data disk at ${UNKERNEL_DATA_DISK_MOUNT}, which holds ${mib} MiB; it is full. Free space with rm, apk del, or by deleting ~/.local/share runtimes you no longer need.`;
+		return `bms_bash: the guest root (/) keeps its changes on the persistent data disk at ${UNKERNEL_DATA_DISK_MOUNT}, which holds ${mib} MiB; it is full. Free space with rm, the package manager (apt-get remove on Debian, apk del on Alpine), or by deleting ~/.local/share runtimes you no longer need.`;
 	}
 	return "bms_bash: the guest root (/) is an in-memory overlay without a persistent data disk; it holds about half the guest memory (see `df -h /`) and is discarded at every reboot. It is full.";
 }

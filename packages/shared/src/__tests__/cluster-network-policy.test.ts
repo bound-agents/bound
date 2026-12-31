@@ -88,13 +88,13 @@ describe("mergeNetworkPolicies (#590)", () => {
 });
 
 describe("sandboxConfigSchema (#599)", () => {
-	it("defaults to alpine with offline fallback", () => {
-		expect(sandboxConfigSchema.parse({})).toEqual({ distro: "alpine", offline_fallback: true });
+	it("defaults to debian with offline fallback (R-ET39)", () => {
+		expect(sandboxConfigSchema.parse({})).toEqual({ distro: "debian", offline_fallback: true });
 	});
 
 	it("accepts named distros and a local image file", () => {
-		expect(sandboxConfigSchema.parse({ distro: "debian", offline_fallback: false })).toEqual({
-			distro: "debian",
+		expect(sandboxConfigSchema.parse({ distro: "alpine", offline_fallback: false })).toEqual({
+			distro: "alpine",
 			offline_fallback: false,
 		});
 		expect(sandboxConfigSchema.parse({ distro: "builtin" }).distro).toBe("builtin");

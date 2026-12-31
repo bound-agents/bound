@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	GUEST_INSTALL_FAILED_EXIT_CODE,
 	guestInstallScript,
@@ -26,7 +29,10 @@ describe("cluster guest install declaration (#817)", () => {
 		const script = guestInstallScript({ packages: ["jq", "git"], runtimes: ["bun"] });
 		expect(script).toContain("for p in git jq; do apk info -e");
 		expect(script).toContain("apk add --no-cache $m");
-		expect(script).toContain("apt-get install -y $m");
+		// Debian guests: apt's _apt sandbox user writes its temporary files under
+		// TMPDIR, so point it at /var/tmp and keep the privilege separation.
+		expect(script).toContain("TMPDIR=/var/tmp");
+		expect(script).not.toContain("APT::Sandbox::User");
 		expect(script).toContain('command -v "$r" >/dev/null 2>&1 || /usr/lib/kw/bin/"$r" --version');
 		expect(script).toContain(`exit ${GUEST_INSTALL_FAILED_EXIT_CODE}`);
 		// Equal declarations give byte-equal scripts (the executor keys reruns on them).
@@ -39,4 +45,50 @@ describe("cluster guest install declaration (#817)", () => {
 		const unsafe = guestInstallScript({ packages: ["a;b"], runtimes: [] } as never);
 		expect(unsafe).not.toContain("a;b");
 	});
+
+	/**
+	 * Run the script under /bin/sh with fake package managers on PATH. The fake
+	 * installer refuses any batch holding `nosuch`, as apk and apt-get do.
+	 */
+	function runWithFakes(kind: "apk" | "apt"): { log: string; stderr: string; exitCode: number } {
+		const dir = mkdtempSync(join(tmpdir(), "guest-installs-"));
+		try {
+			const log = join(dir, "log");
+			const fake = (name: string, body: string): void => {
+				writeFileSync(join(dir, name), `#!/bin/sh\n${body}\n`);
+				chmodSync(join(dir, name), 0o755);
+			};
+			const installer = `for a in "$@"; do [ "$a" = nosuch ] && { echo "unknown $a" >&2; exit 1; }; done; echo "$@" >> ${log}`;
+			if (kind === "apk") {
+				fake("apk", `[ "$1" = info ] && exit 1\n${installer}`);
+			} else {
+				fake("dpkg", "exit 1");
+				fake("apt-get", `[ "$TMPDIR" = /var/tmp ] || exit 9\n${installer}`);
+			}
+			const script = guestInstallScript({ packages: ["git", "nosuch", "jq"], runtimes: [] });
+			const r = Bun.spawnSync(["/bin/sh", "-c", script], { env: { PATH: dir } });
+			let written = "";
+			try {
+				written = readFileSync(log, "utf8");
+			} catch {}
+			return { log: written, stderr: r.stderr.toString(), exitCode: r.exitCode };
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+
+	for (const kind of ["apk", "apt"] as const) {
+		it.skipIf(process.platform === "win32")(
+			`${kind}: one unknown name does not stop the known ones, and is reported`,
+			() => {
+				const r = runWithFakes(kind);
+				const installed = r.log.split("\n").filter((l) => !l.includes("update"));
+				expect(installed.some((l) => /(^|\s)git(\s|$)/.test(l))).toBe(true);
+				expect(installed.some((l) => /(^|\s)jq(\s|$)/.test(l))).toBe(true);
+				expect(r.stderr).toContain("nosuch failed");
+				expect(r.stderr).not.toMatch(/git failed|jq failed/);
+				expect(r.exitCode).toBe(GUEST_INSTALL_FAILED_EXIT_CODE);
+			},
+		);
+	}
 });

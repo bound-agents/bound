@@ -31,7 +31,7 @@ and their dependencies in the shared workspace (`/home/user`):
 Install from the local files. Commands that fetch installers, such as the Bun download shim,
 need network access and cannot install from a terminal tab.
 
-When a tab runs a distro image (the default is Alpine), installs outside `/home/user` persist when you close and reopen the tab on the same host. Only one tab at a time uses that persistent disk. Tabs opened while it is in use start from the distro image and lose their installs when they close. Installs do not follow the workspace to other hosts.
+When a tab runs a distro image (the default is Debian), installs outside `/home/user` persist when you close and reopen the tab on the same host. Only one tab at a time uses that persistent disk. Tabs opened while it is in use start from the distro image and lose their installs when they close. Installs do not follow the workspace to other hosts.
 
 ## Line
 
