@@ -470,7 +470,7 @@ export class GuestLayerSync {
 		this.warn(
 			undo
 				? `bms_bash: undoing an interrupted apply of the replicated ${volumeName(distro)}, since removed from the cluster, is pending${count}; until it completes, this host publishes nothing.${when}${kept} To keep those paths as local files instead, create the file ${clear}.${shares}`
-				: `bms_bash: an interrupted apply of the replicated ${volumeName(distro)} is pending${count}; until it completes, local edits or deletions of ${kept ? "the pending" : "those"} paths can give way to the incoming layer.${when}${kept} To drop it, create the file ${clear}.${shares}`,
+				: `bms_bash: an interrupted apply of the replicated ${volumeName(distro)} is pending${count}${pending > 0 ? `; until it completes, local edits or deletions of ${kept ? "the pending" : "those"} paths can give way to the incoming layer.` : "."}${when}${kept} To drop it, create the file ${clear}.${shares}`,
 		);
 	}
 

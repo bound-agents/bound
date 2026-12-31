@@ -149,6 +149,11 @@ export interface ApplyIntent {
 	/** Stored manifests of what the applies wrote at `paths`, to recognise their files. */
 	wrote?: string[];
 	/**
+	 * Which of `wrote` the latest apply wrote (#977). Absent in an intent of
+	 * v0.0.382 and earlier, whose `wrote` does not tell it.
+	 */
+	lastWrote?: string;
+	/**
 	 * Directories the applies emptied of what the layer lacks, or removed. The
 	 * image files lost there are known only afterwards, as whiteouts `before`
 	 * lacks (#951).
@@ -172,16 +177,23 @@ const MAX_PRUNED = 100_000;
 interface IntentRecord {
 	before: LayerManifest;
 	wrote: { hash: string; entries: Map<string, LayerEntry> }[];
+	/** What the latest apply wrote; null unless it is known and every manifest of `wrote` loaded. */
+	last: Map<string, LayerEntry> | null;
 }
 
 function intentRecord(store: GuestLayerStore, intent: ApplyIntent): IntentRecord | null {
 	const before = loadManifest(store, intent.before ?? null);
 	if (!before) return null;
-	const wrote = (intent.wrote ?? []).flatMap((hash) => {
+	const listed = intent.wrote ?? [];
+	const wrote = listed.flatMap((hash) => {
 		const m = loadManifest(store, hash);
 		return m ? [{ hash, entries: new Map(m.entries.map((e) => [e.path, e])) }] : [];
 	});
-	return { before, wrote };
+	const last =
+		wrote.length === listed.length
+			? (wrote.find((w) => w.hash === intent.lastWrote)?.entries ?? null)
+			: null;
+	return { before, wrote, last };
 }
 
 /** Whether two entries hold the same content; owners, modes and times aside. */
@@ -232,6 +244,23 @@ function editedAfter(
 			sameContent(written, e)
 		);
 	});
+}
+
+/**
+ * A file or link where the latest apply wrote only a directory (#977), and that
+ * no apply wrote there, whole or cut short: this guest's own whatever its time.
+ * A write over a held path drops it from `left` and leaves it to the interruption
+ * window again. Without a full record of what the applies wrote, or of which was
+ * the latest, nothing is taken for this guest's own here.
+ */
+function overWrittenDir(
+	store: GuestLayerStore,
+	e: LayerEntry | undefined,
+	record: IntentRecord | null,
+): boolean {
+	if (!e || (e.type !== "file" && e.type !== "symlink") || !record?.last) return false;
+	if (record.last.get(e.path)?.type !== "dir") return false;
+	return !record.wrote.some((w) => isWritten(store, e, w.entries.get(e.path)));
 }
 
 /** What {@link ApplyIntent.left} holds, by path; empty when there is none or it cannot be read. */
@@ -458,7 +487,7 @@ export function recordIntent(
 	paths: ReadonlySet<string>,
 	pruned: readonly string[] = [],
 	removals: readonly string[] = [],
-): Pick<ApplyIntent, "before" | "wrote" | "pruned" | "prunedLost" | "left"> {
+): Pick<ApplyIntent, "before" | "wrote" | "lastWrote" | "pruned" | "prunedLost" | "left"> {
 	const record = earlier && intentRecord(store, earlier);
 	const earlierPruned = new Set(earlier?.pruned ?? []);
 	const wasLost = !!earlier?.prunedLost;
@@ -498,7 +527,10 @@ export function recordIntent(
 	const now = captured.entries.filter((e) => paths.has(e.path));
 	const before = new Map((record?.before.entries ?? []).map((e) => [e.path, e]));
 	const isEdit = (e: LayerEntry) =>
-		changed.has(e.path) || hidden.has(e.path) || (!!earlier && editedAfter(e, earlier, record));
+		changed.has(e.path) ||
+		hidden.has(e.path) ||
+		overWrittenDir(store, e, record) ||
+		(!!earlier && editedAfter(e, earlier, record));
 	for (const path of left.keys()) if (!holds.has(path) || !paths.has(path)) before.delete(path);
 	const madeOver = new Set(
 		stillLeft.filter((e) => e.type === "whiteout" && hidden.has(e.path)).map((e) => e.path),
@@ -542,6 +574,7 @@ export function recordIntent(
 	return {
 		before: put([...before.values()]),
 		wrote: [...new Set([...found.map((w) => w.hash), wrote])],
+		lastWrote: wrote,
 		...dirs,
 		...held,
 	};
@@ -647,7 +680,10 @@ export function resolveApplyIntent(
 			l.delete(path);
 			continue;
 		}
-		const edited = changed.has(path) || editedAfter(found, intent, record);
+		const edited =
+			changed.has(path) ||
+			editedAfter(found, intent, record) ||
+			overWrittenDir(store, found, record);
 		if (edited) edits.add(path);
 		if (
 			found &&
@@ -742,7 +778,11 @@ function parseIntent(value: unknown): ApplyIntent | null {
 		startedAt: v.startedAt,
 		endedAt: typeof v.endedAt === "number" ? v.endedAt : null,
 		...(isObjectHash(v.before) && Array.isArray(v.wrote)
-			? { before: v.before, wrote: v.wrote.filter(isObjectHash) }
+			? {
+					before: v.before,
+					wrote: v.wrote.filter(isObjectHash),
+					...(isObjectHash(v.lastWrote) ? { lastWrote: v.lastWrote } : {}),
+				}
 			: {}),
 		...(lost ? { prunedLost: true as const } : pruned ? { pruned } : {}),
 		...(isObjectHash(v.left) ? { left: v.left } : {}),
@@ -860,6 +900,7 @@ function readStateFile(
 		const whole =
 			(intent?.before ?? null) === (state.applying?.before ?? null) &&
 			count(intent?.wrote) === (state.applying?.wrote?.length ?? 0) &&
+			(intent?.lastWrote ?? null) === (state.applying?.lastWrote ?? null) &&
 			(intent?.left ?? null) === (state.applying?.left ?? null) &&
 			(raw.base ?? null) === state.base &&
 			(raw.published ?? null) === state.published &&

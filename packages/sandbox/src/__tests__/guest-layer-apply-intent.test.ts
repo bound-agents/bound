@@ -2265,6 +2265,7 @@ describe.skipIf(!shellUsable)("an apply cut short never publishes partial files 
 					touch: "the path itself" | "beneath" | "neither",
 					then: Then,
 					known: boolean,
+					record: "whole" | "saved by an earlier version" | "missing a manifest" = "whole",
 				) {
 					const c =
 						touch === "beneath"
@@ -2281,6 +2282,15 @@ describe.skipIf(!shellUsable)("an apply cut short never publishes partial files 
 						c.box.current =
 							touch === "neither" ? c.rowOf(10, [...c.bare, other]) : c.listing(10, [other]);
 						warning = await c.cut(known);
+						// Which apply wrote last cannot be told: the intent has no `lastWrote`, or one of `wrote` is gone.
+						const state = readGuestLayerState(c.store, "alpine");
+						if (record !== "whole" && state.applying) {
+							const { lastWrote: _, ...rest } = state.applying;
+							const wrote = [...(rest.wrote ?? []), "0".repeat(64)];
+							const applying =
+								record === "missing a manifest" ? { ...state.applying, wrote } : rest;
+							writeGuestLayerState(c.store, { ...state, applying });
+						}
 					}
 					// A path the cut apply replaced is pending like the rest; any other stays told apart.
 					if (touch === "the path itself") {
@@ -2339,22 +2349,85 @@ describe.skipIf(!shellUsable)("an apply cut short never publishes partial files 
 						] as const)
 							it(`a user file there after a cut that touched ${touch}, when ${then} (known end: ${known})`, async () => {
 								const c = await cell("file", touch, then, known);
-								const doubtful = touch === "the path itself" && !known;
-								if (doubtful && then === "a newer row lists it") return settles(c, "listed");
+								// The cut apply wrote only a directory at P, so the file is this guest's own (#977).
 								expect(c.shows()).toBe("my file");
-								if (doubtful) {
+								expect(c.said).not.toMatch(/could not (tell|undo)/);
+								expect(c.said.includes("conflicted at")).toBe(then === "a newer row lists it");
+								await settles(c, "my file");
+							});
+
+					if (!known)
+						for (const record of ["saved by an earlier version", "missing a manifest"] as const)
+							for (const then of [
+								"the row is removed",
+								"a newer row omits it",
+								"a newer row lists it",
+							] as const)
+								it(`a user file there it cannot tell from the cut apply's is kept, named and not shared, when ${then} (intent ${record})`, async () => {
+									const c = await cell("file", "the path itself", then, known, record);
+									if (then === "a newer row lists it") return settles(c, "listed");
 									// It may be what the cut apply left, so it is kept, named and not shared.
+									expect(c.shows()).toBe("my file");
 									expect(c.said).toMatch(/could not tell whether 1 path\(s\)[^\n]*: \/etc\/p$/m);
 									expect(c.said).not.toContain("changes made there are kept");
 									const row = c.box.current;
 									expect(await c.stop("any")).toBeUndefined();
 									c.box.current = row;
 									writeFileSync(join(c.store.root, "clear-apply-alpine"), "");
-								} else {
-									expect(c.said).not.toMatch(/could not (tell|undo)/);
-									expect(c.said.includes("conflicted at")).toBe(then === "a newer row lists it");
+									await settles(c, "my file");
+								});
+
+					for (const earlier of [false, true])
+						it(`keeps a user file where the cut apply only wrote a directory, when a newer row lists it (earlier apply wrote a file: ${earlier}, known end: ${known})`, async () => {
+							const c = await heldDeletion();
+							if (earlier) {
+								c.box.current = c.rowOf(9, [...c.bare, fileAt(c.store, P)]);
+								await c.cut(known);
+								expect(lstatSync(c.at(P)).isFile()).toBe(true);
+							}
+							c.box.current = c.listing(10, [fileAt(c.store, "etc/other")]);
+							await c.cut(known);
+							expect(lstatSync(c.at(P)).isDirectory()).toBe(true);
+							expect(c.intent()?.endedAt !== null).toBe(known);
+							rmSync(c.at(P), { recursive: true });
+							writeFileSync(c.at(P), "my file\n");
+							const when = (c.intent()?.endedAt ?? c.end) + 60;
+							utimesSync(c.at(P), when, when);
+							c.box.current = c.listing(11, [fileAt(c.store, "etc/more")]);
+							const said = (await c.t.make().beforeCommand(c.vm)) ?? "";
+							expect(said).not.toMatch(/could not (tell|undo)/);
+							expect(lstatSync(c.at(P)).isFile()).toBe(true);
+							expect(readFileSync(c.at(P), "utf8")).toBe("my file\n");
+						});
+
+					for (const left of ["whole", "4 bytes", "empty"] as const)
+						for (const gone of [false, true])
+							it(`never keeps or shares an earlier apply's file where the latest cut apply wrote only a directory (written: ${left}, row removed: ${gone}, known end: ${known})`, async () => {
+								const c = await heldDeletion();
+								const written = fileAt(c.store, P);
+								c.box.current = c.rowOf(9, [...c.bare, written]);
+								const part = left === "4 bytes" ? "shar" : "";
+								if (left === "whole") await c.cut(known);
+								else await c.cut(known, () => writeFileSync(c.at(P), part));
+								expect(readFileSync(c.at(P), "utf8")).toBe(
+									left === "whole" ? `shared ${P}\n` : part,
+								);
+								// The next apply lists a directory at P and is cut before it writes anything.
+								c.box.current = c.listing(10, [fileAt(c.store, "etc/other")]);
+								await c.cut(known, () => {});
+								expect(lstatSync(c.at(P)).isFile()).toBe(true);
+								expect(c.intent()?.endedAt !== null).toBe(known);
+								c.box.current = gone ? null : c.listing(11, [fileAt(c.store, "etc/more")]);
+								for (let i = 0; i < 2; i++) {
+									await c.t.make().beforeCommand(c.vm);
+									const found = lstatSync(c.at(P), { throwIfNoEntry: false });
+									expect(found?.isFile() ?? false).toBe(false);
+									if (!gone) expect(existsSync(c.at(`${P}/listed`))).toBe(true);
+									const shared = await c.stop("any");
+									const e = shared?.entries.find((x) => x.path === P);
+									expect(e?.type ?? "none").not.toBe("file");
+									if (!gone) expect(e).toMatchObject({ type: "dir" });
 								}
-								await settles(c, "my file");
 							});
 
 					for (const [now, shows] of [
@@ -2402,6 +2475,10 @@ describe.skipIf(!shellUsable)("an apply cut short never publishes partial files 
 										said,
 									);
 									if (merged) expect(c.there(X)).toBe(true);
+									// Without a common layer, a row that drops x keeps it and names it (#977).
+									expect(merged).toBe(
+										held === "deletion" && !deleted && then === "a newer row lists it",
+									);
 									// Once the shared layer with P and x is the base, a newer one without them deletes them.
 									const kept = !deleted && (held === "deletion" || then === "the row is removed");
 									expect(c.there(X)).toBe(kept);
@@ -2432,6 +2509,21 @@ describe.skipIf(!shellUsable)("an apply cut short never publishes partial files 
 					// A restart names it again, without promising more than a newer layer allows.
 					expect(await c.t.make().beforeCommand(c.vm)).toMatch(
 						/Nothing is left to apply, and changes made there are kept, except at or beneath a path a newer layer lists, where its copy can win\./,
+					);
+				});
+
+				it("does not say pending paths can give way when none is pending (#977)", async () => {
+					const c = await heldDeletion();
+					const state = readGuestLayerState(c.store, "alpine");
+					if (!state.applying) throw new Error("no intent");
+					// Its pruned list keeps the intent open, though every path is held.
+					writeGuestLayerState(c.store, { ...state, applying: { ...state.applying, pruned: [P] } });
+					const warning = (await c.t.make().beforeCommand(c.vm)) ?? "";
+					expect(warning).toContain("an interrupted apply of the replicated");
+					expect(warning).not.toContain("is pending for");
+					expect(warning).not.toContain("can give way to the incoming layer");
+					expect(warning).toMatch(
+						/1 path\(s\) still hold what an earlier apply left there[^\n]*: \/etc\/p\./,
 					);
 				});
 
