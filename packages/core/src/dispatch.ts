@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
+	isExternalNotifyWakeup,
 	type MessageOrder,
 	type NumberedMessage,
 	type TurnEnd,
@@ -2343,6 +2344,11 @@ export interface QueuedText {
 	notification?: Record<string, unknown>;
 	/** Set for a client tool call. */
 	clientCall?: { callId: unknown; toolName: unknown; originCallId: unknown };
+	/**
+	 * Set for an external wake: the stored messages it triggers on or was assembled
+	 * from. A matched external wake is dropped, never rewritten.
+	 */
+	external?: { messageIds: string[] };
 }
 
 /**
@@ -2404,6 +2410,15 @@ export function eraseQueuedText(
 	for (const row of rows) {
 		const payload = parseObject(row.payload);
 		const queued = { workId: row.id, threadId: String(payload.thread_id) };
+		if (row.kind === "notify_wakeup" && isExternalNotifyWakeup(payload)) {
+			// Until external wakes are erased precisely, a matched one is dropped: a
+			// `payload` key would make it a native wake on this host and on older ones.
+			if (!matches({ ...queued, external: { messageIds: externalWakeMessageIds(payload) } }))
+				continue;
+			db.run("DELETE FROM durable_work WHERE id = ?", [row.id]);
+			erased++;
+			continue;
+		}
 		let next: Record<string, unknown>;
 		if (row.kind === "notify_wakeup") {
 			const notification = (payload.payload ?? {}) as Record<string, unknown>;
@@ -2430,4 +2445,20 @@ export function eraseQueuedText(
 		erased++;
 	}
 	return erased;
+}
+
+/** Message IDs an external wake names: its triggers and its history's sources. */
+function externalWakeMessageIds(payload: Record<string, unknown>): string[] {
+	const ids = new Set<string>();
+	const collect = (list: unknown, field: string) => {
+		if (!Array.isArray(list)) return;
+		for (const item of list) {
+			const id = (item as Record<string, unknown> | null)?.[field];
+			if (typeof id === "string") ids.add(id);
+		}
+	};
+	collect(payload.triggers, "message_id");
+	const context = payload.context as Record<string, unknown> | null | undefined;
+	collect(context?.history_sources, "id");
+	return [...ids];
 }

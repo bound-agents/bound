@@ -4,6 +4,7 @@
  */
 import { z } from "zod";
 import { durationStringSchema } from "./durations.js";
+import { REASONING_EFFORT_LEVELS } from "./reasoning-effort.js";
 import { SATELLITE_TRANSFER_ID_PATTERN, SATELLITE_TRANSFER_MAX_BYTES } from "./satellite-ref.js";
 
 const transferId = z.string().regex(SATELLITE_TRANSFER_ID_PATTERN);
@@ -390,6 +391,124 @@ export const contextSegmentSchema = z.union([
 	}),
 ]);
 
+/**
+ * The external form of `notify_wakeup` (Antigravity RFC §4.3, R-ET75 to R-ET79):
+ * a wake that a starting host sends to the host of an external route, with the
+ * context it assembled. Every field is required; the route host refuses a wake
+ * that lacks one and substitutes no default (R-ET76). Unknown extra fields are
+ * ignored, so a newer sender's additions do not refuse the wake.
+ */
+export const externalNotifyWakeupPayloadSchema = z.object({
+	thread_id: z.string().min(1),
+	model: z.string().min(1),
+	route_id: z.string().min(1),
+	/** One of the native effort values; anything else is refused (D4). */
+	thinking_level: z.enum(REASONING_EFFORT_LEVELS),
+	/** Each triggering message, with the sending client's ID and sequence where they exist. */
+	triggers: z.array(
+		z.object({
+			message_id: z.string().min(1),
+			client_id: z.string().min(1).optional(),
+			sequence: z.number().int().nonnegative().optional(),
+		}),
+	),
+	owner_user_id: z.string().min(1),
+	/** The main agent is named as such; an aux agent by its ID. */
+	agent: z.discriminatedUnion("kind", [
+		z.object({ kind: z.literal("main") }),
+		z.object({ kind: z.literal("aux"), id: z.string().min(1) }),
+	]),
+	/** The tools the loop has, as tool definitions. */
+	tools: z.array(z.looseObject({ name: z.string().min(1) })),
+	/**
+	 * `all` for the system/operator principal, else the user IDs it reads for, stored
+	 * sorted and without duplicates. An empty list reads shared files only, as an empty
+	 * scope does for `canUserReadFile` (D3).
+	 */
+	file_read_scope: z.union([
+		z.literal("all"),
+		z.array(z.string().min(1)).transform((ids) => [...new Set(ids)].sort()),
+	]),
+	/** The assembled context, its parts kept separate (R-ET77, R-ET78). */
+	context: z.object({
+		identity: z.string(),
+		stable: z.string(),
+		/** Null when the session supplied no project instructions. */
+		project: z
+			.object({ text: z.string(), satellite: z.string().min(1), directory: z.string().min(1) })
+			.nullable(),
+		history: z.array(contextSegmentSchema),
+		/** The stored rows the history was made from, oldest first (R-ET79). */
+		history_sources: z.array(z.object({ id: z.string().min(1), content_hash: z.string().min(1) })),
+		varying: z.union([z.string(), z.array(z.unknown())]),
+	}),
+	idempotency_key: z.string().min(1).optional(),
+});
+export type ExternalNotifyWakeupPayload = z.infer<typeof externalNotifyWakeupPayloadSchema>;
+export type LegacyNotifyWakeupPayload = z.infer<typeof notifyWakeupPayloadSchema>;
+
+/**
+ * Whether a decoded `notify_wakeup` payload is the external form: an object naming
+ * any of {@link EXTERNAL_WAKE_FIELDS}, whatever else it carries.
+ */
+export function isExternalNotifyWakeup(raw: unknown): boolean {
+	return (
+		typeof raw === "object" &&
+		raw !== null &&
+		EXTERNAL_WAKE_FIELDS.some((field) => Object.hasOwn(raw, field))
+	);
+}
+
+/** Fields that make a `notify_wakeup` the external form; any one of them suffices. */
+export const EXTERNAL_WAKE_FIELDS = [
+	"model",
+	"route_id",
+	"thinking_level",
+	"triggers",
+	"owner_user_id",
+	"agent",
+	"tools",
+	"file_read_scope",
+	"context",
+] as const;
+
+export type ParsedNotifyWakeup =
+	| { form: "legacy"; value: LegacyNotifyWakeupPayload }
+	| { form: "legacy-invalid"; error: string }
+	| { form: "external"; value: ExternalNotifyWakeupPayload }
+	| { form: "external-invalid"; error: string };
+
+/**
+ * Classify and validate a `notify_wakeup` payload. A payload naming none of
+ * {@link EXTERNAL_WAKE_FIELDS} is the legacy form and validates exactly as
+ * before. A payload naming any of them is external and must be complete; it
+ * never falls back to the legacy form.
+ */
+export function parseNotifyWakeup(json: string): ParsedNotifyWakeup {
+	let raw: unknown;
+	try {
+		raw = JSON.parse(json);
+	} catch (e) {
+		return { form: "legacy-invalid", error: `JSON parse failed: ${(e as Error).message}` };
+	}
+	if (isExternalNotifyWakeup(raw)) {
+		const parsed = externalNotifyWakeupPayloadSchema.safeParse(raw);
+		// Name the failing fields and checks only: a value can hold context text.
+		return parsed.success
+			? { form: "external", value: parsed.data }
+			: {
+					form: "external-invalid",
+					error: parsed.error.issues
+						.map((issue) => `${issue.path.join(".") || "(root)"}: ${issue.code}`)
+						.join("; "),
+				};
+	}
+	const parsed = notifyWakeupPayloadSchema.safeParse(raw);
+	return parsed.success
+		? { form: "legacy", value: parsed.data }
+		: { form: "legacy-invalid", error: parsed.error.message };
+}
+
 export const inferenceRequestPartPayloadSchema = z.object({
 	version: z.literal(1),
 	request_id: z.string().min(1),
@@ -522,7 +641,7 @@ export const errorPayloadSchema = z.object({
 	// A code this build does not know decodes as absent rather than failing the whole
 	// payload, so a newer peer's rejection still reaches the caller (#756).
 	code: z
-		.enum(["inference_modality_mismatch", "unsupported_relay_kind"])
+		.enum(["inference_modality_mismatch", "unsupported_relay_kind", "external_wake_refused"])
 		.optional()
 		.catch(undefined),
 	// True when the hub or originator can attest that the target tool DEFINITELY

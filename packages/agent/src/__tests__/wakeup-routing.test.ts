@@ -5,6 +5,7 @@ import {
 	applyMetricsSchema,
 	applySchema,
 	deadLetterExpiredDurableWork,
+	insertDurableWork,
 	publishConnectedPeers,
 	recordTurn,
 } from "@bound/core";
@@ -418,6 +419,35 @@ describe("rerouteStrandedNotifyWakeups", () => {
 		expect(claimState()).toBe("pending");
 		expect(getDispatchRows(db, threadId)).toHaveLength(0);
 	});
+
+	// Antigravity piece 13: an external wake is never run on the sending host, even when
+	// it also carries a notification. What happens to the row is a later step's work.
+	it.each(["pending", "transferring"])(
+		"never delivers a %s external wake locally, whatever its fields",
+		(state) => {
+			insertDurableWork(db, {
+				id: "external-1",
+				target_site_id: "loop-site",
+				kind: "notify_wakeup",
+				payload: JSON.stringify({
+					thread_id: threadId,
+					route_id: "loop-site:antigravity:gemini-4-neon",
+					payload: { type: "proactive", content: "external" },
+				}),
+				idempotency_key: "external-1",
+			});
+			db.prepare("UPDATE durable_work SET claim_state = ? WHERE id = 'external-1'").run(state);
+			const later = Date.now() + 10 * 60_000;
+
+			expect(rerouteStrandedNotifyWakeups(db, eventBus, localSite, undefined, later)).toBe(1);
+			const rows = getDispatchRows(db, threadId);
+			expect(rows).toHaveLength(1);
+			expect(JSON.parse(rows[0]?.event_payload ?? "{}")).toMatchObject({ content: "hello" });
+			expect(
+				db.prepare("SELECT claim_state FROM durable_work WHERE id = 'external-1'").get(),
+			).toEqual({ claim_state: state });
+		},
+	);
 });
 
 /**

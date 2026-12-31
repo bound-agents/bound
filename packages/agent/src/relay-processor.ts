@@ -127,6 +127,7 @@ import {
 	type PASSIVE_INTAKE_KINDS,
 	parseJsonSafe,
 	parseJsonUntyped,
+	parseNotifyWakeup,
 	RELAY_KIND_REGISTRY,
 	RESOURCE_READ_ENVELOPE_MARKER,
 	type RelayRequestKind,
@@ -2238,6 +2239,23 @@ export class RelayProcessor {
 	 * session was last seen — the pre-#91 behavior for a just-dropped client.
 	 */
 	private async handleNotifyWakeup(entry: RelayInboxEntry): Promise<null> {
+		const classified = parseNotifyWakeup(entry.payload);
+		if (classified.form === "external" || classified.form === "external-invalid") {
+			// R-ET76: an incomplete external wake is refused, never defaulted. A complete one is
+			// refused too until this host has an external-turn provider, so it can never start
+			// a native turn by accident. Either way the sender learns it was not accepted.
+			const error =
+				classified.form === "external"
+					? "external wake unsupported: no external-turn provider on this host"
+					: `external wake refused: ${classified.error}`;
+			this.logger.warn("[relay] External wake refused", { entryId: entry.id, error });
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify({ error, retriable: false, code: "external_wake_refused" }),
+			);
+			throw new PayloadParseError();
+		}
 		const payloadResult = parseJsonSafe(notifyWakeupPayloadSchema, entry.payload, entry.kind);
 		if (!payloadResult.ok) {
 			this.logger.error("Invalid relay payload", {

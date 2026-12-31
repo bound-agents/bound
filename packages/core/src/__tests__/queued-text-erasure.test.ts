@@ -86,3 +86,42 @@ it("keeps the arguments of a settled call nobody redacted", () => {
 	acknowledgeClientToolCall(db, enqueueCall());
 	expect(stored()).toContain(SECRET);
 });
+
+// Antigravity piece 13: until external wakes are erased precisely, a matched one is
+// dropped. It must never gain a `payload`, which would make it a native wake.
+const externalWake = (id: string, threadId: string) =>
+	db.run(
+		`INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at)
+		 VALUES (?, 'B', 'notify_wakeup', ?, ?, 'pending', 0, ?)`,
+		[
+			id,
+			JSON.stringify({
+				thread_id: threadId,
+				route_id: "B:antigravity:gemini-4-neon",
+				triggers: [{ message_id: "m1" }],
+				context: { history: [{ kind: "inline", message: { content: SECRET } }] },
+			}),
+			id,
+			new Date().toISOString(),
+		],
+	);
+
+it("drops a matched external wake instead of giving it a payload", () => {
+	externalWake("x1", "t1");
+	expect(erase("t1")).toBe(1);
+	expect(db.query("SELECT id FROM durable_work WHERE id = 'x1'").get()).toBeNull();
+	expect(stored()).not.toContain(SECRET);
+});
+
+it("offers an external wake's message IDs and keeps one nobody matched", () => {
+	externalWake("x1", "t1");
+	const offered: unknown[] = [];
+	const matched = eraseQueuedText(db, "t1", (queued) => {
+		offered.push(queued.external);
+		return false;
+	});
+	expect(matched).toBe(0);
+	expect(offered).toEqual([{ messageIds: ["m1"] }]);
+	expect(stored()).toContain(SECRET);
+	expect(stored()).not.toContain('\\"payload\\"');
+});

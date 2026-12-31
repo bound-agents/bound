@@ -217,7 +217,9 @@ function isQueuedFrom(db: Database, message: Message): (queued: QueuedText) => b
 		});
 
 	return (queued) => {
-		const { threadId, notification, clientCall } = queued;
+		const { threadId, notification, clientCall, external } = queued;
+		// An external wake names the stored messages it holds (R-ET79, R-ET113).
+		if (external) return threadId === message.thread_id && external.messageIds.includes(message.id);
 		if (clientCall) {
 			const { callId, toolName, originCallId } = clientCall;
 			return (

@@ -14,7 +14,7 @@ import {
 	takeUndeliveredDurableWork,
 	withTx,
 } from "@bound/core";
-import { RPC_REQUEST_TTL_MS, type TypedEventEmitter } from "@bound/shared";
+import { isExternalNotifyWakeup, RPC_REQUEST_TTL_MS, type TypedEventEmitter } from "@bound/shared";
 import { resolveClientSessionHost } from "./delegation";
 import { type EligibleHost, routeRelayRequest } from "./relay-router";
 import type { TopologyRole } from "./topology";
@@ -305,6 +305,9 @@ export function rerouteStrandedNotifyWakeups(
 		}
 		// A message wake belongs to the aux's owner alone; it waits there (#970).
 		if (typeof wire.thread_id !== "string" || !wire.payload || wire.message_id) continue;
+		// An external wake runs only on its route's host, never here, whatever else it
+		// carries. Its outcome on the sender is decided elsewhere.
+		if (isExternalNotifyWakeup(wire)) continue;
 		const now = new Date(nowMs).toISOString();
 		if (!takeUndeliveredDurableWork(db, row.id, "rerouted: target host stale", now)) continue;
 		deliverNotificationWakeup(db, eventBus, {

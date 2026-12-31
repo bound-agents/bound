@@ -660,6 +660,105 @@ describe("RelayProcessor - handleNotifyWakeup", () => {
 		handle.stop();
 		expect(true).toBe(true);
 	});
+
+	// Antigravity piece 13 (R-ET76): an external wake is refused and reported to its
+	// sender as not accepted; it never queues work or starts a native turn.
+	const externalWake = (): Record<string, unknown> => ({
+		thread_id: "thread-x",
+		model: "gemini-4-neon",
+		route_id: "site-a:antigravity:gemini-4-neon",
+		thinking_level: "high",
+		triggers: [{ message_id: "m1" }],
+		owner_user_id: "user-1",
+		agent: { kind: "main" },
+		tools: [{ name: "memory" }],
+		file_read_scope: "all",
+		context: {
+			identity: "p",
+			stable: "s",
+			project: null,
+			history: [],
+			history_sources: [],
+			varying: "",
+		},
+	});
+
+	async function runWake(
+		payload: Record<string, unknown>,
+		logger: Logger = createMockLogger(),
+	): Promise<{
+		id: string;
+		emitted: Array<{ event: string; args: unknown }>;
+	}> {
+		insertThread(db, "thread-x");
+		const { eventBus, emitted } = createTrackedEventBus();
+		const processor = new RelayProcessor(
+			db,
+			SITE,
+			new Map<string, MCPClient>(),
+			makeRouter(),
+			logger,
+			eventBus,
+		);
+		const id = randomUUID();
+		insertDurableRequest(db, { id, kind: "notify_wakeup", payload: JSON.stringify(payload) });
+		const handle = processor.start(10);
+		await waitFor(() => readResponse(db, id, "error") !== null);
+		handle.stop();
+		return { id, emitted };
+	}
+
+	function expectRefused(id: string, emitted: Array<{ event: string }>, match: RegExp): void {
+		const response = readResponse(db, id, "error");
+		const body = JSON.parse(response?.payload ?? "{}") as Record<string, unknown>;
+		expect(body.retriable).toBe(false);
+		expect(body.code).toBe("external_wake_refused");
+		expect(String(body.error)).toMatch(match);
+		expect(hasPending(db, "thread-x")).toBe(false);
+		expect(emitted.some((e) => e.event === "notify:enqueued")).toBe(false);
+	}
+
+	it("refuses a complete external wake as unsupported", async () => {
+		const { id, emitted } = await runWake(externalWake());
+		expectRefused(id, emitted, /unsupported/);
+	});
+
+	it("refuses an external wake that lacks the owner, without a default", async () => {
+		const wake = externalWake();
+		delete wake.owner_user_id;
+		const { id, emitted } = await runWake(wake);
+		expectRefused(id, emitted, /refused.*owner_user_id/s);
+	});
+
+	it("refuses an external wake that also carries a legacy notification", async () => {
+		const { id, emitted } = await runWake({ ...externalWake(), payload: { note: "x" } });
+		expectRefused(id, emitted, /unsupported/);
+	});
+
+	it("names the missing field in a refusal's error and log line without the wake's own values", async () => {
+		const MARKER = "zz-context-marker-7731";
+		const wake = externalWake();
+		delete wake.owner_user_id;
+		wake.thinking_level = MARKER;
+		wake.context = {
+			...(wake.context as Record<string, unknown>),
+			identity: MARKER,
+			history: [
+				{ kind: "inline", message: { role: "user", content: MARKER } },
+				{ kind: MARKER, text: MARKER },
+			],
+		};
+		const logged: string[] = [];
+		const capture = (...args: unknown[]) => {
+			logged.push(JSON.stringify(args));
+		};
+		const logger: Logger = { info: capture, warn: capture, error: capture, debug: capture };
+		const { id, emitted } = await runWake(wake, logger);
+		expectRefused(id, emitted, /owner_user_id/);
+		expect(readResponse(db, id, "error")?.payload).not.toContain(MARKER);
+		expect(logged.some((line) => line.includes("External wake refused"))).toBe(true);
+		expect(logged.join("\n")).not.toContain(MARKER);
+	});
 });
 
 // --- handleMcpAuthHandoff (consumer unset -> throw -> row left processing) -

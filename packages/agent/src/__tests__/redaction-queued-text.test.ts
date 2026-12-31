@@ -225,6 +225,32 @@ describe("redacting a thread", () => {
 });
 
 describe("redacting one message", () => {
+	const externalWake = (id: string, sources: string[]) =>
+		insertDurableWork(db, {
+			id,
+			target_site_id: "B",
+			kind: "notify_wakeup",
+			payload: JSON.stringify({
+				thread_id: "t1",
+				route_id: "B:antigravity:gemini-4-neon",
+				triggers: [],
+				context: {
+					history: [{ kind: "inline", message: { content: SECRET } }],
+					history_sources: sources.map((s) => ({ id: s, content_hash: "h" })),
+				},
+			}),
+			idempotency_key: id,
+		});
+
+	// Antigravity piece 13: until precise erasure exists, a matched external wake is dropped.
+	it("drops an external wake whose history holds the message, and keeps others", () => {
+		externalWake("x1", ["m1"]);
+		externalWake("x2", ["m9"]);
+		expect(redactMessage(db, "m1", "A").ok).toBe(true);
+		const ids = db.query("SELECT id FROM durable_work ORDER BY id").all();
+		expect(ids).toEqual([{ id: "x2" }]);
+	});
+
 	it("erases the queued row a notification was delivered from, and its relayed copy", () => {
 		const relayed = note(SECRET, { notification_id: "n1" });
 		insertDurableWork(db, {
