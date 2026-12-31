@@ -251,11 +251,12 @@ Created:
 Operator: ${operatorName}
 
 Next steps:
-  1. Add a keyring section to config.js with spoke public keys
-  2. Add a sync section to config.js if needed (a hub doesn't point to another hub)
-  3. Set BIND_HOST=0.0.0.0 so spokes can reach this host
-  4. Run: bound start
-  5. On each spoke: set sync.hub to this host's URL and add this hub to its keyring section
+  1. Start each host once (bound start) to create its site ID and public key
+  2. On each host, read them with: boundctl sync-status and boundctl pubkey
+  3. In this host's config.js, add sync: {} and a keyring section that lists each spoke's
+     public key under its site ID
+  4. On each spoke: set sync.hub to this host's URL and add this hub to its keyring section
+  5. Set BIND_HOST=0.0.0.0 so spokes can reach this host, then restart it and each spoke
 `);
 	} else if (provider === undefined) {
 		const clusterStep = args.withSync
