@@ -53,6 +53,7 @@ The following behavior was observed on `agy` 1.6.5:
 | The network is cut during a turn | The harness reported nothing for the 150 seconds of the test. |
 | The harness runs with file-access privileges only, and its configuration is mounted read-only | It kept its identity, edited files, and used the bridge. A script run in the same namespace could install packages and write to the workspace, but could not mount, change the configuration or rules, or read the harness's memory. |
 | The bridge lets one MCP session claim its token | The harness worked. A command that read the token was refused, both when it opened a session and when it called a tool. |
+| The bridge drops during a turn | A call whose connection died failed with an error, and the harness did not send it again. Later calls worked while the bridge still knew the session. When the bridge had forgotten the session and refused a second claim, its tools were gone for the rest of the harness's life. |
 | A safety filter blocks an answer | The harness tried four times, then reported the block as message text. The next prompt in that session was blocked too on a Claude model, and answered on a Gemini model. |
 
 The Antigravity terms permit ACP clients, headless use, rules, and MCP servers. They prohibit using credentials outside the runtime, modifying the harness, sharing a plan between users, and using it as a raw model proxy. Bound runs the unmodified harness for one person's account, and drives it through its supported interfaces with one exception: it writes session files, whose format the vendor does not document (§7.6). The vendor observes that account, the host that runs the harness, and the prompts, their timing, and their volume. Threads, Bound users, tasks, and auxiliary agents exist only inside Bound, so rules about them follow from Bound's own needs and not from the terms. This reading is an interpretation, not vendor approval.
@@ -294,7 +295,7 @@ An **external turn** is one turn whose agent loop is run by a separate agent har
 
 **R-ET73.** The time limit of a task or auxiliary run shall stay with the starting host. When it is reached, the starting host shall stop the turn as a user's stop does (#1077).
 
-**R-ET74.** A message for a thread with a running turn shall first reach the host that runs it. Except where R-ET153, R-ET154, R-ET155, or R-ET156 applies, that host shall end or yield the turn before it forwards the work.
+**R-ET74.** A message for a thread with a running turn shall first reach the host that runs it. Except where R-ET155, R-ET156, R-ET157, or R-ET158 applies, that host shall end or yield the turn before it forwards the work.
 
 **R-ET75.** The wake shall carry the selected model, route, and thinking level and, for each triggering message, its ID and the sending client's ID and sequence number where they exist.
 
@@ -424,73 +425,77 @@ An **external turn** is one turn whose agent loop is run by a separate agent har
 
 **R-ET136.** The bridge shall let one MCP session claim a token, and shall refuse every request that does not carry both the token and the ID of that session.
 
-**R-ET137.** When a second session tries to claim a token before the first prompt is sent, the leader shall not send the prompt, shall stop every process in the thread's namespace and delete the namespace, and shall start the turn in a new one from a new rendered session. The prompt shall say that running commands were stopped.
+**R-ET137.** The bridge shall keep a claimed session valid until its harness process ends, including when the bridge's listener restarts.
 
-**R-ET138.** The bridge shall serve a request only while that harness has an open prompt, and only with the tools of the turn that the prompt belongs to.
+**R-ET138.** When the bridge can no longer serve the claimed session of a running harness, the leader shall replace that harness before it sends the next prompt.
 
-**R-ET139.** `/home/user` and `/tmp` shall be synchronized in both directions between the host and the harness guest before a prompt, after each built-in tool, and before and after each bridge call, under the existing guest conflict rules.
+**R-ET139.** When a second session tries to claim a token before the first prompt is sent, the leader shall not send the prompt, shall stop every process in the thread's namespace and delete the namespace, and shall start the turn in a new one from a new rendered session. The prompt shall say that running commands were stopped.
 
-**R-ET140.** Workspace synchronization shall not wait for running commands or prompts to finish.
+**R-ET140.** The bridge shall serve a request only while that harness has an open prompt, and only with the tools of the turn that the prompt belongs to.
+
+**R-ET141.** `/home/user` and `/tmp` shall be synchronized in both directions between the host and the harness guest before a prompt, after each built-in tool, and before and after each bridge call, under the existing guest conflict rules.
+
+**R-ET142.** Workspace synchronization shall not wait for running commands or prompts to finish.
 
 ### 3.8 Turn Lifecycle
 
-**R-ET141.** Before it sends the first prompt of a turn, the leader shall acknowledge the queued work that triggered the turn and write the turn record with status `open`, in one transaction.
+**R-ET143.** Before it sends the first prompt of a turn, the leader shall acknowledge the queued work that triggered the turn and write the turn record with status `open`, in one transaction.
 
-**R-ET142.** The transaction of R-ET141 shall fail, and no prompt shall be sent, unless the leader still holds every piece of that work.
+**R-ET144.** The transaction of R-ET143 shall fail, and no prompt shall be sent, unless the leader still holds every piece of that work.
 
-**R-ET143.** After the transaction of R-ET141 commits, no component shall start the turn over. Work shall continue only from the recorded history, under R-ET34.
+**R-ET145.** After the transaction of R-ET143 commits, no component shall start the turn over. Work shall continue only from the recorded history, under R-ET34.
 
-**R-ET144.** An external turn shall end when every prompt sent in it has resolved. The leader shall then update the open turn record with the turn's status and usage.
+**R-ET146.** An external turn shall end when every prompt sent in it has resolved. The leader shall then update the open turn record with the turn's status and usage.
 
-**R-ET145.** The usage of an external turn shall be the sum of the usage in the final response to each of its prompts. Updates that the harness sends during a prompt shall not be added.
+**R-ET147.** The usage of an external turn shall be the sum of the usage in the final response to each of its prompts. Updates that the harness sends during a prompt shall not be added.
 
-**R-ET146.** Usage shall be marked as estimated when a prompt was cancelled or did not resolve.
+**R-ET148.** Usage shall be marked as estimated when a prompt was cancelled or did not resolve.
 
-**R-ET147.** An open turn shall count as the thread's latest turn when Bound decides which host runs the thread.
+**R-ET149.** An open turn shall count as the thread's latest turn when Bound decides which host runs the thread.
 
-**R-ET148.** An open turn shall not count as a completed turn in route selection, cache measurement, notifications, or metrics.
+**R-ET150.** An open turn shall not count as a completed turn in route selection, cache measurement, notifications, or metrics.
 
-**R-ET149.** While a prompt is open and the harness process runs, the leader shall emit a heartbeat every 30 seconds.
+**R-ET151.** While a prompt is open and the harness process runs, the leader shall emit a heartbeat every 30 seconds.
 
-**R-ET150.** While a prompt is open, the leader shall show the time since the harness's last message.
+**R-ET152.** While a prompt is open, the leader shall show the time since the harness's last message.
 
-**R-ET151.** Silence from the harness shall not end a turn while a tool call, background task, or timer is running.
+**R-ET153.** Silence from the harness shall not end a turn while a tool call, background task, or timer is running.
 
-**R-ET152.** When none is running and the harness has sent nothing for the silence limit of a native turn, the route shall have failed, and the leader shall stop the harness.
+**R-ET154.** When none is running and the harness has sent nothing for the silence limit of a native turn, the route shall have failed, and the leader shall stop the harness.
 
-**R-ET153.** When a user message or a notification within the limit of R-ET101 arrives for a thread with an external turn, the leader shall acknowledge it and send it to the harness as a further prompt of the running turn, without stopping running commands.
+**R-ET155.** When a user message or a notification within the limit of R-ET101 arrives for a thread with an external turn, the leader shall acknowledge it and send it to the harness as a further prompt of the running turn, without stopping running commands.
 
-**R-ET154.** When the arriving message selects another model, the leader shall instead wait until no tool is running, show that the message is waiting, end the turn, and start a new turn with the message.
+**R-ET156.** When the arriving message selects another model, the leader shall instead wait until no tool is running, show that the message is waiting, end the turn, and start a new turn with the message.
 
-**R-ET155.** When the turn ends before the harness accepts the further prompt, the message shall start a new turn.
+**R-ET157.** When the turn ends before the harness accepts the further prompt, the message shall start a new turn.
 
-**R-ET156.** When the arriving message exceeds the limit of R-ET101, a redaction or thread deletion affects the running session, or the host of the turn is no longer the leader, no further prompt shall be sent in the turn. The message shall wait and start a new turn.
+**R-ET158.** When the arriving message exceeds the limit of R-ET101, a redaction or thread deletion affects the running session, or the host of the turn is no longer the leader, no further prompt shall be sent in the turn. The message shall wait and start a new turn.
 
-**R-ET157.** Other queued work shall wait for an external turn to end.
+**R-ET159.** Other queued work shall wait for an external turn to end.
 
 ### 3.9 Cancellation and Recovery
 
-**R-ET158.** To cancel a turn, the leader shall send `session/cancel` every 250 ms until the prompt resolves. When the prompt has not resolved after 5 seconds, the leader shall kill the harness and its descendants.
+**R-ET160.** To cancel a turn, the leader shall send `session/cancel` every 250 ms until the prompt resolves. When the prompt has not resolved after 5 seconds, the leader shall kill the harness and its descendants.
 
-**R-ET159.** When an external turn is cancelled or its route fails for any reason, the leader shall kill every process that the turn started.
+**R-ET161.** When an external turn is cancelled or its route fails for any reason, the leader shall kill every process that the turn started.
 
-**R-ET160.** When a turn completes, a command that it left running shall keep running until the thread's agent stops it, the leader stops it under R-ET55, or the thread's namespace or the guest ends.
+**R-ET162.** When a turn completes, a command that it left running shall keep running until the thread's agent stops it, the leader stops it under R-ET55, or the thread's namespace or the guest ends.
 
-**R-ET161.** When the thread's harness is replaced, the new harness shall run in the thread's existing namespace, and running commands shall continue.
+**R-ET163.** When the thread's harness is replaced, the new harness shall run in the thread's existing namespace, and running commands shall continue.
 
-**R-ET162.** When the leader cannot confirm that the processes of R-ET159 are gone, it shall start no harness for that thread, and shall restart the harness guest when no prompt is open in it.
+**R-ET164.** When the leader cannot confirm that the processes of R-ET161 are gone, it shall start no harness for that thread, and shall restart the harness guest when no prompt is open in it.
 
-**R-ET163.** When a host starts, it shall mark its own open turns `aborted`.
+**R-ET165.** When a host starts, it shall mark its own open turns `aborted`.
 
-**R-ET164.** A leader shall mark an open turn of another host `aborted` when that host is no longer live under the election's staleness rule.
+**R-ET166.** A leader shall mark an open turn of another host `aborted` when that host is no longer live under the election's staleness rule.
 
-**R-ET165.** An open turn whose harness ended, other than by cancellation, shall be marked `aborted`.
+**R-ET167.** An open turn whose harness ended, other than by cancellation, shall be marked `aborted`.
 
-**R-ET166.** When a turn is marked `aborted` under R-ET163, R-ET164, or R-ET165, the thread shall say once that the turn was interrupted.
+**R-ET168.** When a turn is marked `aborted` under R-ET165, R-ET166, or R-ET167, the thread shall say once that the turn was interrupted.
 
-**R-ET167.** Bound shall not write the login, bridge token, sign-in code, or ACP payloads to thread content, a log, a trace, the directories that guests share, or the replicated guest layer.
+**R-ET169.** Bound shall not write the login, bridge token, sign-in code, or ACP payloads to thread content, a log, a trace, the directories that guests share, or the replicated guest layer.
 
-**R-ET168.** Before Bound stores, shows, or relays text that the harness reports, it shall replace every occurrence of that harness's bridge token and of every string of 16 or more characters that the harness's current login file holds as a value. Streamed text shall be held back as far as needed to find a value that is split between two parts.
+**R-ET170.** Before Bound stores, shows, or relays text that the harness reports, it shall replace every occurrence of that harness's bridge token and of every string of 16 or more characters that the harness's current login file holds as a value. Streamed text shall be held back as far as needed to find a value that is split between two parts.
 
 ---
 
@@ -504,7 +509,7 @@ No table is added. The synchronized `turns` table gains one nullable column:
 ALTER TABLE turns ADD COLUMN session_id TEXT;    -- harness session, set when the open record is written
 ```
 
-`status` gains the value `open`, beside `ok`, `error`, and `aborted`. An open turn has zero usage. The host, route, and model columns keep their meaning. The new column depends on #1068. The mark of R-ET146 is kept in the turn's existing cost breakdown.
+`status` gains the value `open`, beside `ok`, `error`, and `aborted`. An open turn has zero usage. The host, route, and model columns keep their meaning. The new column depends on #1068. The mark of R-ET148 is kept in the turn's existing cost breakdown.
 
 The list of R-ET106 is a file beside the session on the host that holds it. It is not synchronized. Without it the session is not resumed.
 
@@ -563,7 +568,7 @@ A thread has twelve messages, all served by other models. The user writes "Which
 7. The model already has the conversation, so it knows which two migrations are meant. It calls `boundless_read` on the bridge with host A's satellite as its target. Host B relays the call, as it does for any model.
 8. The thread shows the text and the call as they happen. When the prompt resolves, host B updates the turn record to `ok`, with usage, and records which messages the session holds.
 
-**Error and edge cases.** Host B does not need its own copy of the thread, so slow synchronization does not delay the turn. If the harness guest is short of memory at step 4, host B stops an idle harness. If none is idle, the turn waits and says so, and tries the next route after 60 seconds. If host B restarts after step 5, it marks the turn `aborted` (R-ET163) and does not start it over (R-ET143).
+**Error and edge cases.** Host B does not need its own copy of the thread, so slow synchronization does not delay the turn. If the harness guest is short of memory at step 4, host B stops an idle harness. If none is idle, the turn waits and says so, and tries the next route after 60 seconds. If host B restarts after step 5, it marks the turn `aborted` (R-ET165) and does not start it over (R-ET145).
 
 ### 5.2 Staying on a session and leaving it
 
@@ -629,7 +634,7 @@ The credential is written at sign-in and deleted at sign-out. Harness copies are
 
 ### 6.5 Scheduler, executor, and quiescence
 
-A task on an external route keeps its lease on the host that claimed it. An external turn affects the last-interaction time under the same rules as a native turn. Harness timers live inside an open prompt and create no task rows. The ordinary yield path does not requeue work acknowledged under R-ET141.
+A task on an external route keeps its lease on the host that claimed it. An external turn affects the last-interaction time under the same rules as a native turn. Harness timers live inside an open prompt and create no task rows. The ordinary yield path does not requeue work acknowledged under R-ET143.
 
 ### 6.6 Events, advisories, and telemetry
 
@@ -658,9 +663,9 @@ A repository inside `/home/user` can also have an `AGENTS.md`. Bound does not lo
 - **Shared directories.** Every guest shares `/home/user` and `/tmp`. A command that changes a script there can influence what `agy` later runs, and through it use the tools of that thread. Guest MCP servers have the same exposure (#1069). A fix belongs to the shared directories.
 - **Harness guest root.** Namespaces separate harnesses from each other. They are not a boundary against a flaw in the guest's kernel.
 - **Vendor hosts.** Where the network policy of `bms_bash` is restricted, a command that `agy` runs can still reach the vendor hosts of R-ET43, and can send data to them.
-- **Readable login.** A command that `agy` runs can read the login in any thread whose loop has `bms_bash` (#1062). Untrusted input, such as a webhook or feed delivery, can cause this when that loop runs on an Antigravity route. Removing `bms_bash` from the loop, or keeping the model apart with an alias, avoids it. R-ET168 removes the login from reported text only in its original form, so an encoded copy passes. Sign-out deletes Bound's copies and does not end a login that was already stolen.
-- **Readable bridge token.** A command can read its own thread's bridge token, but cannot use it once the harness has claimed it. A command that claims it first costs the thread its running commands and its session (R-ET137).
-- **Overlapping leaders.** Two hosts can briefly run harnesses at the same time. Each turn still runs once (R-ET81, R-ET142).
+- **Readable login.** A command that `agy` runs can read the login in any thread whose loop has `bms_bash` (#1062). Untrusted input, such as a webhook or feed delivery, can cause this when that loop runs on an Antigravity route. Removing `bms_bash` from the loop, or keeping the model apart with an alias, avoids it. R-ET170 removes the login from reported text only in its original form, so an encoded copy passes. Sign-out deletes Bound's copies and does not end a login that was already stolen.
+- **Readable bridge token.** A command can read its own thread's bridge token, but cannot use it once the harness has claimed it. A command that claims it first costs the thread its running commands and its session (R-ET139).
+- **Overlapping leaders.** Two hosts can briefly run harnesses at the same time. Each turn still runs once (R-ET81, R-ET144).
 - **Late completion.** A host that was cut off can finish a turn that another host marked `aborted`. Its result then appears in the thread after the interruption.
 - **Many agents at once.** All harnesses on a host share one emulated processor. With eight at once, a one-command prompt took up to 30 seconds. Work that fans out widely is faster on native routes.
 - **Shared guest memory.** When memory is short, work in one thread can stop a command that another thread left running. The other thread is told.
@@ -704,7 +709,7 @@ The cost is that a thread can enter the harness's loop, with its different syste
 
 One host at a time runs the harness. Bound's existing leader election chooses it, but two hosts can both believe they are the leader for a short time after a network failure. A second approval step from the hub prevents that.
 
-Bound uses the election without a second step. A short overlap was harmless in testing: both hosts refreshed the login and kept working, and other requirements already ensure that a turn starts only once (R-ET81, R-ET142). A second step also stops Antigravity whenever the hub is unreachable.
+Bound uses the election without a second step. A short overlap was harmless in testing: both hosts refreshed the login and kept working, and other requirements already ensure that a turn starts only once (R-ET81, R-ET144). A second step also stops Antigravity whenever the hub is unreachable.
 
 The cost is that two hosts can briefly use the account at the same time.
 
@@ -838,6 +843,8 @@ The cost is that a hostile command in an external turn can steal this login, in 
 - A repository in `/home/user` with its own `AGENTS.md`, hooks, skills, and MCP configuration has none of them loaded or run, before and after the harness reads and edits files in it.
 - A command cannot change, replace, or cover the harness's configuration, rules, hook, or `AGENTS.md`, and cannot read the harness's memory. It can install a package and write to the workspace.
 - A process left running from an earlier turn cannot use the bridge, before or after a tool is added.
+- After the bridge's listener restarts, the harness's next bridge call works in the same session. A call that was open fails once and is not run again.
+- A harness whose bridge session is lost is replaced before the next prompt, and the thread's tools work in that turn.
 - The login and the bridge token do not appear in a thread after a command prints them.
 - With a network policy that excludes the vendor, a turn completes, and the harness's commands reach only the declared vendor hosts beyond what `bms_bash` can reach.
 - Sign-in, a turn, a one-off call, and a quota reading all work with only the declared vendor hosts allowed.
