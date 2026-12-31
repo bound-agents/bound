@@ -155,6 +155,8 @@ function liveAdvertisedSets(db: Database): { models: Set<string>; routes: Set<st
 	const routes = new Set<string>();
 	for (const row of rows) {
 		for (const entry of parseHostModels(row.models)) {
+			// A restarting host's carried entry stays live only until its deadline (#1080).
+			if (entry.loading_until && !(Date.parse(entry.loading_until) > Date.now())) continue;
 			// A hint may name either the logical model or the advertised backend id
 			// (e.g. `opus-4.8` advertised with logical_model `claude-opus-4-8`).
 			// Resolution (`isModelRegisteredInCluster`) accepts the id, so liveness

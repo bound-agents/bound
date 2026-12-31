@@ -245,6 +245,9 @@ export function findEligibleHostsByModel(
 			) {
 				// New object format: HostModelEntry with id, route metadata, capabilities.
 				const hostEntry = entry as HostModelEntry;
+				// A restarting host keeps its pre-restart models listed as loading
+				// until its namespace finishes discovery (#1080); it cannot serve them yet.
+				if (hostEntry.loading_until) continue;
 				// Literal id match wins; else fall back to logical-model match against the
 				// advertised logical_model (the key the expanded backend groups under),
 				// falling back to its id when it carries no logical_model.
@@ -399,6 +402,7 @@ export function findAnyRemoteModel(
 			if (!modelId) continue;
 
 			const hostEntry = entry && typeof entry === "object" ? (entry as HostModelEntry) : undefined;
+			if (hostEntry?.loading_until) continue;
 			const capabilities = hostEntry?.capabilities;
 			if ((requirements?.modality === "decision") !== (capabilities?.modality === "decision"))
 				continue;

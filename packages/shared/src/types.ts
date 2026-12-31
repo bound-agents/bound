@@ -386,6 +386,13 @@ export interface HostModelEntry {
 	 * ladder. Absent on older advertisements; a requester then sends no effort.
 	 */
 	reasoning?: { supported: boolean; effort_values?: string[] };
+	/**
+	 * Set while the host is restarting: this entry is carried over from its
+	 * previous advertisement while the namespace that serves it is still loading.
+	 * The host cannot serve it yet; peers count it as known in the cluster until
+	 * this ISO deadline, then treat it as absent.
+	 */
+	loading_until?: string;
 	capabilities?: {
 		streaming?: boolean;
 		tool_use?: boolean;

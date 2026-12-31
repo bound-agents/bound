@@ -680,14 +680,66 @@ export function advertiseLocalModels(
 		.get(appContext.siteId) as { site_id: string } | null;
 
 	if (existingHost) {
+		const previous = appContext.db
+			.query("SELECT models FROM hosts WHERE site_id = ?")
+			.get(appContext.siteId) as { models: string | null } | null;
+		const advertised = [
+			...modelEntries,
+			...carriedLoadingEntries(
+				previous?.models ?? null,
+				modelRouter.listPendingLineupIds(),
+				modelEntries,
+			),
+		];
 		updateRow(
 			appContext.db,
 			"hosts",
 			appContext.siteId,
-			{ models: JSON.stringify(modelEntries) },
+			{ models: JSON.stringify(advertised) },
 			appContext.siteId,
 		);
 	}
+}
+
+/**
+ * While a namespace's first lineup fetch is still pending, the router holds
+ * only its placeholder, so a fresh advertisement would drop every model the
+ * namespace served before the restart and peers would read them as removed
+ * (#1080). Keep this host's previously advertised entries for each pending
+ * namespace, with a `loading_until` deadline, until its discovery settles.
+ */
+function carriedLoadingEntries(
+	previousModels: string | null,
+	pendingNamespaceIds: string[],
+	current: HostModelEntry[],
+): HostModelEntry[] {
+	if (!previousModels || pendingNamespaceIds.length === 0) return [];
+	let previous: unknown;
+	try {
+		previous = JSON.parse(previousModels);
+	} catch {
+		return [];
+	}
+	if (!Array.isArray(previous)) return [];
+	const currentIds = new Set(current.map((entry) => entry.id));
+	const startedAt = Date.now() - process.uptime() * 1000;
+	const carried: HostModelEntry[] = [];
+	for (const entry of previous) {
+		if (!entry || typeof entry !== "object" || typeof entry.id !== "string") continue;
+		const hostEntry = entry as HostModelEntry;
+		if (currentIds.has(hostEntry.id)) continue;
+		if (!pendingNamespaceIds.some((ns) => hostEntry.id.startsWith(`${ns}-`))) continue;
+		// Each process start gets a fresh deadline; repeated passes within one do not extend it.
+		const deadline = Date.parse(hostEntry.loading_until ?? "");
+		const stampedHere = deadline - LOADING_ADVERTISEMENT_TTL_MS >= startedAt;
+		carried.push({
+			...hostEntry,
+			loading_until: stampedHere
+				? hostEntry.loading_until
+				: new Date(Date.now() + LOADING_ADVERTISEMENT_TTL_MS).toISOString(),
+		});
+	}
+	return carried;
 }
 
 /**
@@ -1047,7 +1099,22 @@ export function wireBackendReadiness(
 		const backend = modelRouter.tryGetBackend(namespaceId);
 		backend?.readiness?.start(registrar);
 	}
+
+	// Advertisement keeps a pending namespace's pre-restart models listed as
+	// loading (#1080). A namespace whose discovery settles without a lineup
+	// never calls the registrar, so re-advertise once the settle grace has
+	// passed; the carried entries then drop and peers see the real inventory.
+	const settleRecheck = setTimeout(() => {
+		if (catalog.stopped || isDbClosed(appContext.db)) return;
+		if (modelRouter.listPendingLineupIds().length === 0) void catalog.pass.schedule();
+	}, LOADING_ADVERTISEMENT_RECHECK_MS);
+	(settleRecheck as { unref?: () => void }).unref?.();
 }
+
+/** Just past the namespace settle grace (30 s), after which no lineup is pending. */
+const LOADING_ADVERTISEMENT_RECHECK_MS = 31_000;
+/** How long a peer trusts a carried loading entry before treating it as gone. */
+const LOADING_ADVERTISEMENT_TTL_MS = 600_000;
 
 /**
  * The per-router catalog pass (resolve → gate → apply → advertise over the LIVE

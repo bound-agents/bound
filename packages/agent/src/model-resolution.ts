@@ -1229,6 +1229,10 @@ function modelModalitiesInCluster(
 			) {
 				const hostEntry = entry as HostModelEntry;
 				if (onlyRouteId && hostEntry.route_id !== onlyRouteId) continue;
+				// A restarting peer's carried entry counts only until its deadline, so a
+				// peer that never finishes loading cannot defer removal forever (#1080).
+				if (hostEntry.loading_until && !(Date.parse(hostEntry.loading_until) > Date.now()))
+					continue;
 				if (
 					hostEntry.id === modelId ||
 					hintMatchesLogicalModel(
