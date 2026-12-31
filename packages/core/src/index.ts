@@ -124,6 +124,7 @@ export {
 	enqueueToolResult,
 	eraseQueuedText,
 	expireClientToolCallIfInFlight,
+	expireClientToolCallReportingState,
 	expireClientToolCalls,
 	expireClientToolCallsForConnection,
 	expireRelayOwnedClientToolCalls,

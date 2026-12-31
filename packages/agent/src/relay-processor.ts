@@ -19,6 +19,7 @@ import {
 	enqueueClientToolCall,
 	enqueueMessage,
 	expireClientToolCallIfInFlight,
+	expireClientToolCallReportingState,
 	findChangeLogEntryByHlc,
 	findClientCallResult,
 	findClientToolCallByRelayRequest,
@@ -1035,6 +1036,7 @@ export class RelayProcessor {
 				if (claimed.ref_id) {
 					this.pendingCancels.add(claimed.ref_id);
 					this.activeInferenceStreams.get(claimed.ref_id)?.abort();
+					this.cancelRelayedClientCall(claimed.ref_id);
 				}
 				if (
 					!claimed.claim_token ||
@@ -1344,8 +1346,14 @@ export class RelayProcessor {
 			}
 
 			// Step 3: Check cancel (AC7.3)
+			const clientToolCancelled =
+				entry.kind === "client_tool" &&
+				findClientToolCallByRelayRequest(this.db, entry.id) === null &&
+				(this.pendingCancels.has(entry.id) ||
+					hasDurableCancelForRequest(this.db, entry.id, this.siteId));
 			if (
-				this.pendingCancels.has(entry.id) ||
+				clientToolCancelled ||
+				(entry.kind !== "client_tool" && this.pendingCancels.has(entry.id)) ||
 				(entry.kind === "inference" && hasDurableCancelForRequest(this.db, entry.id, this.siteId))
 			) {
 				// Skip execution; the durable lane acks the consumed row.
@@ -1356,6 +1364,10 @@ export class RelayProcessor {
 						streamId: entry.stream_id,
 						requestId: entry.ref_id ?? entry.id,
 					});
+				}
+				// #1089: a client call cancelled before it arrived is answered, never sent to the client.
+				if (clientToolCancelled && entry.source_site_id) {
+					this.relayClientCancelled(entry.id, entry.source_site_id, true);
 				}
 				return;
 			}
@@ -3098,6 +3110,11 @@ export class RelayProcessor {
 					finish(found);
 					return;
 				}
+				// A relay cancel expired the call (#1089): stop waiting now, not at the timeout.
+				if (this.cancelledClientCalls.has(dispatchEntryId)) {
+					finish(null);
+					return;
+				}
 				if (timer !== undefined) return;
 				const status = getClientToolCallStatus(this.db, dispatchEntryId);
 				if (status === "processing") armTimer();
@@ -3136,6 +3153,8 @@ export class RelayProcessor {
 			acknowledgeToolResultForCall(this.db, payload.thread_id, payload.call_id);
 			this.relayClientResult(entry, payload.call_id, settled.content, settled.isError);
 		} else {
+			// A relay cancel expired the call and answered the producer already (#1089).
+			if (this.cancelledClientCalls.delete(dispatchEntryId)) return;
 			// This wait owns the relayed call's expiry (#278/#295): the entry is now
 			// expired, so the WS layer discards a late client result instead of
 			// persisting a second tool_result, and the client is told to stop.
@@ -3208,6 +3227,66 @@ export class RelayProcessor {
 				: {}),
 		};
 		this.writeResponse(entry, "error", JSON.stringify(errorPayload));
+	}
+
+	/** Dispatch entries a relay cancel expired; their awaiter must not answer again (#1089). */
+	private readonly cancelledClientCalls = new Set<string>();
+
+	/**
+	 * #1089: a relay `cancel` naming a client_tool request expires that call with the
+	 * compare-and-set, so a later client result is discarded, tells the client to stop and
+	 * answers the producer `cancelled`. When a result won the race (or a repeated cancel
+	 * finds the call already expired) nothing changes: the awaiter relays what is stored.
+	 * A cancel for a request not yet here is answered when the request arrives.
+	 */
+	private cancelRelayedClientCall(requestId: string): void {
+		const call = findClientToolCallByRelayRequest(this.db, requestId);
+		if (!call) return; // Not here yet: the ref stays so the request is answered on arrival.
+		// The request is here, so the ref has done its job whether or not the cancel wins.
+		this.pendingCancels.delete(requestId);
+		const from = expireClientToolCallReportingState(this.db, call.message_id);
+		if (from === null) return;
+		this.cancelledClientCalls.add(call.message_id);
+		let callId = "";
+		try {
+			callId = (JSON.parse(call.event_payload ?? "{}") as { call_id?: string }).call_id ?? "";
+		} catch {
+			callId = "";
+		}
+		this.eventBus.emit("client_tool_call:cancel", {
+			threadId: call.thread_id,
+			entryId: call.message_id,
+			callId,
+			reason: "aborted",
+		});
+		if (call.relay_source_site) {
+			this.relayClientCancelled(requestId, call.relay_source_site, from === "pending");
+		}
+	}
+
+	/** The `cancelled` answer to a client_tool request, on the request's response fence. */
+	private relayClientCancelled(
+		requestId: string,
+		targetSiteId: string,
+		notDispatched: boolean,
+	): void {
+		routeRelayResponse(this.db, {
+			targetSiteId,
+			sourceSiteId: this.siteId,
+			kind: "error",
+			refId: requestId,
+			idempotencyKey: `response:${requestId}`,
+			payload: JSON.stringify({
+				error: notDispatched
+					? "client tool call was cancelled before it was sent to the client"
+					: "client tool call was cancelled after it was sent to the client; it may have run",
+				retriable: false,
+				cancelled: true,
+				definitely_not_executed: notDispatched,
+			}),
+			timeoutMs: 5 * 60 * 1000,
+			topologyRole: this.appCtx ? resolveTopologyRole(this.appCtx.optionalConfig) : undefined,
+		});
 	}
 
 	private async executeToolCall(payload: ToolCallPayload): Promise<string> {

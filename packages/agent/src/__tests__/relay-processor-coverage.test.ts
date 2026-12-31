@@ -1,7 +1,13 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { applySchema, hasPending, insertRow, ThreadExecutor } from "@bound/core";
+import {
+	acknowledgeClientToolCall,
+	applySchema,
+	hasPending,
+	insertRow,
+	ThreadExecutor,
+} from "@bound/core";
 import type { ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import type { Logger, TypedEventEmitter } from "@bound/shared";
@@ -1481,6 +1487,156 @@ describe("RelayProcessor - handleClientTool", () => {
 		const err = readResponse(db, id, "error");
 		if (!err) throw new Error("expected error response");
 		expect(JSON.parse(err.payload).retriable).toBe(true);
+	});
+
+	// --- #1089 M1: a relay cancel names a client_tool request ---
+	function clientDispatch(): { id: string; status: string } | null {
+		return db
+			.query(
+				"SELECT id, CASE WHEN last_error = 'client_tool_call expired' THEN 'expired' ELSE claim_state END AS status FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.event_type') = 'client_tool_call' LIMIT 1",
+			)
+			.get() as { id: string; status: string } | null;
+	}
+	const cancelRow = (refId: string) =>
+		insertDurableRequest(db, { id: randomUUID(), kind: "cancel", payload: "{}", refId });
+	const responses = (id: string) =>
+		db
+			.query(
+				"SELECT kind, payload FROM durable_work WHERE ref_id = ? AND kind IN ('error','client_result')",
+			)
+			.all(id) as Array<{ kind: string; payload: string }>;
+
+	it("expires a dispatched client call on cancel and answers cancelled (#1089 M1)", async () => {
+		insertThread(db, "thread-ct");
+		const { processor, emitted } = makeProcessor(makeResolver(true));
+		const id = randomUUID();
+		insertDurableRequest(db, {
+			id,
+			kind: "client_tool",
+			payload: basePayload({ timeout_ms: 30_000 }),
+		});
+		const handle = processor.start(10);
+		await waitFor(() => emitted.some((e) => e.event === "client_tool_call:created"));
+		cancelRow(id);
+		await waitFor(() => responses(id).length > 0, { timeoutMs: 3000 });
+		await Bun.sleep(300);
+		handle.stop();
+		expect(clientDispatch()?.status).toBe("expired");
+		const cancels = emitted.filter((e) => e.event === "client_tool_call:cancel");
+		expect(cancels.map((c) => (c.args as { reason: string }).reason)).toEqual(["aborted"]);
+		const [reply] = responses(id);
+		expect(reply?.kind).toBe("error");
+		expect(JSON.parse(reply?.payload as string)).toMatchObject({
+			cancelled: true,
+			retriable: false,
+			definitely_not_executed: true,
+		});
+	});
+
+	it("answers a cancel for a call the client already took as not confirmed (#1089 M1)", async () => {
+		insertThread(db, "thread-ct");
+		const { processor } = makeProcessor(makeResolver(true));
+		const id = randomUUID();
+		insertDurableRequest(db, {
+			id,
+			kind: "client_tool",
+			payload: basePayload({ timeout_ms: 30_000 }),
+		});
+		const handle = processor.start(10);
+		await waitFor(() => clientDispatch() !== null);
+		db.run("UPDATE durable_work SET claim_state = 'processing' WHERE id = ?", [
+			clientDispatch()?.id,
+		]);
+		cancelRow(id);
+		await waitFor(() => responses(id).length > 0, { timeoutMs: 3000 });
+		await Bun.sleep(300);
+		handle.stop();
+		const [reply] = responses(id);
+		expect(JSON.parse(reply?.payload as string)).toMatchObject({
+			cancelled: true,
+			definitely_not_executed: false,
+		});
+	});
+
+	it("relays the stored result when it crosses the cancel (#1089 M1)", async () => {
+		insertThread(db, "thread-ct");
+		const { processor, emitted } = makeProcessor(makeResolver(true));
+		const id = randomUUID();
+		insertDurableRequest(db, {
+			id,
+			kind: "client_tool",
+			payload: basePayload({ timeout_ms: 30_000 }),
+		});
+		const handle = processor.start(10);
+		await waitFor(() => clientDispatch() !== null);
+		acknowledgeClientToolCall(db, clientDispatch()?.id as string);
+		persistToolResult("thread-ct", "call_1", "REAL", false);
+		nameClientResults(db);
+		cancelRow(id);
+		await waitFor(() => responses(id).length > 0, { timeoutMs: 3000 });
+		await Bun.sleep(300);
+		handle.stop();
+		expect(responses(id).map((r) => r.kind)).toEqual(["client_result"]);
+		expect(emitted.some((e) => e.event === "client_tool_call:cancel")).toBe(false);
+		// The answered cancel leaves no ref behind.
+		// biome-ignore lint/suspicious/noExplicitAny: private set
+		expect((processor as any).pendingCancels.has(id)).toBe(false);
+	});
+
+	it("keeps a cancel whose request has not arrived, so the request is answered when it does (#1089)", async () => {
+		const { processor } = makeProcessor(makeResolver(true));
+		const id = randomUUID();
+		const handle = processor.start(10);
+		cancelRow(id);
+		// biome-ignore lint/suspicious/noExplicitAny: private set
+		const pending = () => (processor as any).pendingCancels as Set<string>;
+		await waitFor(() => pending().has(id), { timeoutMs: 3000 });
+		await Bun.sleep(100);
+		handle.stop();
+		expect(pending().has(id)).toBe(true);
+	});
+
+	it("answers a cancel that arrives before its client_tool request, never dispatching it (#1089 M1)", async () => {
+		insertThread(db, "thread-ct");
+		const { processor, emitted } = makeProcessor(makeResolver(true));
+		const id = randomUUID();
+		cancelRow(id);
+		await Bun.sleep(5);
+		insertDurableRequest(db, {
+			id,
+			kind: "client_tool",
+			payload: basePayload({ timeout_ms: 30_000 }),
+		});
+		const handle = processor.start(10);
+		await waitFor(() => responses(id).length > 0, { timeoutMs: 3000 });
+		handle.stop();
+		expect(emitted.some((e) => e.event === "client_tool_call:created")).toBe(false);
+		expect(clientDispatch()).toBeNull();
+		const [reply] = responses(id);
+		expect(JSON.parse(reply?.payload as string)).toMatchObject({
+			cancelled: true,
+			definitely_not_executed: true,
+		});
+	});
+
+	it("handles a repeated cancel once (#1089 M1)", async () => {
+		insertThread(db, "thread-ct");
+		const { processor, emitted } = makeProcessor(makeResolver(true));
+		const id = randomUUID();
+		insertDurableRequest(db, {
+			id,
+			kind: "client_tool",
+			payload: basePayload({ timeout_ms: 30_000 }),
+		});
+		const handle = processor.start(10);
+		await waitFor(() => emitted.some((e) => e.event === "client_tool_call:created"));
+		cancelRow(id);
+		cancelRow(id);
+		await waitFor(() => responses(id).length > 0, { timeoutMs: 3000 });
+		await Bun.sleep(300);
+		handle.stop();
+		expect(emitted.filter((e) => e.event === "client_tool_call:cancel")).toHaveLength(1);
+		expect(responses(id)).toHaveLength(1);
 	});
 
 	it("dead-letters an invalid client_tool payload with a non-retriable error", async () => {

@@ -871,6 +871,28 @@ export function expireClientToolCallIfInFlight(db: Database, entryId: string): b
 	return expireClientCallsWhere(db, "id = ?", [entryId]) > 0;
 }
 
+/**
+ * Expire one client tool call entry if it is still in flight and report the
+ * state it was expired from, decided atomically with the expiry: `pending`
+ * means no client had taken it, `processing` that one may be running it. Null
+ * when a result already acknowledged it or someone else expired it.
+ */
+export function expireClientToolCallReportingState(
+	db: Database,
+	entryId: string,
+): "pending" | "processing" | null {
+	for (;;) {
+		const row = db
+			.query(`SELECT claim_state FROM durable_work WHERE id = ? AND ${CLIENT_CALL_SCOPE}`)
+			.get(entryId) as { claim_state: string } | null;
+		const state = row?.claim_state;
+		if (state !== "pending" && state !== "processing") return null;
+		// Compare-and-set on the state read: a pending entry taken meanwhile retries.
+		if (expireClientCallsWhere(db, "id = ? AND claim_state = ?", [entryId, state]) > 0)
+			return state;
+	}
+}
+
 /** Mark a single in-flight client tool call entry as acknowledged. */
 export function acknowledgeClientToolCall(db: Database, entryId: string): void {
 	db.run(

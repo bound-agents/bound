@@ -2356,8 +2356,14 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		if (db) {
 			try {
 				updateClaimedBy(db, call.entryId, conn.connectionId);
-			} catch {
-				// Ignore errors from updating dispatch queue
+			} catch (error) {
+				// The call already went out but its entry stays `pending`, so a relay cancel
+				// would report it definitely not executed (#1089). Logged, not retried here.
+				logger?.warn("client tool call sent but not marked processing", {
+					entryId: call.entryId,
+					connectionId: conn.connectionId,
+					error: error instanceof Error ? error.message : String(error),
+				});
 			}
 		}
 		if (db && isShellToolName(call.toolName)) {

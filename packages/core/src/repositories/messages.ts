@@ -1143,6 +1143,31 @@ export function findToolResultByThreadAndCallId(
 	return getOne(db, q);
 }
 
+/**
+ * `tool_call` rows a caller that is not a loop stored under `scope` (its turn or
+ * session), newest first (#1089). MCP request IDs restart in each session, so a
+ * call ID is only looked up among these.
+ */
+export function listInlineToolCallRows(
+	db: Database,
+	threadId: string,
+	scope: string,
+): Array<{ id: string; content: string }> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select(["id", "content"])
+			.where("thread_id", "=", threadId)
+			.where("role", "=", "tool_call")
+			.where("deleted", "=", 0)
+			.where(
+				sql<boolean>`CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.inline_scope') END = ${scope}`,
+			)
+			.orderBy("created_at", "desc"),
+	);
+}
+
 /** The `tool_call` row that a result names is `callMessage`, or it names none when null (#1016). */
 function namesCall(callMessage: string | null) {
 	return sql<boolean>`CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.call_message') END IS ${callMessage}`;

@@ -140,6 +140,37 @@ describe("ToolCallDispatcher client calls outside a loop (#1089)", () => {
 		}
 	});
 
+	it("returns the stored row when the client stores it between the final read and the expiry", async () => {
+		const realNow = performance.now.bind(performance);
+		let offset = 0;
+		const nowSpy = spyOn(performance, "now").mockImplementation(() => realNow() + offset);
+		const realRun = db.run.bind(db);
+		let raced = false;
+		const runSpy = spyOn(db, "run").mockImplementation(((sql: string, params?: unknown) => {
+			if (!raced && typeof sql === "string" && sql.includes("last_error = ?")) {
+				raced = true;
+				writeClientResult(created[0]?.entryId as string, "LATE BYTES");
+			}
+			// biome-ignore lint/suspicious/noExplicitAny: forwarding to the real run
+			return (realRun as any)(sql, params);
+		}) as never);
+		try {
+			onCreated((entryId) => {
+				db.run("UPDATE durable_work SET claim_state = 'processing' WHERE id = ?", [entryId]);
+				setTimeout(() => {
+					offset = 1e9;
+				}, 400);
+			});
+			const result = await dispatcher().awaitClientInline(call, { connectionId: "conn-1" });
+			expect(raced).toBe(true);
+			expect(result).toMatchObject({ content: "LATE BYTES", exitCode: 0, sessionPersisted: true });
+			expect(cancels).toEqual([]);
+		} finally {
+			runSpy.mockRestore();
+			nowSpy.mockRestore();
+		}
+	});
+
 	it("gives up at once when the signal aborted before dispatch", async () => {
 		const abort = new AbortController();
 		abort.abort();

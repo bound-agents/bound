@@ -650,6 +650,9 @@ export const errorPayloadSchema = z.object({
 	// Defaults to undefined/false — full timeouts and target-side errors leave
 	// it unset because the target may have started executing before the failure.
 	definitely_not_executed: z.boolean().optional(),
+	// A session host's answer to a relay `cancel` for a client_tool request (#1089): the
+	// call was expired; `definitely_not_executed` says whether it ever reached the client.
+	cancelled: z.boolean().optional(),
 	// Typed provider-error metadata for relayed inference failures, mirrored
 	// from the executor's LLMError so the requester can classify and park on
 	// it. `resets_at` is the absolute epoch-ms the executor already resolved;

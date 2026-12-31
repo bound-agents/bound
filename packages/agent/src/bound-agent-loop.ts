@@ -18,7 +18,6 @@ import {
 } from "@bound/core";
 import type {
 	ChatParams,
-	ContentBlock,
 	InferenceRequestPayload,
 	LLMBackend,
 	ModelDeclinedOutcome,
@@ -50,37 +49,27 @@ import {
 	startLoopWait,
 	type ToolExecutionResult,
 	type ToolResultErrorKind,
-	traceLoopWait,
 } from "@bound/loop";
-import type { ClientToolPayload, ContextDebugInfo, EventMap, RelayConfig } from "@bound/shared";
+import type { ContextDebugInfo, EventMap, RelayConfig } from "@bound/shared";
 import {
 	capToolResultContent,
-	clientResultPayloadSchema,
 	countTokens,
-	errorPayloadSchema,
 	formatError,
 	INLINE_MEDIA_METADATA_KEY,
 	injectTraceContext,
 	inlineMediaReplyMarker,
-	parseJsonSafe,
 } from "@bound/shared";
 import type { Context, Span } from "@opentelemetry/api";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import {
-	catchError,
-	defaultIfEmpty,
 	defer,
 	EMPTY,
-	filter,
-	firstValueFrom,
 	merge,
 	type Observable,
 	of,
 	ReplaySubject,
 	type Subscription,
-	TimeoutError,
 	take,
-	throwError,
 } from "rxjs";
 import { createAdvisory } from "./advisories";
 import {
@@ -94,10 +83,10 @@ import {
 	resolveToolAnnotations,
 	serializeAssistantText,
 } from "./agent-loop-utils";
+import type { BashLike } from "./bash-like";
 import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
 import { clientToolWaitMs } from "./client-tool-wait";
 import { applyActualUsageToContextDebug } from "./context-assembly";
-import { findThreadWorkspaceRefString, resolveClientSessionHost } from "./delegation";
 import {
 	candidatesRenderSenderMetadata,
 	getCandidateConfirmedWatermark,
@@ -105,7 +94,7 @@ import {
 } from "./delegation-segments";
 import { trackFilePath } from "./file-thread-tracker";
 import { reportFriction } from "./friction";
-import { describeHeldDeletions, type HeldDeletions } from "./held-deletions";
+import { describeHeldDeletions } from "./held-deletions";
 import { clearStagedInlineMedia, takeStagedInlineMedia } from "./inline-media-staging.js";
 import {
 	describeIneligibleRoutes,
@@ -135,14 +124,9 @@ import {
 	buildTurnCostBreakdownWithAttempts,
 	type TurnCostBreakdownWithAttempts,
 } from "./refusal-fallback-accounting";
-import { readDurableResponseEntry } from "./relay-await-helpers";
 import { createRelayBackend } from "./relay-backend";
-import {
-	RELAY_CLIENT_PENDING_KEY,
-	reconcileRelayedClientResults,
-	relayClientPendingContent,
-} from "./relay-client-reconcile";
-import { type EligibleHost, resolveTopologyRole, routeRelayRequest } from "./relay-router";
+import { reconcileRelayedClientResults } from "./relay-client-reconcile";
+import { type EligibleHost, resolveTopologyRole } from "./relay-router";
 import {
 	consumedRelayRouteKeys,
 	createRelayStream$,
@@ -162,8 +146,7 @@ import {
 import { parseModelHint } from "./routing-preferences";
 import { projectLiveToolResult } from "./row-projection";
 import { observableToAsyncIterable } from "./rx-async-iterable";
-import { fromAbortSignal, fromEventBus, pollUntil$ } from "./rx-utils";
-import { clientToolTargetRef, routeClientToolCall } from "./satellite-routing";
+import { fromAbortSignal } from "./rx-utils";
 import { logSlowStep } from "./slow-step";
 import { arePromptSourcesCurrent, type PromptSources } from "./stable-prefix";
 import { createSummaryFailoverBackend } from "./summary-failover";
@@ -175,7 +158,11 @@ import {
 	THINK_TOOL_FORCE_AFTER,
 } from "./think-tool-force";
 import { threadReader } from "./thread-identity";
-import { ToolCallDispatcher, type ToolDispatchResult } from "./tool-call-dispatcher";
+import {
+	type ClientResultOutcome,
+	ToolCallDispatcher,
+	type ToolDispatchResult,
+} from "./tool-call-dispatcher";
 import { attachPricingSource, resolveTurnCost } from "./turn-pricing";
 import type { AgentLoopConfig, AgentLoopResult, AgentLoopState } from "./types";
 import { isClientToolCallRequest, isDeferredToolResult } from "./types";
@@ -250,44 +237,7 @@ function containsRoutingSuggestion(content: string): boolean {
 	return ROUTING_SUGGESTION_MARKER.test(content);
 }
 
-export interface BashLike {
-	exec?: (
-		cmd: string,
-		options?: Record<string, unknown>,
-	) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
-	writeFile?: (path: string, content: string) => Promise<void>;
-	persistFs?: () => Promise<{
-		changes: number;
-		changedPaths?: string[];
-		conflictPaths?: string[];
-		/** Edits that could not be stored and that this thread has not been told about. */
-		unsaved?: Array<{ path: string; detail: string }>;
-		/** This thread's postponed deletions that it has not been told about. */
-		heldDeletions?: HeldDeletions;
-		/** Postponed deletions this thread was told about that gave way to a newer version. */
-		abandonedDeletions?: string[];
-		/** Edits this thread was told are unsaved and that have been stored since. */
-		savedLater?: string[];
-		markUnsavedReported?: (paths: string[]) => void;
-	}>;
-	checkMemoryThreshold?: () => {
-		overThreshold: boolean;
-		usageBytes: number;
-		thresholdBytes: number;
-	};
-	rehydrateFs?: () => Promise<void>;
-	capturePreSnapshot?: () => Promise<void>;
-	builtInTools?: Map<
-		string,
-		{
-			toolDefinition: {
-				type: "function";
-				function: { name: string; description: string; parameters: Record<string, unknown> };
-			};
-			execute: (input: Record<string, unknown>) => Promise<string | ContentBlock[]>;
-		}
-	>;
-}
+export type { BashLike } from "./bash-like";
 
 export interface BoundPreparedFrame extends PreparedLoopFrame {
 	resolution: Exclude<ModelResolution, { kind: "error" }> & {
@@ -324,40 +274,11 @@ export interface BoundPreparedFrame extends PreparedLoopFrame {
 }
 
 /**
- * Extra producer-side wait on a relayed client tool beyond the session host's
- * own wait, so the session host's result-or-expiry verdict lands first.
- */
-const RELAYED_CLIENT_TOOL_VERDICT_SLACK_MS = 30_000;
-
-/** Fallback poll cadence for a relayed client_result; relay:inbox wakes it sooner. */
-const CLIENT_RESULT_POLL_MS = 250;
-
-/** A relayed client tool's verdict as the producer's wait observed it. */
-interface ClientResultOutcome {
-	content: string;
-	isError: boolean;
-	/**
-	 * True for a `client_result` response: the session host relays it only after
-	 * its WS handler wrote the call's synced `tool_result` row (#673).
-	 */
-	sessionPersisted?: boolean;
-}
-
-/**
  * A relayed client tool result. `sessionPersisted` marks a result whose synced
  * `tool_result` row the session host already wrote, so the producer pairs it
  * into the live frame without inserting a second row (#673).
  */
 type RelayedClientToolResult = ToolExecutionResult & { sessionPersisted?: boolean };
-
-/**
- * A relayed aux call may wait in the session host's per-session admission
- * queue (#315) before its execution clock starts there. The producer allows
- * this many execution windows on top of the session host's own wait so a call
- * queued behind a full cap does not expire here before it ever runs; the loop's
- * abort still cuts the wait short.
- */
-const RELAYED_CLIENT_TOOL_QUEUE_HEADROOM_FACTOR = 8;
 
 /**
  * The route-health key a resolution's claimed half-open trial slot lives under
@@ -3676,24 +3597,21 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			const rowsBeforeRelay = new Map<ParsedToolCall, number>();
 			for (const pending of batch.deferred) {
 				const { toolCall } = pending;
-				let connectionId = this.config.connectionId;
 				// #547: a `boundless_*` call runs only on the satellite its `target`
 				// names; an unknown/offline target is the tool result, never a
-				// fallback to another session.
-				const route = routeClientToolCall(this.ctx.db, {
-					threadIds: [this.config.threadId],
-					localSiteId: this.ctx.siteId,
-					toolName: toolCall.name,
-					args: toolCall.input,
+				// fallback to another session. #673: a satellite held here but bound
+				// to another thread is reached through its own connection.
+				const route = this.toolDispatcher.routeClientInline(toolCall, {
+					connectionId: this.config.connectionId,
 				});
 				if (route.kind === "error") {
 					batch.results.push({
 						toolCall,
-						result: { content: route.error, exitCode: 1, durationMs: 0 },
+						result: { content: route.content, exitCode: 1, durationMs: 0 },
 					});
 					continue;
 				}
-				if (route.kind === "satellite-copy") {
+				if (route.kind === "copy") {
 					const copied = await dispatchAwaitableClientTool({
 						db: this.ctx.db,
 						eventBus: this.ctx.eventBus,
@@ -3702,7 +3620,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 						toolName: toolCall.name,
 						args: toolCall.input,
 						originCallId: toolCall.id,
-						connectionId,
+						connectionId: this.config.connectionId,
 						timeoutMs: this.inferenceTimeoutMs,
 						signal: this.config.abortSignal,
 						topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
@@ -3718,10 +3636,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					});
 					continue;
 				}
-				// #673: a satellite held here but bound to another thread is
-				// reached through its own connection.
-				if (route.kind === "local" && route.connectionId) connectionId = route.connectionId;
-				if (connectionId && route.kind !== "remote") {
+				if (route.kind === "local") {
+					const { connectionId } = route;
 					// Interactive loops stop and let the result wake the thread. A
 					// scheduler firing must keep its loop and lease until the answer.
 					if (this.config.taskId !== undefined) {
@@ -3764,11 +3680,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					continue;
 				}
 
-				const sessionHost =
-					route.kind === "remote"
-						? route.host
-						: resolveClientSessionHost(this.ctx.db, this.config.threadId, this.ctx.siteId);
-				if (!sessionHost) {
+				if (route.kind === "none") {
 					this.ctx.logger.error("Client tool call without a live session anywhere", {
 						tool: toolCall.name,
 						callId: toolCall.id,
@@ -3797,10 +3709,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				);
 				const remoteResult = await this.relayDeferredClientTool(
 					toolCall,
-					sessionHost,
+					route.host,
 					clientToolWaitMs(toolCall.input),
 				);
-				if (route.kind === "remote") {
+				if (route.ref !== undefined) {
 					remoteResult.metadata = { ...remoteResult.metadata, target_host: route.ref };
 				}
 				batch.results.push({ toolCall, result: remoteResult });
@@ -3918,7 +3830,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 	/**
 	 * Relay a client tool to the remote host holding the thread's live WS
-	 * session and wait for its result (R-UD5/R-UD8/R-UD12).
+	 * session and wait for its result (R-UD5/R-UD8/R-UD12), through the
+	 * dispatcher (#1089) with this loop's abort, RELAY_WAIT phase and watchdog.
 	 *
 	 * Unlike the local client path, this call is synchronous from the producer's
 	 * perspective: the result returns to the active loop, joins `batch.results`,
@@ -3930,238 +3843,33 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		sessionHost: EligibleHost,
 		sessionWaitMs?: number,
 	): Promise<RelayedClientToolResult> {
-		// `sessionWaitMs` is how long the session host waits on the client once it
-		// dispatches the call; it owns that call's expiry and its single result.
-		// The call may first wait in the session host's admission queue (#315),
-		// so the producer allows queue headroom plus slack, letting the session
-		// host's verdict (result or expiry) arrive first.
-		const clientWaitMs = sessionWaitMs ?? this.inferenceTimeoutMs;
-		const timeoutMs =
-			sessionWaitMs === undefined
-				? this.inferenceTimeoutMs
-				: sessionWaitMs * RELAYED_CLIENT_TOOL_QUEUE_HEADROOM_FACTOR +
-					RELAYED_CLIENT_TOOL_VERDICT_SLACK_MS;
-		// The key names the call's message: under the ID alone, a later call that reuses it would
-		// be dropped as a repeat of the first request and wait out its whole budget (#1016).
-		// The span goes by it too, and ends here: the session host cannot close it (#1021).
-		const clientToolKey = ["client-tool", this.config.threadId, this.toolCallMessageId, toolCall.id]
-			.filter((part) => part !== undefined)
-			.join(":");
-		const tracker = this.config.handleMessageTracker;
-		const dispatchCtx = tracker
-			? (tracker.openDispatch(
-					this.config.threadId,
-					toolCall.id,
-					toolCall.name,
-					clientToolKey,
-				) as Context)
-			: context.active();
-		// The one place that ends the span, so a throw anywhere after it opened ends it too (#1028).
-		const end: { error?: string } = { error: "relay_failed" };
-		try {
-			return await this.relayClientToolInSpan(toolCall, sessionHost, {
-				clientToolKey,
-				clientWaitMs,
-				timeoutMs,
-				dispatchCtx,
-				end,
-			});
-		} finally {
-			if (end.error === undefined) tracker?.closeDispatch(clientToolKey);
-			else tracker?.closeDispatch(clientToolKey, "error", end.error);
-		}
-	}
-
-	/** The relay itself. Sets `end.error` to how the wait ended, or removes it after a good result. */
-	private async relayClientToolInSpan(
-		toolCall: ParsedToolCall,
-		sessionHost: EligibleHost,
-		relay: {
-			clientToolKey: string;
-			clientWaitMs: number;
-			timeoutMs: number;
-			dispatchCtx: Context;
-			end: { error?: string };
-		},
-	): Promise<RelayedClientToolResult> {
-		const { clientToolKey, clientWaitMs, timeoutMs, dispatchCtx, end } = relay;
-		const traceCarrier = context.with(dispatchCtx, () => injectTraceContext());
-		const workspace = findThreadWorkspaceRefString(this.ctx.db, this.config.threadId);
-		const target = clientToolTargetRef(toolCall.name, toolCall.input);
-
-		const payload: ClientToolPayload = {
-			thread_id: this.config.threadId,
-			call_id: toolCall.id,
-			tool_name: toolCall.name,
-			args: toolCall.input,
-			timeout_ms: clientWaitMs,
-			...(workspace ? { workspace } : {}),
-			...(target ? { target } : {}),
-			...(this.toolCallMessageId ? { call_message: this.toolCallMessageId } : {}),
-		};
-		let awaitId: string;
-		try {
-			const routed = context.with(dispatchCtx, () =>
-				routeRelayRequest(this.ctx.db, {
-					targetSiteId: sessionHost.site_id,
-					sourceSiteId: this.ctx.siteId,
-					kind: "client_tool",
-					payload: JSON.stringify(payload),
-					timeoutMs,
-					idempotencyKey: clientToolKey,
-					traceContext: traceCarrier ? JSON.stringify(traceCarrier) : undefined,
-					topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
-				}),
-			);
-			if (routed.path === "error") throw new Error(routed.reason);
-			awaitId = routed.id;
-		} catch (error) {
-			this.ctx.logger.error("[agent-loop] Failed to write client_tool relay request", {
-				tool: toolCall.name,
-				callId: toolCall.id,
-				host: sessionHost.host_name,
-				error: error instanceof Error ? error.message : String(error),
-			});
-			return {
-				content: `Error: failed to relay client tool "${toolCall.name}" to session host: ${formatError(error)}`,
-				exitCode: 1,
-				durationMs: 0,
-			};
-		}
-
-		this.ctx.logger.info("[agent-loop] Relaying client tool to session host", {
-			tool: toolCall.name,
-			callId: toolCall.id,
-			host: sessionHost.host_name,
-			outboxEntryId: awaitId,
+		return this.toolDispatcher.relayClientTool(toolCall, sessionHost, {
+			callMessage: this.toolCallMessageId,
+			sessionWaitMs,
+			defaultTimeoutMs: this.inferenceTimeoutMs,
+			aborted$: this.aborted$,
+			isAborted: () => this.aborted,
+			duringWait: async (wait) => {
+				const previousRelayState = this.enterPhaseOverlay("RELAY_WAIT");
+				try {
+					return await wait();
+				} finally {
+					this.restorePhase(previousRelayState);
+				}
+			},
+			onActivity: () => this.reportActivity(),
+			resultWait$: (awaitId, timeoutMs, aborted$) =>
+				this.createClientResultWait$(awaitId, timeoutMs, aborted$),
 		});
-		// #559: the relay request landing on the session host is progress; the
-		// wait below is bounded by `timeoutMs` and by the loop's abort.
-		this.reportActivity();
-
-		const previousRelayState = this.enterPhaseOverlay("RELAY_WAIT");
-		// Undefined while the wait has not ended by itself, so also after it threw.
-		let resolved: ClientResultOutcome | null | undefined;
-		try {
-			resolved = await traceLoopWait(
-				"loop.client_tool_wait",
-				timeoutMs,
-				() =>
-					firstValueFrom(this.createClientResultWait$(awaitId, timeoutMs, this.aborted$), {
-						defaultValue: null,
-					}),
-				(value) => (value !== null ? "resolved" : this.aborted ? "aborted" : "timeout"),
-				{
-					attributes: {
-						"tool.name": toolCall.name,
-						"tool.call_id": toolCall.id,
-						"client_tool.session_host": sessionHost.host_name,
-					},
-					isAborted: () => this.aborted,
-				},
-			);
-		} finally {
-			this.restorePhase(previousRelayState);
-			if (resolved && !resolved.isError) end.error = undefined;
-			else if (resolved) end.error = "tool_error";
-			else if (this.aborted) end.error = "aborted";
-			else if (resolved === null) end.error = "timeout";
-		}
-
-		// The client's verdict (result or expiry) is progress either way.
-		this.reportActivity();
-		if (resolved) {
-			return {
-				content: capToolResultContent(resolved.content),
-				exitCode: resolved.isError ? 1 : 0,
-				durationMs: 0,
-				...(resolved.sessionPersisted ? { sessionPersisted: true } : {}),
-			};
-		}
-		// No verdict before the wait ended (timeout or loop abort). The call may
-		// still run on the session host, so its outcome is unknown, not a
-		// retriable failure. The row records the relay request id so a verdict
-		// that lands later settles this row in place (#788).
-		return {
-			content: capToolResultContent(relayClientPendingContent(toolCall.name)),
-			exitCode: 1,
-			durationMs: 0,
-			metadata: { [RELAY_CLIENT_PENDING_KEY]: { await_id: awaitId } },
-		};
 	}
 
-	/**
-	 * Wait for a `client_result` (or `error`) relay response correlated to
-	 * `outboxEntryId`, mirroring {@link createRelayWait$}'s inbox correlation
-	 * (initial read + `relay:inbox` event wakeups, with a hard timeout). Resolves
-	 * to the executed tool output, or null on timeout / abort. A deterministically
-	 * unparseable payload is settled (consumed, not left claimed) and resolves to
-	 * `{ content: "Error: malformed client_result payload", isError: true }` — poison
-	 * is not retriable, mirroring {@link awaitPlatformRequestResponse}'s parse-failure
-	 * disposition (settle-then-error) in relay-await-helpers.
-	 */
+	/** The relayed client_result wait; the dispatcher owns it (tests replace it here). */
 	private createClientResultWait$(
 		outboxEntryId: string,
 		timeoutMs: number,
 		aborted$: Observable<unknown>,
 	): Observable<ClientResultOutcome | null> {
-		const db = this.ctx.db;
-		const eventBus = this.ctx.eventBus;
-		// A client_result (or error) response lands in the durable spool.
-		// readDurableResponseEntry claims the row under a fresh token and defers its
-		// ack to settle(); we settle() only AFTER taking delivery (parse) below,
-		// matching the claim → deliver → ack ordering awaitPlatformRequestResponse uses.
-		const read = (): ClientResultOutcome | null => {
-			const entry = readDurableResponseEntry(db, outboxEntryId, this.ctx.siteId);
-			if (!entry) return null;
-			// Parse + settle inside the read. Deliver BEFORE ack: settle() the row,
-			// then emit its outcome. A deterministically-unparseable client_result is
-			// POISON, not a transient fault: leaving it claimed would let a boot-reset
-			// return it to pending and re-emit the same garbage forever until TTL.
-			// Match the reference (awaitPlatformRequestResponse settle()s then throws
-			// on a parse failure): settle() to consume it — it was delivered to its
-			// only consumer — then emit a parse-error outcome through the same channel
-			// an error-kind row uses, rather than keep waiting.
-			if (entry.kind === "client_result") {
-				// The session host only relays a client_result after its WS handler
-				// persisted the call's tool_result row (#673).
-				const parsed = parseJsonSafe(clientResultPayloadSchema, entry.payload, entry.kind);
-				entry.settle();
-				if (!parsed.ok)
-					return {
-						content: "Error: malformed client_result payload",
-						isError: true,
-						sessionPersisted: true,
-					};
-				return {
-					content: parsed.value.content,
-					isError: parsed.value.is_error,
-					sessionPersisted: true,
-				};
-			}
-			if (entry.kind === "error") {
-				const parsed = parseJsonSafe(errorPayloadSchema, entry.payload, entry.kind);
-				entry.settle();
-				const message = parsed.ok ? parsed.value.error : entry.payload;
-				return { content: `Error: ${message}`, isError: true };
-			}
-			entry.settle();
-			return { content: `Error: unexpected relay response kind "${entry.kind}"`, isError: true };
-		};
-		return pollUntil$(read, {
-			pollIntervalMs: CLIENT_RESULT_POLL_MS,
-			timeoutMs,
-			wake$: fromEventBus(eventBus, "relay:inbox").pipe(
-				filter((event) => event.ref_id === outboxEntryId),
-			),
-			aborted$,
-		}).pipe(
-			catchError((err) => {
-				if (err instanceof TimeoutError) return of(null);
-				return throwError(() => err);
-			}),
-			defaultIfEmpty(null),
-		);
+		return this.toolDispatcher.clientResultWait$(outboxEntryId, timeoutMs, aborted$);
 	}
 
 	/**
