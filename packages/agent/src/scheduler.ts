@@ -1873,23 +1873,25 @@ export class Scheduler {
 				// treat it as a stale firing rather than double-running. runTask's own
 				// claimed → running lease CAS then works unchanged.
 				const claimedAt = new Date().toISOString();
-				const bridged = this.ctx.db.transaction(() => {
-					const version = nextTaskVersion(this.ctx.db, dueTask.id);
-					const result = this.ctx.db
-						.query(
-							"UPDATE tasks SET status = 'claimed', claimed_by = ?, claimed_at = ?, modified_at = ? WHERE id = ? AND status = 'pending'", // outbox-routed: explicit createChangeLogEntry follows the CAS UPDATE in this transaction (pending → claimed)
-						)
-						.run(this.ctx.siteId, claimedAt, version, dueTask.id);
-					if (result.changes > 0) {
-						return createChangeLogEntry(this.ctx.db, "tasks", dueTask.id, this.ctx.siteId, {
-							status: "claimed",
-							claimed_by: this.ctx.siteId,
-							claimed_at: claimedAt,
-							modified_at: version,
-						});
-					}
-					return null;
-				})();
+				const bridged = this.ctx.db
+					.transaction(() => {
+						const version = nextTaskVersion(this.ctx.db, dueTask.id);
+						const result = this.ctx.db
+							.query(
+								"UPDATE tasks SET status = 'claimed', claimed_by = ?, claimed_at = ?, modified_at = ? WHERE id = ? AND status = 'pending'", // outbox-routed: explicit createChangeLogEntry follows the CAS UPDATE in this transaction (pending → claimed)
+							)
+							.run(this.ctx.siteId, claimedAt, version, dueTask.id);
+						if (result.changes > 0) {
+							return createChangeLogEntry(this.ctx.db, "tasks", dueTask.id, this.ctx.siteId, {
+								status: "claimed",
+								claimed_by: this.ctx.siteId,
+								claimed_at: claimedAt,
+								modified_at: version,
+							});
+						}
+						return null;
+					})
+					.immediate();
 
 				if (!bridged) {
 					// CAS lost — a peer claimed the binding between our read and here.
@@ -2301,7 +2303,8 @@ export class Scheduler {
 			});
 		});
 
-		const hlc = txFn();
+		// Write lock first: the version read cannot be upgraded to a write after a peer's commit.
+		const hlc = txFn.immediate();
 		if (!hlc) {
 			this.ctx.logger.warn("[scheduler] CAS failed: task was reclaimed before runTask", {
 				taskId: task.id,
@@ -3419,7 +3422,7 @@ export class Scheduler {
 						return null;
 					});
 
-					if (txFn() && this.isStartupHeld()) this.claimedDuringHold.add(task.id);
+					if (txFn.immediate() && this.isStartupHeld()) this.claimedDuringHold.add(task.id);
 				}
 			}
 		} finally {

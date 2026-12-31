@@ -87,21 +87,25 @@ export function applyCredentialRowGenerationMonotonic(
 	row: CredentialRow,
 	options?: { eventBus?: TypedEventEmitter; siteId?: string },
 ): { applied: boolean } {
-	const applied = withTx(db, () => {
-		const local = findCredentialById(db, row.id);
-		if (local && compareCredentialVersion(row, local) <= 0) return false;
-		const values = CREDENTIAL_COLUMNS.map((column) => row[column] ?? null);
-		dangerouslyExecuteRawWrite(db, {
-			sql: `INSERT INTO credentials (${CREDENTIAL_COLUMNS.join(", ")}) VALUES (${CREDENTIAL_COLUMNS.map(() => "?").join(", ")})
+	const applied = withTx(
+		db,
+		() => {
+			const local = findCredentialById(db, row.id);
+			if (local && compareCredentialVersion(row, local) <= 0) return false;
+			const values = CREDENTIAL_COLUMNS.map((column) => row[column] ?? null);
+			dangerouslyExecuteRawWrite(db, {
+				sql: `INSERT INTO credentials (${CREDENTIAL_COLUMNS.join(", ")}) VALUES (${CREDENTIAL_COLUMNS.map(() => "?").join(", ")})
 				ON CONFLICT(id) DO UPDATE SET ${CREDENTIAL_COLUMNS.filter((c) => c !== "id")
 					.map((c) => `${c} = excluded.${c}`)
 					.join(", ")}`,
-			params: values,
-			reason:
-				"R-CS11/R-CS19 requester-side apply of the refresh_owner's sealed row; the owner's own outbox entry replicates it, so a local change_log entry would only echo",
-		});
-		return true;
-	});
+				params: values,
+				reason:
+					"R-CS11/R-CS19 requester-side apply of the refresh_owner's sealed row; the owner's own outbox entry replicates it, so a local change_log entry would only echo",
+			});
+			return true;
+		},
+		{ immediate: true },
+	);
 	if (applied && options?.eventBus) {
 		options.eventBus.emit("changelog:written", {
 			hlc: generateHlc(new Date().toISOString(), null, options.siteId ?? row.updated_by),

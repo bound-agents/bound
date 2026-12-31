@@ -3,8 +3,10 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { CredentialRow } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { insertRow, softDelete, updateRow, updateRowIf } from "../change-log";
+import { applyCredentialRowGenerationMonotonic } from "../credentials/store";
 import { createDatabase } from "../database";
 import { findMemoryValueByKey } from "../repositories/semantic-memory";
 import { applySchema } from "../schema";
@@ -135,5 +137,40 @@ describe("R-W3: Database lock timeout returns error (no deadlock)", () => {
 				expect(db1.inTransaction).toBe(false);
 			});
 		}
+	});
+
+	it("applyCredentialRowGenerationMonotonic waits for the lock after another connection changed the schema", () => {
+		const row = (generation: number) =>
+			({
+				id: "mcp:x:oauth",
+				kind: "oauth_bundle",
+				scope_type: "mcp",
+				scope_id: "x",
+				ciphertext: "c",
+				nonce: "n",
+				key_id: "k",
+				generation,
+				updated_by: "owner",
+				refresh_owner: "owner",
+				expires_at: null,
+				status: "active",
+				last_refreshed_at: null,
+				last_error: null,
+				created_at: "2026-12-01T00:00:00.000Z",
+				modified_at: "2026-12-01T00:00:00.000Z",
+				deleted: 0,
+			}) as CredentialRow;
+		applyCredentialRowGenerationMonotonic(db1, row(1));
+		db1.run("PRAGMA busy_timeout = 100");
+		db2 = createDatabase(dbPath);
+		db2.run("CREATE INDEX lock_test_index ON credentials (kind, status)");
+		findMemoryValueByKey(db1, "missing");
+		db2.run("BEGIN IMMEDIATE");
+		const startedAt = performance.now();
+		expect(() => applyCredentialRowGenerationMonotonic(db1, row(2))).toThrow("database is locked");
+		expect(performance.now() - startedAt).toBeGreaterThanOrEqual(50);
+		db2.run("ROLLBACK");
+		expect(applyCredentialRowGenerationMonotonic(db1, row(2)).applied).toBe(true);
+		expect(db1.inTransaction).toBe(false);
 	});
 });
