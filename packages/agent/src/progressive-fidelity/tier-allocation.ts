@@ -31,7 +31,11 @@
 
 import type { LLMMessage } from "@bound/llm";
 import { countContentTokens } from "@bound/shared";
-import { findHistoryBoundary, isWireLegalHistoryOpener } from "../history-boundary";
+import {
+	findHistoryBoundary,
+	findStaleAnchorTurnStart,
+	isWireLegalHistoryOpener,
+} from "../history-boundary";
 import {
 	dedupeFoldedLines,
 	type FoldedLine,
@@ -126,6 +130,15 @@ export interface TieredHistoryResult {
 	middleDigestMsg: LLMMessage | null;
 	/** Full-resolution messages for the recent tier. Wire-legal opener preferred; see `wireLegalOpener`. */
 	recentMessages: LLMMessage[];
+	/**
+	 * #1090: the user messages sent in full ahead of `recentMessages` when a
+	 * stale-anchor clamp moved the recent tier past them: the consecutive run of
+	 * user messages ending at the latest one when the run fits the budget, else the
+	 * latest alone. Their tokens are reserved from the middle budget.
+	 */
+	pinnedUsers: LLMMessage[];
+	/** The latest pinned user message (last of `pinnedUsers`), or null. */
+	pinnedUser: LLMMessage | null;
 	/** Messages completely dropped (ancient tier). */
 	ancientDropped: number;
 	/** Messages folded into the middle tier digest. */
@@ -159,29 +172,120 @@ const LOCATOR_TOKENS = Math.ceil(" {m:12345678}".length / 4);
 
 /**
  * Compute tiered history truncation. Pure function — no I/O, no LLM calls.
+ *
+ * #1090: a stale-anchor fold is kept unless main's anchored path does better
+ * on the same history: it opens the recent tier legally where the fold does
+ * not, or it fits the physical ceiling where the fold does not.
  */
 export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHistoryResult {
+	const folded = tieredHistoryTruncationOnce(params, true);
+	if (findStaleAnchorTurnStart(params.historyMessages) < 0) return folded;
+	const ceiling = params.recentHardCeiling ?? Number.POSITIVE_INFINITY;
+	const tokenAt = (m: LLMMessage) => {
+		const i = params.historyMessages.indexOf(m);
+		return params.historyTokenCounts?.[i] ?? countContentTokens(m.content);
+	};
+	const fits = (r: TieredHistoryResult) =>
+		r.pinnedUsers.reduce((s, m) => s + tokenAt(m), 0) +
+			r.tierTokens.ancient +
+			r.tierTokens.middle +
+			r.tierTokens.recent <=
+		ceiling;
+	const foldedFits = fits(folded);
+	if (foldedFits && folded.wireLegalOpener) return folded;
+	const anchored = tieredHistoryTruncationOnce(params, false);
+	const anchoredFits = fits(anchored);
+	if (anchored.wireLegalOpener && !folded.wireLegalOpener) return anchored;
+	if (anchoredFits && !foldedFits) return anchored;
+	return folded;
+}
+
+function tieredHistoryTruncationOnce(
+	params: TieredHistoryParams,
+	allowStale: boolean,
+): TieredHistoryResult {
 	const {
 		historyMessages,
 		historyTokenCounts,
 		historyBudget,
 		threadId,
 		threadSummary,
-		recentHardCeiling,
+		recentHardCeiling: physicalCeiling,
 		historySourceIds,
 		summaryState,
 	} = params;
 	const olderOmitted = Math.max(0, params.olderOmittedCount ?? 0);
+	// #1090: when the latest user message's turn has ended (a finished reply,
+	// then a wakeup), that anchor is stale: keeping everything after it would
+	// leave a cold rebuild over target every turn. Clamp against the soft budget
+	// instead, never past the latest wakeup (the current turn's start), so the
+	// tail folds once and the following warm turns have room to grow.
+	const staleTurnStart = allowStale ? findStaleAnchorTurnStart(historyMessages) : -1;
+	let latestUserIdx = -1;
+	if (staleTurnStart >= 0) {
+		for (let i = staleTurnStart - 1; i >= 0; i--) {
+			if (historyMessages[i].role === "user") {
+				latestUserIdx = i;
+				break;
+			}
+		}
+	}
+	const tokenAt = (i: number) =>
+		historyTokenCounts?.[i] ?? countContentTokens(historyMessages[i].content);
+	// Consecutive user messages ending at the latest one are pinned together when
+	// the run fits the budget and ceiling; otherwise only the latest is.
+	let pinStart = latestUserIdx;
+	let userTokens = latestUserIdx >= 0 ? tokenAt(latestUserIdx) : 0;
+	if (latestUserIdx >= 0) {
+		let runStart = latestUserIdx;
+		let runTokens = userTokens;
+		while (runStart > 0 && historyMessages[runStart - 1].role === "user") {
+			runStart--;
+			runTokens += tokenAt(runStart);
+		}
+		if (runTokens < Math.min(historyBudget, physicalCeiling ?? Number.POSITIVE_INFINITY)) {
+			pinStart = runStart;
+			userTokens = runTokens;
+		}
+	}
 	const sourceIds =
 		historySourceIds && historySourceIds.length === historyMessages.length
 			? historySourceIds
 			: undefined;
+	// A stale anchor pins the user messages and sends the ancient marker, so
+	// their tokens are reserved from the physical ceiling (the pin also from the
+	// soft budget). The marker estimate counts every message as dropped, an upper
+	// bound on the marker actually built. When the pin alone does not fit, keep
+	// main's anchored behaviour.
+	const markerReserve =
+		staleTurnStart >= 0 && latestUserIdx >= 0
+			? countContentTokens(
+					buildAncientMarker({
+						droppedCount: historyMessages.length,
+						threadId,
+						threadSummary,
+						summaryState,
+						olderOmitted,
+						firstId: sourceIds?.[0],
+						lastId: sourceIds?.at(-1),
+					}),
+				)
+			: 0;
+	const pinReserve = userTokens + markerReserve;
+	const staleAnchor =
+		staleTurnStart >= 0 &&
+		latestUserIdx >= 0 &&
+		physicalCeiling !== undefined &&
+		physicalCeiling - pinReserve > 0 &&
+		historyBudget - userTokens > 0;
 
 	if (historyMessages.length === 0) {
 		return {
 			ancientMarker: null,
 			middleDigestMsg: null,
 			recentMessages: [],
+			pinnedUsers: [],
+			pinnedUser: null,
 			ancientDropped: 0,
 			middleFolded: 0,
 			recentKept: 0,
@@ -220,6 +324,19 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 	for (let i = n - 1; i >= 0; i--) {
 		suffixTokens[i] = msgTokenCounts[i] + suffixTokens[i + 1];
 	}
+	// The current wakeup turn is held whole (the recent tier never starts past
+	// it, and it clamps against the soft budget) only while that turn, the
+	// pinned user messages and the ancient marker fit the physical ceiling. When
+	// they do not, the trim runs as for a live anchor, down to the floor, against
+	// the ceiling minus the pin and marker.
+	const physicalForRecent = staleAnchor ? (physicalCeiling as number) - pinReserve : undefined;
+	const holdCurrentTurn =
+		staleAnchor && suffixTokens[staleTurnStart] <= (physicalForRecent as number);
+	const recentHardCeiling = !staleAnchor
+		? physicalCeiling
+		: holdCurrentTurn
+			? Math.min(physicalForRecent as number, historyBudget - userTokens)
+			: physicalForRecent;
 
 	// --- RECENT TIER ---
 	let recentSliceStart = findHistoryBoundary(historyMessages, msgTokenCounts, recentBudget);
@@ -294,7 +411,10 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 		const minFloor = Math.min(2, n);
 		// Absolute floor: recentSliceStart may never advance past `maxStart`, so
 		// at least `minFloor` messages always survive in the recent tier.
-		const maxStart = Math.max(0, n - minFloor);
+		const maxStart = Math.max(
+			0,
+			holdCurrentTurn ? Math.min(n - minFloor, staleTurnStart) : n - minFloor,
+		);
 		const clampTarget = Math.min(recentBudget, recentHardCeiling);
 		if (suffixTokens[recentSliceStart] > recentHardCeiling) {
 			// Step forward one message at a time while over budget. `suffixTokens`
@@ -321,12 +441,34 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 			// an empty recent tier. On a thinking-heavy thread (inflation shrinks
 			// the soft budget, so the clamp trims aggressively) that starved the
 			// agent of its own recent work and drove a re-derivation loop.
-			while (
-				recentSliceStart > 0 &&
-				historyMessages[recentSliceStart].role === "tool_result" &&
-				suffixTokens[recentSliceStart - 1] <= recentHardCeiling
-			) {
-				recentSliceStart--;
+			if (staleAnchor && historyMessages[recentSliceStart].role === "tool_result") {
+				// #1090: never open on a result whose call was folded while a legal
+				// opener exists. Step forward past the call's results, so the call and
+				// its results fold together and the rebuild still gets under target.
+				// With no legal opener up to `maxStart`, back off onto the call
+				// against the physical ceiling minus the pin (as main's back-off, which
+				// does not count the marker), so the back-off keeps a call with its result.
+				let next = recentSliceStart + 1;
+				while (next <= maxStart && historyMessages[next].role === "tool_result") next++;
+				if (next <= maxStart) {
+					recentSliceStart = next;
+				} else {
+					while (
+						recentSliceStart > 0 &&
+						historyMessages[recentSliceStart].role === "tool_result" &&
+						suffixTokens[recentSliceStart - 1] <= (physicalCeiling as number) - userTokens
+					) {
+						recentSliceStart--;
+					}
+				}
+			} else {
+				while (
+					recentSliceStart > 0 &&
+					historyMessages[recentSliceStart].role === "tool_result" &&
+					suffixTokens[recentSliceStart - 1] <= recentHardCeiling
+				) {
+					recentSliceStart--;
+				}
 			}
 		}
 	}
@@ -334,6 +476,18 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 	const recentMessages = historyMessages.slice(recentSliceStart) as LLMMessage[];
 	const recentKept = recentMessages.length;
 	const recentTokens = suffixTokens[recentSliceStart];
+	// #1090: the latest user message always reaches the model in full. When the
+	// stale-anchor clamp moved the recent tier past it, pin the original message
+	// object (attachments and redaction intact) ahead of the recent tier.
+	const pinnedUsers = staleAnchor
+		? historyMessages.slice(
+				pinStart,
+				Math.max(pinStart, Math.min(latestUserIdx + 1, recentSliceStart)),
+			)
+		: [];
+	let pinnedTokens = 0;
+	for (let i = pinStart; i < pinStart + pinnedUsers.length; i++) pinnedTokens += tokenAt(i);
+	const pinnedUser = pinnedUsers.at(-1) ?? null;
 	if (recentTokens > historyBudget) {
 		// The recent tier is allowed past the SOFT budget in two documented
 		// cases; report which one instead of claiming a budget fit.
@@ -363,7 +517,7 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 	let middleDigestContent: string | null = null;
 	const remainingBudgetForMiddle = Math.min(
 		middleBudget,
-		Math.max(0, historyBudget - recentTokens),
+		Math.max(0, historyBudget - recentTokens - pinnedTokens),
 	);
 	const locatorTokens = sourceIds ? LOCATOR_TOKENS : 0;
 
@@ -492,6 +646,8 @@ export function tieredHistoryTruncation(params: TieredHistoryParams): TieredHist
 		ancientMarker,
 		middleDigestMsg,
 		recentMessages: [...recentMessages],
+		pinnedUsers,
+		pinnedUser,
 		ancientDropped,
 		middleFolded,
 		recentKept,

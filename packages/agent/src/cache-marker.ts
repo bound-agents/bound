@@ -21,6 +21,7 @@
 
 import type { LLMMessage } from "@bound/llm";
 import type { CacheMarker, ContextSection } from "@bound/shared";
+import { findStaleAnchorTurnStart } from "./history-boundary";
 
 export type CacheMarkerKind = "fixed" | "rolling";
 
@@ -297,6 +298,12 @@ function computeStableCacheMarkerPlacement(
 	// The fallback (`computeCacheMarkerIndex`) is byte-position-suboptimal
 	// for tool-using inner loops but unconditionally produces a valid
 	// placement when there's anything to anchor on.
+	// #1090: when the latest user message's turn ended (a finished reply, then a
+	// wakeup), that anchor is stale; the marker goes at the end of stable history.
+	if (insertAt > 0 && findStaleAnchorTurnStart(messages, true) >= 0) {
+		insertAt = computeCacheMarkerIndex(messages as LLMMessage[]);
+	}
+
 	if (insertAt <= 0) {
 		// `computeCacheMarkerIndex` reads from `messages` only — never
 		// mutates — so the readonly-vs-mutable distinction is safe to

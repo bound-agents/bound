@@ -2599,7 +2599,13 @@ function assembleContextInner(
 							pin,
 							reserved,
 							tiers,
-							fits: pin.tokens + ancient + middle + recent <= physicalHistoryHeadroom,
+							fits:
+								pin.tokens +
+									ancient +
+									middle +
+									recent +
+									tiers.pinnedUsers.reduce((s, m) => s + tokensForMessage(m), 0) <=
+								physicalHistoryHeadroom,
 						};
 					};
 					let fit = fitWithMarker(tieredResult.tierTokens.ancient);
@@ -2640,6 +2646,12 @@ function assembleContextInner(
 			if (tieredResult.ancientMarker) truncationMarker.push(tieredResult.ancientMarker);
 			if (tieredResult.middleDigestMsg) truncationMarker.push(tieredResult.middleDigestMsg);
 			if (errandPin) truncationMarker.push({ role: "developer", content: errandPin.content });
+			// #1090: a stale-anchor fold keeps the latest user messages in full, once:
+			// when one is the errand row, the errand pin already carries it.
+			const pinnedUsers = tieredResult.pinnedUsers.filter(
+				(m) => !(errandPin && current && getMessageSourceId(m) === current.errand.id),
+			);
+			truncationMarker.push(...pinnedUsers);
 
 			// Re-append the detached volatile tail so it ALWAYS survives
 			// truncation, regardless of how aggressively the tiers cut history.
@@ -2658,6 +2670,7 @@ function assembleContextInner(
 				let postTruncAssistantTokens = 0;
 				let postTruncToolResultTokens = 0;
 				let postTruncWakeupTokens = 0;
+				for (const m of pinnedUsers) postTruncUserTokens += tokensForMessage(m);
 				for (const msg of remaining) {
 					const tokens = tokensForMessage(msg);
 					if (msg.role === "user") postTruncUserTokens += tokens;
