@@ -1,10 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import {
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { checkDataDirAccess } from "../../../lib/data-dir-acl";
-import { resolveServicePaths } from "../paths";
+import { resolveServicePaths, sameWin32File } from "../paths";
 import {
 	aclCommands,
 	createWindowsScmManager,
@@ -338,5 +347,94 @@ describe.skipIf(process.platform !== "win32")(
 				);
 			writeFileSync(join(p.dataDir, "operator-can-write"), "test");
 		});
+
+		/** `<root>\link` is a junction to `<root>\real`, which holds config and data\bin. */
+		function linkedInstall() {
+			const realBin = join(root, "real", "data", "bin");
+			mkdirSync(realBin, { recursive: true });
+			mkdirSync(join(root, "real", "config"));
+			symlinkSync(join(root, "real"), join(root, "link"), "junction");
+			const helper = join(root, "helper.exe");
+			writeFileSync(helper, "helper");
+			const install = (execPath: string) => {
+				const runner = mockRunner({ "sc.exe queryex": { code: 1060, stdout: "FAILED 1060:" } });
+				const mgr = createWindowsScmManager({
+					runner,
+					uid: 0,
+					home: root,
+					user: "operator",
+					helperPath: () => helper,
+				});
+				const p = resolveServicePaths(
+					join(root, "link", "config"),
+					execPath,
+					"B:/~BUN/root/bound",
+					"win32",
+				);
+				const bin = mgr.render(p, { home: "", path: "" });
+				return mgr.install(bin, { linger: true, replace: false });
+			};
+			return { realBin, linkBin: join(root, "link", "data", "bin"), install };
+		}
+
+		/** Runs `body` with the execPath a copy of Bun at `launch` reports, while that copy stays up. */
+		async function whileRunning(launch: string, body: (execPath: string) => Promise<void>) {
+			const child = Bun.spawn(
+				[launch, "-e", "console.log(process.execPath); setInterval(() => {}, 1000)"],
+				{ stdout: "pipe", stderr: "ignore", env: { ...process.env, BUN_BE_BUN: "1" } },
+			);
+			// Ends a child that never prints, so the read below cannot outlive the test.
+			const watchdog = setTimeout(() => child.kill(), 20_000);
+			try {
+				const { value } = await child.stdout.getReader().read();
+				await body(new TextDecoder().decode(value).trim());
+			} finally {
+				clearTimeout(watchdog);
+				child.kill();
+				await child.exited;
+			}
+		}
+
+		it("does not copy a running binary onto itself through a junction", async () => {
+			const { realBin, linkBin, install } = linkedInstall();
+			copyFileSync(process.execPath, join(realBin, "bound.exe"));
+			writeFileSync(join(realBin, "boundctl.exe"), "ctl");
+			await whileRunning(join(linkBin, "bound.exe"), async (execPath) => {
+				// The premise: Windows reports the resolved path, not the one launched.
+				expect(execPath.toLowerCase()).toBe(join(realBin, "bound.exe").toLowerCase());
+				const installed = await install(execPath);
+				expect(installed.ok, JSON.stringify(installed)).toBe(true);
+				expect(existsSync(join(realBin, "bound.exe.tmp"))).toBe(false);
+				expect(readFileSync(join(realBin, "boundctl.exe"), "utf-8")).toBe("ctl");
+			});
+		}, 30_000);
+
+		it("names the source and removes the staged copies when the target is running", async () => {
+			const { realBin, linkBin, install } = linkedInstall();
+			copyFileSync(process.execPath, join(realBin, "bound.exe"));
+			const source = join(root, "bound.exe");
+			writeFileSync(source, "other build");
+			writeFileSync(join(root, "boundctl.exe"), "other ctl");
+			await whileRunning(join(linkBin, "bound.exe"), async () => {
+				const installed = await install(source);
+				expect(!installed.ok && installed.error).toContain(`source ${source}`);
+				expect(!installed.ok && installed.error).toContain("deleted the newly created service");
+				expect(existsSync(join(realBin, "bound.exe.tmp"))).toBe(false);
+				expect(existsSync(join(realBin, "boundctl.exe.tmp"))).toBe(false);
+			});
+		}, 30_000);
+
+		it("still replaces a different binary with identical contents", async () => {
+			const { realBin, linkBin, install } = linkedInstall();
+			writeFileSync(join(realBin, "bound.exe"), "same bytes");
+			const source = join(root, "bound.exe");
+			writeFileSync(source, "same bytes");
+			expect(sameWin32File(source, join(linkBin, "bound.exe"))).toBe(false);
+			expect(sameWin32File(join(realBin, "bound.exe"), join(linkBin, "bound.exe"))).toBe(true);
+			expect(sameWin32File(join(root, "absent.exe"), source)).toBe(false);
+			writeFileSync(source, "new build");
+			expect((await install(source)).ok).toBe(true);
+			expect(readFileSync(join(realBin, "bound.exe"), "utf-8")).toBe("new build");
+		}, 30_000);
 	},
 );
