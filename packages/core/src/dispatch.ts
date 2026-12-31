@@ -1121,8 +1121,30 @@ export function findClientToolCallByRelayRequest(
 type DispatchRow = { id: string; payload: string; created_at: string; position: number };
 
 /**
+ * In-process sources of live background executions, per database (#1006). A tool whose turn ended
+ * before it stored the placeholder has no row yet, so only the runner that holds it can name it.
+ */
+const liveBackgroundSources = new WeakMap<Database, Set<(threadId: string) => string[]>>();
+
+/**
+ * Let a claim record `list(threadId)` among the background tools a thread has in flight, also
+ * those without a placeholder. Returns the function that removes the source again.
+ */
+export function registerLiveBackgroundExecutions(
+	db: Database,
+	list: (threadId: string) => string[],
+): () => void {
+	const sources = liveBackgroundSources.get(db) ?? new Set();
+	liveBackgroundSources.set(db, sources);
+	sources.add(list);
+	return () => {
+		sources.delete(list);
+	};
+}
+
+/**
  * The thread's client calls, tool results and background tools that are in flight now. A claim
- * runs this under the write lock, so each part is found through a partial index (#966).
+ * runs this under the write lock, so each stored part is found through a partial index (#966).
  */
 function findOlderWork(db: Database, threadId: string): OlderWork {
 	const inState = (state: "pending" | "processing") =>
@@ -1133,9 +1155,13 @@ function findOlderWork(db: Database, threadId: string): OlderWork {
 				   AND json_extract(payload, '$.event_type') IN ('${CLIENT_TOOL_CALL}', '${TOOL_RESULT}')`,
 			)
 			.all(threadId) as Array<{ id: string }>;
+	const background = new Set(listRunningBackgroundExecutions(db, threadId));
+	for (const list of liveBackgroundSources.get(db) ?? []) {
+		for (const id of list(threadId)) background.add(id);
+	}
 	return {
 		rows: [...inState("pending"), ...inState("processing")].map((row) => row.id),
-		background: listRunningBackgroundExecutions(db, threadId),
+		background: [...background],
 	};
 }
 

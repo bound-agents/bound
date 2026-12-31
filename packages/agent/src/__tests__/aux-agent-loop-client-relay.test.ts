@@ -1,7 +1,7 @@
 import Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { EventEmitter } from "node:events";
-import { applySchema, findToolResultByThreadAndCallId } from "@bound/core";
+import { applySchema, findToolResultByThreadAndCallId, hasPending } from "@bound/core";
 import type {
 	LoopToolExecutionBatch,
 	ParsedResponse,
@@ -26,6 +26,17 @@ class RelayProbeLoop extends AuxAgentLoop {
 		this.relayed.push({ callId: toolCall.id, host: sessionHost.site_id });
 		this.sessionWaits.push(sessionWaitMs);
 		return { content: "relayed output", exitCode: 0, durationMs: 0 };
+	}
+	turn(call: { id: string; name: string; input: Record<string, unknown> }) {
+		const frame = { messages: [] } as unknown as BoundPreparedFrame;
+		const batch = {
+			results: [],
+			deferred: [{ toolCall: call }],
+		} as unknown as LoopToolExecutionBatch;
+		return this.afterToolPersistence({} as ParsedResponse, frame, batch).then((decision) => ({
+			decision,
+			frame,
+		}));
 	}
 	run1(call: { id: string; name: string; input: Record<string, unknown> }) {
 		const frame = { messages: [] } as unknown as BoundPreparedFrame;
@@ -128,5 +139,33 @@ describe("aux client tools relay to the parent's session host (#295)", () => {
 		expect(findToolResultByThreadAndCallId(db, "aux", "c1")?.content).toContain(
 			"live satellites: none",
 		);
+	});
+
+	// #1006: the relayed path queues its result wake without the call's row, so a reused call ID
+	// queues none. The aux loop resolves the call inline and never waits for that wake.
+	it("keeps running after a relayed call that reuses an earlier call ID", async () => {
+		addParentSession("msi");
+		const loop = makeLoop();
+		const call = { id: "c1", name: "boundless_read", input: { target: "bound@MSI", path: "x" } };
+
+		const first = await loop.turn(call);
+		const second = await loop.turn(call);
+
+		for (const { decision, frame } of [first, second]) {
+			expect(decision.action).toBe("retry");
+			expect(frame.messages).toEqual([
+				expect.objectContaining({ role: "tool_result", tool_use_id: "c1" }),
+			]);
+		}
+		const rows = db
+			.query("SELECT content FROM messages WHERE thread_id = 'aux' AND tool_name = 'c1'")
+			.all();
+		expect(rows).toEqual([{ content: "relayed output" }, { content: "relayed output" }]);
+		// One wake row for both calls: the second enqueue was the no-op, and nothing waited on it.
+		const wakes = db
+			.query("SELECT claim_state FROM durable_work WHERE idempotency_key = 'tool-result:aux:c1'")
+			.all();
+		expect(wakes).toEqual([{ claim_state: "consumed" }]);
+		expect(hasPending(db, "aux")).toBe(false);
 	});
 });

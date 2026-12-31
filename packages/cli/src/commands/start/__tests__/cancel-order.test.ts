@@ -548,6 +548,38 @@ describe("a cancel and the messages around it (#993)", () => {
 			expect(signals.map((signal) => signal.aborted)).toEqual([true, false]);
 		});
 
+		it("stops a background tool whose turn ended before storing its placeholder (#1006)", async () => {
+			const client = await connect();
+			await send(client, "first");
+			await started(1);
+			const signals: AbortSignal[] = [];
+			const start = async (callId: string) => {
+				const before = signals.length;
+				backgroundTools.start({
+					threadId: THREAD,
+					callId,
+					toolName: "bms_bash",
+					run: (signal) => {
+						signals.push(signal);
+						return new Promise(() => {});
+					},
+				});
+				await until(() => signals.length > before, "the tool started");
+			};
+			// The first turn ends before TOOL_PERSIST stores the placeholder.
+			await start("old");
+			runs[0]?.finish();
+			await quiet();
+			const release = heldCancel(client);
+			await send(client, "sent after");
+			await started(2);
+			// The later turn's own tool has no placeholder yet either.
+			await start("own");
+			expect((await release()).stopped).toEqual(["background_tool"]);
+			expect(signals.map((signal) => signal.aborted)).toEqual([true, false]);
+			expect(runs[1]?.signal.aborted).toBe(false);
+		});
+
 		it("a turn that took both an earlier and a later message goes on with the later one only", async () => {
 			const client = await connect();
 			await send(client, "first");

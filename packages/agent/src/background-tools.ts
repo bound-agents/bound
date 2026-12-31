@@ -22,6 +22,7 @@ import {
 	findBackgroundPlaceholderDeliveryState,
 	findLatestThreadCancelNoticeAt,
 	listUnresolvedBackgroundToolPlaceholders,
+	registerLiveBackgroundExecutions,
 	resolveDeferredToolResult,
 } from "@bound/core";
 import type { DeferredToolResult } from "@bound/loop";
@@ -117,12 +118,17 @@ export class BackgroundToolManager {
 	private readonly retrying = new Set<Promise<void>>();
 	private stopped = false;
 	private detachCancel: (() => void) | null = null;
+	private readonly detachLive: () => void;
 
 	constructor(private readonly deps: BackgroundToolManagerDeps) {
 		this.placeholderWaitMs = deps.placeholderWaitMs ?? DEFAULT_PLACEHOLDER_WAIT_MS;
 		this.placeholderPollMs = deps.placeholderPollMs ?? DEFAULT_PLACEHOLDER_POLL_MS;
 		this.deliveryAttempts = Math.max(1, deps.deliveryAttempts ?? DEFAULT_DELIVERY_ATTEMPTS);
 		this.deliveryRetryMs = deps.deliveryRetryMs ?? DEFAULT_DELIVERY_RETRY_MS;
+		// A claim records these as older work, also before their placeholder is stored (#1006).
+		this.detachLive = registerLiveBackgroundExecutions(deps.db, (threadId) =>
+			this.list(threadId).map((execution) => execution.id),
+		);
 	}
 
 	/**
@@ -257,6 +263,7 @@ export class BackgroundToolManager {
 	 */
 	shutdown(reason = "interrupted: daemon shutting down"): void {
 		this.detachCancel?.();
+		this.detachLive();
 		this.stopped = true;
 		for (const job of [...this.jobs.values()]) {
 			if (job.settled) job.wakeRetry?.();

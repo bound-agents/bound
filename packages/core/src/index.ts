@@ -147,6 +147,7 @@ export {
 	noteCancelBoundary,
 	parkClaimsAwaitingThread,
 	type QueuedText,
+	registerLiveBackgroundExecutions,
 	releaseKeptNotifications,
 	reopenMessagesAwaitingSync,
 	resetProcessingClientToolCalls,
