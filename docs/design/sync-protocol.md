@@ -178,6 +178,8 @@ The rule follows from that:
 3. A host's first backfill pass after the skew begins pulls each skewed row once per hub. On `turns` that is the whole table. Migrate the hub first.
 4. A recovery pass between hosts on different schemas stops with `schema-mismatch` and resumes after both are upgraded.
 
+`turns.session_id` (2026-12-29-antigravity-external-turns.md §4.1) is the first column shipped under this rule. A host without it drops the key on replay and snapshot apply and keeps the rest of the row; a row from such a host stores `session_id` as NULL here.
+
 ---
 
 ## Peer Cursors

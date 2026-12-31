@@ -667,6 +667,11 @@ export interface Turn extends SoftDeletable {
 	 * another model (§5.3); null on a normal turn.
 	 */
 	substituted_from: string | null;
+	/**
+	 * Harness session of an external turn (2026-12-29-antigravity-external-turns.md
+	 * R-ET105); null or absent on native turns and on rows from older hosts.
+	 */
+	session_id?: string | null;
 	host_origin: string | null;
 	modified_at: string | null;
 }

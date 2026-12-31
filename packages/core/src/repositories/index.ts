@@ -36,6 +36,7 @@ export * from "./credentials";
 export * from "./database-health";
 export * from "./durable-work";
 export * from "./effective-model-hint";
+export * from "./external-turns";
 export * from "./files";
 export * from "./host-meta";
 export * from "./hosts";

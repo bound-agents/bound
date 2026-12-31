@@ -512,6 +512,7 @@ export const BOUND_TABLE_COLUMNS = {
 		cost_breakdown: "text?",
 		route_id: "text?",
 		substituted_from: "text?",
+		session_id: "text?",
 	},
 	api_usage: {
 		id: "text",

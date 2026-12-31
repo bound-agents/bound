@@ -193,9 +193,15 @@ export function createNotifyTool(ctx: ToolContext): RegisteredTool {
 						}
 					}
 
+					// An external turn keeps the start time of its open record, which can
+					// predate this notification, and its end shows only in modified_at
+					// (2026-12-29-antigravity-external-turns.md R-ET146). A later open turn
+					// stays the latest, so an earlier error does not end the wait (R-ET150).
+					// A soft delete also bumps modified_at, so deleted external turns are
+					// skipped; native turns match as before.
 					const latestTurn = ctx.db
 						.query(
-							"SELECT status FROM turns WHERE thread_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1",
+							"SELECT status FROM turns WHERE thread_id = ?1 AND (session_id IS NULL OR deleted = 0) AND (created_at >= ?2 OR (session_id IS NOT NULL AND modified_at >= ?2)) ORDER BY CASE WHEN session_id IS NOT NULL THEN modified_at ELSE created_at END DESC LIMIT 1",
 						)
 						.get(thread.id, dispatchTime) as { status: string | null } | null;
 

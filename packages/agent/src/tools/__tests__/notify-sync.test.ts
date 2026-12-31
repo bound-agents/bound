@@ -517,6 +517,64 @@ describe("notify tool (synchronous default)", () => {
 			});
 		});
 
+		describe("external turn ending after the notification", () => {
+			const externalTurn = (status: string, createdAt: string, modifiedAt: string) =>
+				db
+					.prepare(
+						"INSERT INTO turns (id, thread_id, model_id, tokens_in, tokens_out, created_at, modified_at, status, session_id, deleted) VALUES (?, 'target-thread', 'agy', 0, 0, ?, ?, ?, 'sess-1', 0)",
+					)
+					.run(`ext-${status}`, createdAt, modifiedAt, status);
+
+			it("sees an external turn that started earlier and ends as error", async () => {
+				const tool = createNotifyTool(ctx);
+				setupTargetThread("target-thread");
+				const started = new Date(Date.now() - 60_000).toISOString();
+				externalTurn("open", started, started);
+				const executePromise = tool.execute({
+					thread_id: "target-thread",
+					message: "What do you think?",
+					timeout: 5000,
+				});
+				await new Promise((r) => setTimeout(r, 50));
+				db.run("UPDATE turns SET status = 'error', modified_at = ? WHERE id = 'ext-open'", [
+					new Date().toISOString(),
+				]);
+				const result = await executePromise;
+				expect(result.toLowerCase()).toContain("encountered an error");
+			});
+
+			it("ignores an external turn that ended before the notification", async () => {
+				const tool = createNotifyTool(ctx);
+				setupTargetThread("target-thread");
+				const old = new Date(Date.now() - 60_000).toISOString();
+				externalTurn("aborted", old, old);
+				const result = await tool.execute({
+					thread_id: "target-thread",
+					message: "What do you think?",
+					timeout: 150,
+				});
+				expect(result).toContain("timed out");
+			});
+
+			it("ignores an old failed external turn whose soft delete bumps modified_at", async () => {
+				const tool = createNotifyTool(ctx);
+				setupTargetThread("target-thread");
+				const old = new Date(Date.now() - 60_000).toISOString();
+				externalTurn("error", old, old);
+				const executePromise = tool.execute({
+					thread_id: "target-thread",
+					message: "What do you think?",
+					timeout: 300,
+				});
+				await new Promise((r) => setTimeout(r, 50));
+				db.run("UPDATE turns SET deleted = 1, modified_at = ? WHERE id = 'ext-error'", [
+					new Date().toISOString(),
+				]);
+				const result = await executePromise;
+				expect(result).toContain("timed out");
+			});
+		});
+
 		describe("response detection with array of correlation IDs", () => {
 			it("detects response when metadata has introspect_response_id as array", async () => {
 				const tool = createNotifyTool(ctx);

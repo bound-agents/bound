@@ -55,6 +55,8 @@ export interface TurnRecord {
 		source?: string;
 		/** `"delivered"`: the loop observed this turn's `route_id` deliver output (#736). */
 		route_source?: "delivered";
+		/** Usage of an external turn is estimated: a prompt was cancelled or did not resolve (R-ET148). */
+		estimated?: boolean;
 	} | null;
 	/**
 	 * The `RouteId` (`${siteId}:${provider}:${backendId}`) that served this turn.
@@ -144,6 +146,10 @@ export function applyMetricsSchema(db: Database): void {
 		// so a mixed-version peer falls back to ranked selection.
 		["route_id", "TEXT"],
 		["substituted_from", "TEXT"],
+		// Harness session of an external turn, set when its `open` record is
+		// written (2026-12-29-antigravity-external-turns.md R-ET105, §4.1). NULL
+		// for native turns. Ships only on builds with #1068 and #1083 everywhere.
+		["session_id", "TEXT"],
 	] as const) {
 		try {
 			db.run(`ALTER TABLE turns ADD COLUMN ${colName} ${decl}`);
