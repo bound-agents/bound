@@ -148,7 +148,7 @@ Common options:
 
 | Option | Purpose |
 | --- | --- |
-| `--name NAME` | Set the operator or host name |
+| `--name NAME` | Set the operator name: the default web user's ID and display name in `allowlist`. Defaults to `$USER`, then `operator`. Does not set the host name, which Bound reads from the operating system |
 | `--with-sync` | Add a spoke-oriented `sync` section template to `config.js` |
 | `--with-psk` | With `--with-sync` on a spoke, also generate the optional sync pre-shared key `data/host.psk` and print it once for the hub's `psk` section in `config.js` or `config.json` |
 | `--with-mcp` | Add an `mcp` section template to `config.js` |
@@ -159,10 +159,10 @@ Examples:
 
 ```bash
 bound init
-bound init --with-sync --name spoke-1
+bound init --with-sync --name alice
 bound init --ollama
-bound init --bedrock --region us-west-2 --name workstation
-bound init --hub --name hub-node
+bound init --bedrock --region us-west-2 --name alice
+bound init --hub --name alice
 ```
 
 ### `bound start`

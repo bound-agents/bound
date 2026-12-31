@@ -57,14 +57,14 @@ sudo mkdir -p /srv/bound/config /srv/bound/data
 sudo chown -R 1001:1001 /srv/bound/config /srv/bound/data
 ```
 
-Initialize configuration with the container image. Choose the preset that matches this node's role (`--hub` for a relay-only hub, or a model backend preset such as `--bedrock`, `--ollama`, or `--umans`):
+Initialize configuration with the container image. Choose the preset that matches this node's role (`--hub` for a relay-only hub, or a model backend preset such as `--bedrock`, `--ollama`, or `--umans`). Replace `alice` with your operator name; `--name` sets the default web user, not the host name:
 
 ```bash
 docker run --rm --entrypoint bound \
   -v /srv/bound/config:/app/config \
   -v /srv/bound/data:/app/data \
   ghcr.io/bound-agents/bound:latest \
-  init --hub --name bound-node --config-dir /app/config
+  init --hub --name alice --config-dir /app/config
 ```
 
 Edit `/srv/bound/config/config.js` (or `config.json`) to configure `allowlist`, `models`, and any optional sections (`sync`, `keyring`, `mcp`, `platforms`). Standalone per-section files are deprecated; run `boundctl config consolidate --write` to migrate legacy files. For a spoke, add `--with-sync` to `init` and populate the `sync` and `keyring` sections per [Configure a multi-host cluster](/bound/operations/multi-host/).
