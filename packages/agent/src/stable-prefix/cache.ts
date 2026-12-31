@@ -93,16 +93,28 @@ export interface PromptSources {
 	 * title beside a quoted summary goes stale with it.
 	 */
 	titles?: ReadonlyArray<{ threadId: string; title: string }>;
+	/**
+	 * Set when the prompt repeats a memory's text that has no ID to list, so a
+	 * caller cannot tell whether redaction reached it (R-ET106).
+	 */
+	untracked?: boolean;
 }
 
-/** The memories whose text Working Knowledge shows; the rest appear by key only. */
-export function renderedMemories(input: {
-	pinned: ReadonlyArray<{ id?: string; key: string; modifiedAt: string }>;
-	summaries: ReadonlyArray<{ id?: string; key: string; modifiedAt: string }>;
-}): MemoryVersion[] {
-	return [...input.pinned, ...capWorkingKnowledgeSummaries(input.summaries).kept].flatMap(
-		({ id, modifiedAt }) => (id === undefined ? [] : [{ id, modifiedAt }]),
+type RenderableMemory = { id?: string; key: string; modifiedAt: string };
+
+/**
+ * The memories whose text Working Knowledge shows, by ID, with `untracked` set
+ * when one has no ID to list; the rest appear by key only (R-ET106).
+ */
+export function memorySources(input: {
+	pinned: ReadonlyArray<RenderableMemory>;
+	summaries: ReadonlyArray<RenderableMemory>;
+}): Pick<PromptSources, "memories" | "untracked"> {
+	const shown = [...input.pinned, ...capWorkingKnowledgeSummaries(input.summaries).kept];
+	const memories = shown.flatMap(({ id, modifiedAt }) =>
+		id === undefined ? [] : [{ id, modifiedAt }],
 	);
+	return memories.length < shown.length ? { memories, untracked: true } : { memories };
 }
 
 /**
@@ -172,6 +184,8 @@ export interface GetStableSubsectionParams {
 	quotes?: ReadonlyArray<QuotedSummary>;
 	/** TTL override for tests. Defaults to STABLE_SUBSECTION_TTL_MS. */
 	ttlMs?: number;
+	/** Input collector override for tests. Defaults to collectStableVolatileInputs. */
+	collect?: typeof collectStableVolatileInputs;
 	/** Wall-clock override for tests. Defaults to Date.now(). */
 	nowMs?: number;
 }
@@ -228,10 +242,14 @@ export class StableSubsectionCache {
 			};
 		}
 
-		const inputs = collectStableVolatileInputs(params.db, params.budgetPressure, params.siteId);
+		const inputs = (params.collect ?? collectStableVolatileInputs)(
+			params.db,
+			params.budgetPressure,
+			params.siteId,
+		);
 		const lines = composeStableVolatileSubsection(inputs, seed);
 		const inputFingerprint = fingerprintWithStableSeed(hashStableVolatileInputs(inputs), seed);
-		const sources = { summaries: params.quotes ?? [], memories: renderedMemories(inputs) };
+		const sources: PromptSources = { summaries: params.quotes ?? [], ...memorySources(inputs) };
 		this.entries.set(params.threadId, {
 			lines,
 			inputFingerprint,

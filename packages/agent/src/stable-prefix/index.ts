@@ -7,9 +7,9 @@
 
 export {
 	arePromptSourcesCurrent,
+	memorySources,
 	type PromptSources,
 	quoteSummaries,
-	renderedMemories,
 	StableSubsectionCache,
 	sharedStableSubsectionCache,
 } from "./cache";

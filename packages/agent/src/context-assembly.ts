@@ -68,10 +68,10 @@ import {
 	hashStableVolatileInputs,
 	hashSystemPromptString,
 	loadClusterModels,
+	memorySources,
 	type PromptSources,
 	projectStableVolatileInputs,
 	quoteSummaries,
-	renderedMemories,
 	STABLE_PREFIX_DRIFT_VERSION,
 	type StableSubsectionCache,
 } from "./stable-prefix";
@@ -115,7 +115,7 @@ import {
 	wrapVolatileContext,
 } from "./summary-extraction.js";
 import { buildStaticSystemParts } from "./system-parts";
-import { collapseTaskWakeups, isTaskWakeupLLMMessage } from "./task-wakeup";
+import { collapseTaskWakeups, isTaskWakeupLLMMessage, parseTaskWakeup } from "./task-wakeup";
 import { sanitizeToolPairs } from "./tool-pair-sanitize";
 import { collectThreadPinnedSkills } from "./tools/skill-utils";
 import { buildVaryingPrefix } from "./varying-prefix";
@@ -599,6 +599,50 @@ interface AssembledContextParts {
 	historySources: AssembledHistorySource[];
 	/** The varying tail as sent. */
 	varying: LLMMessage["content"];
+	/**
+	 * Index in `history` of the ancient truncation marker, the message that
+	 * carries the summary of older messages, when one was sent. A renderer that
+	 * places the summary on its own takes this message out of `history`.
+	 */
+	summaryIndex?: number;
+	/**
+	 * Summaries and memories whose text the context repeats, in the system
+	 * prompt, history, or tail (R-ET106). `thread:<id>` is a thread's summary or
+	 * title, `memory:<id>` a semantic_memory row. `known: false` when a repeated
+	 * memory has no ID to list; such a context is never resumable.
+	 */
+	repeated: { known: true; keys: string[] } | { known: false };
+}
+
+/** The key `repeated` and the agy session ledger use for a thread's summary or title, or a memory row. */
+export function repeatedSourceKey(kind: "thread" | "memory", id: string): string {
+	return `${kind}:${id}`;
+}
+
+/**
+ * Task types whose wakeup payload copies other stored text without its key: a
+ * heartbeat copies `_heartbeat_instructions` and other threads' titles, a
+ * consolidation copies memory values. Redacting those sources leaves the stored
+ * wakeup row as it was, so a context that shows one cannot list what it repeats.
+ */
+const UNKEYED_WAKEUP_TYPES = new Set(["heartbeat", "consolidation"]);
+
+/** The `repeated` part from the sources the context repeats (R-ET106). */
+function repeatedKeys(
+	threadId: string,
+	ownSummaryShown: boolean,
+	sources: readonly PromptSources[],
+	unkeyedWakeupShown: boolean,
+): AssembledContextParts["repeated"] {
+	if (unkeyedWakeupShown || sources.some((s) => s.untracked)) return { known: false };
+	const keys = new Set<string>();
+	if (ownSummaryShown) keys.add(repeatedSourceKey("thread", threadId));
+	for (const s of sources) {
+		for (const q of s.summaries) keys.add(repeatedSourceKey("thread", q.threadId));
+		for (const m of s.memories) keys.add(repeatedSourceKey("memory", m.id));
+		for (const t of s.titles ?? []) keys.add(repeatedSourceKey("thread", t.threadId));
+	}
+	return { known: true, keys: [...keys].sort() };
 }
 
 function hashStoredRow(row: Message): string {
@@ -618,6 +662,10 @@ function buildAssembledParts(input: {
 	afterPurge: readonly Message[];
 	folded: ReadonlySet<string>;
 	pinned: string | undefined;
+	threadId: string;
+	summaryMarker: LLMMessage | undefined;
+	ownSummaryShown: boolean;
+	sources: readonly PromptSources[];
 }): AssembledContextParts {
 	const history = input.sent.filter((m) => m !== input.tail);
 	const shown = new Set<string>();
@@ -640,6 +688,12 @@ function buildAssembledParts(input: {
 							: "not-shown";
 		return { id: row.id, contentHash: hashStoredRow(row), use };
 	});
+	const unkeyedWakeupShown = input.storedRows.some((row, i) => {
+		const use = historySources[i]?.use;
+		if (use !== "message" && use !== "folded") return false;
+		const type = parseTaskWakeup(row)?.type;
+		return type !== undefined && UNKEYED_WAKEUP_TYPES.has(type);
+	});
 	const identityParts = input.systemParts.slice(0, input.identityPartCount);
 	if (input.suffix) identityParts.push(input.suffix);
 	return {
@@ -658,6 +712,15 @@ function buildAssembledParts(input: {
 		history,
 		historySources,
 		varying: input.tail.content,
+		...(input.summaryMarker && history.includes(input.summaryMarker)
+			? { summaryIndex: history.indexOf(input.summaryMarker) }
+			: {}),
+		repeated: repeatedKeys(
+			input.threadId,
+			input.ownSummaryShown,
+			input.sources,
+			unkeyedWakeupShown,
+		),
 	};
 }
 
@@ -1545,12 +1608,12 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 				: undefined,
 		stableSources: {
 			summaries: quoteSummaries(params.db, stableCrossThreadSummaries),
-			memories: renderedMemories({ pinned: pinned.entries, summaries: summaries.entries }),
+			...memorySources({ pinned: pinned.entries, summaries: summaries.entries }),
 		},
 		varyingSources: {
 			summaries: quoteSummaries(params.db, varyingCrossThreadSummaries),
 			// Only heartbeats show stale children's text in the tail.
-			memories: renderedMemories({
+			...memorySources({
 				pinned: params.taskType === "heartbeat" ? [...staleChildrenMap.values()].flat() : [],
 				summaries: [],
 			}),
@@ -1875,6 +1938,9 @@ function assembleContextInner(
 	// and the errand row whose content the pin repeats.
 	const foldedSourceIds = new Set<string>();
 	let pinnedSourceId: string | undefined;
+	// The ancient marker, and whether it carries this thread's summary (R-ET94).
+	let summaryMarker: LLMMessage | undefined;
+	let ownSummaryShown = false;
 	const messagesFiltered = collapseTaskWakeups(
 		messagesAfterPurge
 			.filter((m) => !DROP_ROLES.has(m.role))
@@ -2335,6 +2401,10 @@ function assembleContextInner(
 						afterPurge: messagesAfterPurge,
 						folded: foldedSourceIds,
 						pinned: pinnedSourceId,
+						threadId: params.threadId,
+						summaryMarker,
+						ownSummaryShown,
+						sources: [promptSources, tailSources],
 					}),
 				}
 			: {};
@@ -2643,7 +2713,11 @@ function assembleContextInner(
 			// digest is a pure function of immutable historical messages and
 			// is also byte-stable between cold-path rebuilds.
 			const truncationMarker: LLMMessage[] = [];
-			if (tieredResult.ancientMarker) truncationMarker.push(tieredResult.ancientMarker);
+			if (tieredResult.ancientMarker) {
+				truncationMarker.push(tieredResult.ancientMarker);
+				summaryMarker = tieredResult.ancientMarker;
+				ownSummaryShown = Boolean(threadRow?.summary);
+			}
 			if (tieredResult.middleDigestMsg) truncationMarker.push(tieredResult.middleDigestMsg);
 			if (errandPin) truncationMarker.push({ role: "developer", content: errandPin.content });
 			// #1090: a stale-anchor fold keeps the latest user messages in full, once:

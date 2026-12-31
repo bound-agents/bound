@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import type { LLMMessage } from "@bound/llm";
 import { countTokens } from "@bound/shared";
+import { repeatedSourceKey } from "../../context-assembly";
 import { decodeSession } from "../decode";
 import {
 	type AgySessionLedger,
@@ -268,7 +269,10 @@ describe("ledger (R-ET106) and resume (R-ET107)", () => {
 			{ id: "p1", contentHash: "hp", use: "purge-record" },
 			{ id: "m4", contentHash: "h4", use: "not-shown" },
 		],
-		repeated: { known: true, keys: ["summary:thread", "memory:k"] },
+		repeated: {
+			known: true,
+			keys: [repeatedSourceKey("thread", "t"), repeatedSourceKey("memory", "k")],
+		},
 		credentialId: "cred-1",
 		fileReadScope: "scope-a",
 		identityHash: "id-1",
@@ -333,7 +337,10 @@ describe("ledger (R-ET106) and resume (R-ET107)", () => {
 		],
 		["message-changed", (s) => ({ ...s, currentHashes: new Map([["m2", "h2"]]) })],
 		["unreflected-purge", (s) => ({ ...s, purges: [...s.purges, { id: "p2", targets: ["m2"] }] })],
-		["repeated-redacted", (s) => ({ ...s, redactedKeys: new Set(["memory:k"]) })],
+		[
+			"repeated-redacted",
+			(s) => ({ ...s, redactedKeys: new Set([repeatedSourceKey("memory", "k")]) }),
+		],
 	];
 	for (const [reason, change] of cases) {
 		test(`does not resume: ${reason}`, () => {
