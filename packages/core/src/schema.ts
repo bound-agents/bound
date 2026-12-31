@@ -6,6 +6,7 @@ import {
 	SYNCED_TABLE_NAMES,
 	validateColumnName,
 } from "./change-log.js";
+import { applyExternalWakeSendsSchema } from "./external-wake-sends";
 import { CANONICAL_RELATIONS } from "./memory-relations";
 import { bucketSqlExpression } from "./row-buckets.js";
 
@@ -720,6 +721,8 @@ export function applyDurableWorkSchema(db: Database): void {
 		WHERE claim_state = 'processing'`);
 	db.run(`CREATE INDEX IF NOT EXISTS idx_durable_work_expiry
 		ON durable_work(expires_at) WHERE expires_at IS NOT NULL`);
+	// The sender's record of each external wake, written with its durable_work row.
+	applyExternalWakeSendsSchema(db);
 }
 
 /**

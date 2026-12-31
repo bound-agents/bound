@@ -186,6 +186,7 @@ export {
 	deadLetterExpiredDurableWork,
 	deadLetterPendingDurableWork,
 	discardUnfinishedTaskFires,
+	EXTERNAL_WAKE_SETTLED_LAST_ERROR,
 	emitDurableWorkWritten,
 	hasConsumedDurableWork,
 	INTAKE_AWAITING_SYNC_LAST_ERROR,
@@ -227,6 +228,20 @@ export {
 	type WorkClaimDiscipline,
 	type WorkRetirementRule,
 } from "./durable-work";
+export {
+	classifyExternalWake,
+	EXTERNAL_WAKE_MIN_VERSION,
+	type ExternalWakeGate,
+	type ExternalWakeOutcome,
+	type ExternalWakeSend,
+	type ExternalWakeSendRow,
+	type ExternalWakeSendState,
+	type ExternalWakeTurnKind,
+	externalWakePathSupported,
+	queueExternalWake,
+	readExternalWakeSend,
+	withdrawExternalWake,
+} from "./external-wake-sends";
 export {
 	type HeartbeatOptions,
 	HOST_HEARTBEAT_INTERVAL,

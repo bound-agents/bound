@@ -12,6 +12,7 @@ import {
 	listClientSessionSiteIdsByThreadId,
 	listUndeliveredPeerDurableWorkByKind,
 	takeUndeliveredDurableWork,
+	withdrawExternalWake,
 	withTx,
 } from "@bound/core";
 import { isExternalNotifyWakeup, RPC_REQUEST_TTL_MS, type TypedEventEmitter } from "@bound/shared";
@@ -303,11 +304,21 @@ export function rerouteStrandedNotifyWakeups(
 		} catch {
 			continue;
 		}
+		// An external wake runs only on its route's host, never here, whatever else it
+		// carries. Its outcome comes from the sender's ledger: a queued wake is pulled
+		// back as known not accepted, a sent one as uncertain. A wake without a ledger
+		// entry is left alone.
+		if (isExternalNotifyWakeup(wire)) {
+			withdrawExternalWake(
+				db,
+				row.id,
+				"rerouted: target host stale",
+				new Date(nowMs).toISOString(),
+			);
+			continue;
+		}
 		// A message wake belongs to the aux's owner alone; it waits there (#970).
 		if (typeof wire.thread_id !== "string" || !wire.payload || wire.message_id) continue;
-		// An external wake runs only on its route's host, never here, whatever else it
-		// carries. Its outcome on the sender is decided elsewhere.
-		if (isExternalNotifyWakeup(wire)) continue;
 		const now = new Date(nowMs).toISOString();
 		if (!takeUndeliveredDurableWork(db, row.id, "rerouted: target host stale", now)) continue;
 		deliverNotificationWakeup(db, eventBus, {

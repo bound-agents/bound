@@ -147,6 +147,17 @@ export const BOUND_TABLE_COLUMNS = {
 		trace_context: "text?",
 		reclassify_count: "integer",
 	},
+	external_wake_sends: {
+		wake_id: "text",
+		thread_id: "text",
+		turn_kind: "text",
+		owner_id: "text?",
+		state: "text",
+		transfer_token: "text?",
+		left_host: "integer",
+		created_at: "text",
+		modified_at: "text",
+	},
 	files: {
 		id: "text",
 		path: "text",

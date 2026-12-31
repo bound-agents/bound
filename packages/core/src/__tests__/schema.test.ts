@@ -78,9 +78,10 @@ describe("Database Schema", () => {
 		expect(tableNames).toContain("sync_recovery_transfer");
 		expect(tableNames).toContain("sync_replay_holes");
 		expect(tableNames).toContain("row_hash_equivalences");
-		expect(tables.length).toBe(50);
+		expect(tableNames).toContain("external_wake_sends");
+		expect(tables.length).toBe(51);
 		const baseTables = tableNames.filter((n) => !n.startsWith("semantic_memory_fts_"));
-		expect(baseTables.length).toBe(45);
+		expect(baseTables.length).toBe(46);
 
 		db.close();
 	});
@@ -324,7 +325,7 @@ describe("Database Schema", () => {
 			.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
 			.all() as Array<{ name: string }>;
 
-		expect(tables.length).toBe(50);
+		expect(tables.length).toBe(51);
 
 		db.close();
 	});

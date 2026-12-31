@@ -496,15 +496,63 @@ export function releaseDurableWorkClaim(
 	);
 }
 
-/** Sender-side handoff begins before network transfer; it remains durable until receiver acknowledgement. */
+/**
+ * Ledger states from which a transfer may (re)begin. `sending` is allowed so a
+ * stale-sweep or reconnect resend still goes out; a settled entry (accepted,
+ * withdrawn, uncertain, refused) is never sent again (Antigravity piece 13, D5).
+ */
+const EXTERNAL_WAKE_SENDABLE = "('queued', 'sending')";
+
+/**
+ * `last_error` of a row dead-lettered because its external wake ledger entry is
+ * settled. No reclassify or reopen path matches it; an operator redrive puts the
+ * row back to `pending`, and the next begin dead-letters it again.
+ */
+export const EXTERNAL_WAKE_SETTLED_LAST_ERROR = "external_wake_settled: not sent again";
+
+/**
+ * Sender-side handoff begins before network transfer; it remains durable until receiver acknowledgement.
+ *
+ * A `notify_wakeup` row with an `external_wake_sends` entry moves that entry to
+ * `sending` under the new token in the same transaction. If the entry is settled,
+ * the row is dead-lettered with {@link EXTERNAL_WAKE_SETTLED_LAST_ERROR} in that
+ * transaction and null is returned, so it is not sent and no drain retries it;
+ * the entry keeps its state. A begin over an entry already in `sending` marks it
+ * `left_host`: the earlier frame was never rolled back, so it may have reached
+ * the next hop.
+ */
 export function beginDurableWorkTransfer(db: Database, id: string): string | null {
 	return instrument("transfer-begin", "unknown", () => {
 		const token = randomUUID();
-		const result = db.run(
-			`UPDATE durable_work SET claim_state = 'transferring', claim_token = ?, claimed_at = ? WHERE id = ? AND claim_state = 'pending'`,
-			[token, new Date().toISOString(), id],
-		);
-		return result.changes === 1 ? token : null;
+		return db.transaction(() => {
+			const now = new Date().toISOString();
+			const begun = db
+				.query<{ kind: string }, [string, string, string]>(
+					`UPDATE durable_work SET claim_state = 'transferring', claim_token = ?, claimed_at = ? WHERE id = ? AND claim_state = 'pending' RETURNING kind`,
+				)
+				.get(token, now, id);
+			if (!begun) return null;
+			if (begun.kind !== "notify_wakeup") return token;
+			const entry = db
+				.query<{ state: string }, [string]>(
+					"SELECT state FROM external_wake_sends WHERE wake_id = ?",
+				)
+				.get(id);
+			if (!entry) return token;
+			const moved = db.run(
+				`UPDATE external_wake_sends SET state = 'sending', transfer_token = ?, modified_at = ?,
+				 left_host = CASE WHEN state = 'sending' THEN 1 ELSE left_host END
+				 WHERE wake_id = ? AND state IN ${EXTERNAL_WAKE_SENDABLE}`,
+				[token, now, id],
+			).changes;
+			if (moved === 1) return token;
+			db.run(
+				`UPDATE durable_work SET claim_state = 'dead_letter', claim_token = NULL, claimed_at = NULL,
+				 last_error = ?, dead_lettered_at = ? WHERE id = ? AND claim_token = ?`,
+				[EXTERNAL_WAKE_SETTLED_LAST_ERROR, now, id, token],
+			);
+			return null;
+		})();
 	});
 }
 
@@ -521,37 +569,62 @@ export function beginDurableWorkTransfer(db: Database, id: string): string | nul
  * safe against a racing ack: a late ack for this exact generation retires the
  * row first, so the rollback then matches nothing and is a no-op. Returns true
  * iff the row was still transferring under `token` and was reverted.
+ *
+ * An external wake's ledger entry returns `sending -> queued` under the same
+ * token in the same transaction, unless an earlier frame may have left
+ * (`left_host`); then it stays `sending` with no token.
  */
 export function rollbackUnsentDurableWorkTransfer(
 	db: Database,
 	id: string,
 	token: string,
 ): boolean {
-	return instrument(
-		"transfer-rollback",
-		"unknown",
-		() =>
-			db.run(
-				"UPDATE durable_work SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL WHERE id = ? AND claim_state = 'transferring' AND claim_token = ?",
-				[id, token],
-			).changes === 1,
+	return instrument("transfer-rollback", "unknown", () =>
+		db.transaction(() => {
+			const reverted =
+				db.run(
+					"UPDATE durable_work SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL WHERE id = ? AND claim_state = 'transferring' AND claim_token = ?",
+					[id, token],
+				).changes === 1;
+			if (reverted) {
+				db.run(
+					`UPDATE external_wake_sends SET transfer_token = NULL, modified_at = ?,
+					 state = CASE WHEN left_host = 0 THEN 'queued' ELSE state END
+					 WHERE wake_id = ? AND state = 'sending' AND transfer_token = ?`,
+					[new Date().toISOString(), id, token],
+				);
+			}
+			return reverted;
+		})(),
 	);
 }
 
-/** Transfer acknowledgement retires only the sender copy; receiver consumption is separate. */
+/**
+ * Transfer acknowledgement retires only the sender copy; receiver consumption is separate.
+ * An external wake's ledger entry moves `sending -> accepted` under the echoed
+ * token in the same transaction. The ack may come from the hub, so `accepted`
+ * means durable on the next hop, not that the route host started the turn.
+ */
 export function acknowledgeDurableWorkTransfer(
 	db: Database,
 	id: string,
 	transferToken: string,
 ): boolean {
-	return instrument(
-		"transfer-ack",
-		"unknown",
-		() =>
-			db.run(
-				"DELETE FROM durable_work WHERE id = ? AND claim_state = 'transferring' AND claim_token = ?",
-				[id, transferToken],
-			).changes === 1,
+	return instrument("transfer-ack", "unknown", () =>
+		db.transaction(() => {
+			const retired =
+				db.run(
+					"DELETE FROM durable_work WHERE id = ? AND claim_state = 'transferring' AND claim_token = ?",
+					[id, transferToken],
+				).changes === 1;
+			if (retired) {
+				db.run(
+					"UPDATE external_wake_sends SET state = 'accepted', modified_at = ? WHERE wake_id = ? AND state = 'sending' AND transfer_token = ?",
+					[new Date().toISOString(), id, transferToken],
+				);
+			}
+			return retired;
+		})(),
 	);
 }
 

@@ -4,9 +4,13 @@ import { randomUUID } from "node:crypto";
 import {
 	applyMetricsSchema,
 	applySchema,
+	beginDurableWorkTransfer,
+	classifyExternalWake,
 	deadLetterExpiredDurableWork,
 	insertDurableWork,
 	publishConnectedPeers,
+	queueExternalWake,
+	readExternalWakeSend,
 	recordTurn,
 } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
@@ -446,6 +450,47 @@ describe("rerouteStrandedNotifyWakeups", () => {
 			expect(
 				db.prepare("SELECT claim_state FROM durable_work WHERE id = 'external-1'").get(),
 			).toEqual({ claim_state: state });
+		},
+	);
+
+	it.each([
+		["queued", false, "withdrawn", "not_accepted"],
+		["sending", true, "uncertain", "uncertain"],
+	] as const)(
+		"takes a stranded %s external wake from the ledger and never delivers it here",
+		(_label, begin, ledgerState, outcome) => {
+			db.run(
+				"INSERT INTO hosts (site_id, host_name, version, modified_at, deleted, work_spool_capable) VALUES ('loop-site', 'loop-site', '0.0.391', ?, 0, 1) ON CONFLICT(site_id) DO UPDATE SET version = excluded.version",
+				[new Date().toISOString()],
+			);
+			expect(
+				queueExternalWake(
+					db,
+					{
+						id: "external-2",
+						target_site_id: "loop-site",
+						kind: "notify_wakeup",
+						payload: JSON.stringify({ thread_id: threadId, route_id: "loop-site:agy:m" }),
+						idempotency_key: "external-2",
+					},
+					{ thread_id: threadId, turn_kind: "message", owner_id: null },
+					{ hubSiteId: null, minVersion: "0.0.391" },
+				),
+			).toBe(true);
+			if (begin) expect(beginDurableWorkTransfer(db, "external-2")).not.toBeNull();
+			const later = Date.now() + 10 * 60_000;
+
+			// Only the native wake from beforeEach is delivered.
+			expect(rerouteStrandedNotifyWakeups(db, eventBus, localSite, undefined, later)).toBe(1);
+			expect(getDispatchRows(db, threadId)).toHaveLength(1);
+			expect(
+				db.prepare("SELECT claim_state FROM durable_work WHERE id = 'external-2'").get(),
+			).toEqual({ claim_state: "dead_letter" });
+			expect(readExternalWakeSend(db, "external-2")?.state).toBe(ledgerState);
+			expect(classifyExternalWake(db, "external-2")).toBe(outcome);
+
+			expect(rerouteStrandedNotifyWakeups(db, eventBus, localSite, undefined, later)).toBe(0);
+			expect(getDispatchRows(db, threadId)).toHaveLength(1);
 		},
 	);
 });
