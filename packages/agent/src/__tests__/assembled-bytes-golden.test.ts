@@ -84,23 +84,29 @@ function assemble(db: Database, extra: Partial<Parameters<typeof assembleContext
 	});
 }
 
+/**
+ * The schema block lists the live columns of every synced table, so it changes
+ * with each migration. It is left out of the hash; everything else is pinned.
+ */
+const SCHEMA_BLOCK = /## Database Schema\n\nSynced tables[^\n]*(?:\n\n### [^\n]+(?:\n- [^\n]+)+)+/g;
+
 function wire(result: { systemPrompt: string; messages: LLMMessage[] }): string {
-	return hashSystemPromptString(
-		JSON.stringify({ system: result.systemPrompt, messages: result.messages }),
-	);
+	expect(result.systemPrompt.match(SCHEMA_BLOCK)?.length).toBe(1);
+	const system = result.systemPrompt.replace(SCHEMA_BLOCK, "## Database Schema");
+	return hashSystemPromptString(JSON.stringify({ system, messages: result.messages }));
 }
 
 describe("assembled bytes stay identical (#1088)", () => {
 	it("plain thread", () => {
 		const db = seed();
 		conversation(db);
-		expect(wire(assemble(db))).toMatchInlineSnapshot(`"f524c4dc769af26f"`);
+		expect(wire(assemble(db))).toMatchInlineSnapshot(`"167ef5cd56e61487"`);
 	});
 
 	it("thread without history", () => {
 		const db = seed();
 		conversation(db);
-		expect(wire(assemble(db, { noHistory: true }))).toMatchInlineSnapshot(`"610179b3e9c69db0"`);
+		expect(wire(assemble(db, { noHistory: true }))).toMatchInlineSnapshot(`"9a9149cff2766214"`);
 	});
 
 	it("thread with a summary of truncated history", () => {
@@ -117,7 +123,7 @@ describe("assembled bytes stay identical (#1088)", () => {
 		conversation(db);
 		const result = assemble(db, { truncationTargetTokens: 14_000 });
 		expect(result.debug.truncated).toBeGreaterThan(0);
-		expect(wire(result)).toMatchInlineSnapshot(`"b1aa50e655433af9"`);
+		expect(wire(result)).toMatchInlineSnapshot(`"a5f72f340b39846e"`);
 	});
 
 	it("thread with a purge", () => {
@@ -132,7 +138,7 @@ describe("assembled bytes stay identical (#1088)", () => {
 		);
 		const result = assemble(db);
 		expect(JSON.stringify(result.messages)).not.toContain("how can I help");
-		expect(wire(result)).toMatchInlineSnapshot(`"16b51b0929f53c8c"`);
+		expect(wire(result)).toMatchInlineSnapshot(`"8f6e28a87a0dd0f0"`);
 	});
 
 	it("thread with an image, with and without vision", () => {
@@ -157,16 +163,16 @@ describe("assembled bytes stay identical (#1088)", () => {
 		};
 		expect(
 			wire(assemble(db, { targetCapabilities: { ...caps, vision: true } })),
-		).toMatchInlineSnapshot(`"692b57c6d033aecd"`);
+		).toMatchInlineSnapshot(`"fdb51988c6c67304"`);
 		expect(
 			wire(assemble(db, { targetCapabilities: { ...caps, vision: false } })),
-		).toMatchInlineSnapshot(`"a8deca002bfa71ce"`);
+		).toMatchInlineSnapshot(`"e17cf38ddd691d37"`);
 	});
 
 	it("thread with a redacted message", () => {
 		const db = seed();
 		conversation(db);
 		expect(redactMessage(db, "m2", SITE).ok).toBe(true);
-		expect(wire(assemble(db))).toMatchInlineSnapshot(`"f3636c055b8a2678"`);
+		expect(wire(assemble(db))).toMatchInlineSnapshot(`"1f107a25633b9445"`);
 	});
 });
