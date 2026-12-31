@@ -66,17 +66,21 @@ export async function runInit(args: InitArgs): Promise<void> {
 	await initDataDirAccess(resolveDataDir(configDir), { configDir });
 
 	const operatorName = args.name || process.env.USER || "operator";
-	// Default preset: Ollama, reached through the OpenAI-compatible driver. Ollama serves an
-	// OpenAI-compatible API at /v1 and ignores the bearer token, but the driver requires a
-	// non-empty api_key, so we write a placeholder. The bare `init` (no preset flag) lands on
-	// these defaults too, so the zero-flag path produces a config that actually starts.
+	// No preset means no local inference: `provider` stays undefined and the models
+	// section is written empty, as it is for --hub.
 	let provider:
-		"openai-compatible" | "bedrock" | "anthropic" | "cerebras" | "zai" | "opencode-go" | "umans" =
-		"openai-compatible";
-	let baseUrl: string | undefined = "http://localhost:11434/v1";
-	let apiKey: string | undefined = "ollama";
+		| "openai-compatible"
+		| "bedrock"
+		| "anthropic"
+		| "cerebras"
+		| "zai"
+		| "opencode-go"
+		| "umans"
+		| undefined;
+	let baseUrl: string | undefined;
+	let apiKey: string | undefined;
 	let region: string | undefined;
-	let model = "llama3";
+	let model: string | undefined;
 	// umans is config-light + self-configuring: the namespace entry carries only
 	// provider + id + api_key + default; the full model lineup (ids, context
 	// windows, pricing) is fetched at runtime. We take a dedicated
@@ -89,7 +93,9 @@ export async function runInit(args: InitArgs): Promise<void> {
 		// proxies LLM calls to spokes that have inference backends configured.
 		// No provider/model selection needed.
 	} else if (args.ollama) {
-		// Ollama preset - same as the default; kept explicit so `--ollama` stays documented.
+		// Ollama preset, reached through the OpenAI-compatible driver. Ollama serves an
+		// OpenAI-compatible API at /v1 and ignores the bearer token, but the driver
+		// requires a non-empty api_key, so we write a placeholder.
 		provider = "openai-compatible";
 		baseUrl = "http://localhost:11434/v1";
 		apiKey = "ollama";
@@ -99,14 +105,13 @@ export async function runInit(args: InitArgs): Promise<void> {
 		provider = "bedrock";
 		region = args.region || "us-east-1";
 		model = "anthropic.claude-3-5-sonnet-20241022-v2:0";
-		apiKey = undefined; // override the default Ollama placeholder - Bedrock auths via AWS SigV4
+		// No api_key: Bedrock auths via AWS SigV4.
 	} else if (args.anthropic) {
 		// Anthropic direct preset (issue #176). Talks to the Anthropic API
 		// directly via the @ai-sdk/anthropic driver - no AWS account or Bedrock
 		// setup required, just an API key. base_url is left unset so the driver
 		// uses the default Anthropic endpoint.
 		provider = "anthropic";
-		baseUrl = undefined;
 		model = "claude-sonnet-4-5";
 		apiKey = process.env.ANTHROPIC_API_KEY;
 
@@ -171,8 +176,8 @@ export async function runInit(args: InitArgs): Promise<void> {
 
 	// `models` section
 	let modelBackendsConfig: { backends: unknown[]; default: string };
-	if (args.hub) {
-		// Hub-only: no inference backends. Inference is relayed to spokes.
+	if (provider === undefined) {
+		// --hub or no preset: no local backends. Inference runs on other cluster hosts.
 		modelBackendsConfig = { backends: [], default: "" };
 	} else if (isUmans) {
 		// Config-light umans namespace. NO model/context_window/base_url/
@@ -227,7 +232,11 @@ export async function runInit(args: InitArgs): Promise<void> {
 
 	const sectionNote = [
 		"allowlist",
-		args.hub ? "models (empty — hub relays inference to spokes)" : "models",
+		args.hub
+			? "models (empty — hub relays inference to spokes)"
+			: provider === undefined
+				? "models (empty — no local inference)"
+				: "models",
 		...(args.withSync ? ["sync (template)"] : []),
 		...(args.withMcp ? ["mcp (template)"] : []),
 	].join(", ");
@@ -248,6 +257,26 @@ Next steps:
   4. Run: bound start
   5. On each spoke: set sync.hub to this host's URL and add this hub to its keyring section
 `);
+	} else if (provider === undefined) {
+		const clusterStep = args.withSync
+			? "Set sync.hub in config.js to the hub's URL and add the hub to the keyring section"
+			: "To use models on other hosts instead, add sync and keyring sections that join a cluster";
+		console.log(`
+Config initialized successfully!
+
+Created:
+  - ${configDir}/config.js (sections: ${sectionNote})
+
+Operator: ${operatorName}
+Local inference: none
+
+Next steps:
+  1. To run models from this host, add a backend to the models section of config.js,
+     or rerun init with a preset such as --ollama or --bedrock plus --force (replaces config.js)
+  2. ${clusterStep}
+  3. Run: bound start
+  4. Open http://localhost:3001 in your browser
+`);
 	} else {
 		console.log(`
 Config initialized successfully!
@@ -262,7 +291,7 @@ ${isUmans ? "Model: (self-configuring — lineup fetched at runtime)" : `Model: 
 Next steps:
   1. Review config.js
   2. Run: bound start
-  3. Open http://localhost:3000 in your browser
+  3. Open http://localhost:3001 in your browser
 `);
 	}
 

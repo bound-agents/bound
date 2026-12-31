@@ -286,7 +286,7 @@ namespace BoundInstaller {
         Write-Host 'Use this config directory for bound init, start, and service install:'
         # Quote for PowerShell, including paths with apostrophes or dollar signs.
         $ConfigArg = "'" + $ConfigDir.Replace("'", "''") + "'"
-        Write-Host "  bound init --ollama --config-dir $ConfigArg"
+        Write-Host "  bound init --ollama --config-dir $ConfigArg  # or another preset; omit it for no local inference"
         Write-Host "  bound start --config-dir $ConfigArg"
         Write-Host "  bound service install --config-dir $ConfigArg  # optional; run as Administrator"
     }

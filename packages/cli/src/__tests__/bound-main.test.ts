@@ -101,6 +101,14 @@ describe("bound main()", () => {
 			expect(existsSync(join(configDir, "config.js"))).toBe(true);
 		});
 
+		it("writes no backends for a bare init", async () => {
+			const configDir = join(dir, "bare");
+			expect(await main(["init", "--config-dir", configDir], captureIO().io)).toBe(0);
+			const src = await Bun.file(join(configDir, "config.js")).text();
+			const config = JSON.parse(src.replace(/^export default /, "").replace(/;\n?$/, ""));
+			expect(config.models).toEqual({ backends: [], default: "" });
+		});
+
 		it("returns 1 when init fails (bad region with no preset)", async () => {
 			const { io, errors } = captureIO();
 			// --bedrock without --region is an actionable init failure.

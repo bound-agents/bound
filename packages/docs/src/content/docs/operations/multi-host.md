@@ -48,6 +48,9 @@ template:
 bound init --ollama --with-sync --name spoke-1
 ```
 
+This example runs Ollama on the spoke. For a spoke that only uses models on other hosts, omit the
+preset: `bound init --with-sync --name spoke-1`.
+
 Replace the generated placeholder in the spoke's `sync` section of `config/config.js` (or
 `config/config.json`) with the full URL that this spoke can use to reach the hub. For example:
 

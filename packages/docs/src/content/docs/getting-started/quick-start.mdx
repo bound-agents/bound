@@ -73,7 +73,8 @@ Choose a provider to configure. For API-key and other providers, run `bound init
 from [`bound init`](/bound/operations/cli/#bound-init) or edit the `models` section of
 `config/config.js` using the
 [configuration reference](/bound/reference/configuration/#model_backendsjs--model_backendsjson). Each provider's setup is described in
-[Model providers](/bound/getting-started/model-providers/).
+[Model providers](/bound/getting-started/model-providers/). Without a preset, `bound init`
+configures no local inference.
 
 <Tabs>
 <TabItem label="ChatGPT">
@@ -81,7 +82,7 @@ from [`bound init`](/bound/operations/cli/#bound-init) or edit the `models` sect
 Initialize the directory and sign in with a ChatGPT account that includes Codex access:
 
 ```bash
-bound init --hub
+bound init
 bound login --chatgpt
 ```
 
@@ -102,7 +103,7 @@ After the browser sign-in completes, replace the `models` section of `config/con
 Initialize the directory and sign in with a GitHub account that has Copilot access:
 
 ```bash
-bound init --hub
+bound init
 bound login --copilot
 ```
 

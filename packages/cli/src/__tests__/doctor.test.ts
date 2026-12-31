@@ -192,6 +192,8 @@ describe("bound doctor", () => {
 		expect(byId(report, "config.allowlist")?.status).toBe("fail");
 		expect(byId(report, "config.model_backends")?.status).toBe("pass");
 		expect(byId(report, "models.backends")?.status).toBe("warn");
+		// An empty backend list is also what a bare `bound init` writes, so it doesn't imply a hub.
+		expect(byId(report, "models.backends")?.summary).not.toContain("hub-only");
 		expect(byId(report, "database.file")?.status).toBe("warn");
 	});
 

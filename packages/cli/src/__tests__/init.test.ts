@@ -306,6 +306,62 @@ describe("bound init", () => {
 		expect(mb.default).toBe("");
 		expect(banner.join("\n")).toContain("Hub initialized successfully!");
 	});
+
+	it("configures no local inference when no preset is given", async () => {
+		const banner: string[] = [];
+		logSpy.mockImplementation((msg?: unknown) => {
+			banner.push(String(msg ?? ""));
+		});
+		await runInit({ name: "solo", configDir: tempDir });
+		const config = readUnified(tempDir);
+		expect(config.models).toEqual({ backends: [], default: "" });
+		expect(config.allowlist.default_web_user).toBe("solo");
+		expect(config.sync).toBeUndefined();
+
+		const out = banner.join("\n");
+		expect(out).toContain("Local inference: none");
+		expect(out).toContain("models section");
+		expect(out).toContain("--force");
+		expect(out).toContain("http://localhost:3001");
+		// Nothing may claim a provider was configured, and this node is not a hub.
+		expect(out).not.toContain("Provider:");
+		expect(out).not.toContain("llama3");
+		expect(out).not.toContain("Hub initialized");
+	});
+
+	it("configures a spoke without local inference for --with-sync and no preset", async () => {
+		const banner: string[] = [];
+		logSpy.mockImplementation((msg?: unknown) => {
+			banner.push(String(msg ?? ""));
+		});
+		await runInit({ withSync: true, configDir: tempDir });
+		const config = readUnified(tempDir);
+		expect(config.models).toEqual({ backends: [], default: "" });
+		expect(config.sync).toEqual({ hub: "primary-host" });
+
+		const out = banner.join("\n");
+		expect(out).toContain("Local inference: none");
+		expect(out).toContain("sync.hub");
+		expect(out).toContain("keyring");
+		expect(out).not.toContain("Provider:");
+		expect(out).not.toContain("Hub initialized");
+	});
+
+	it("writes a preset-free config the unified loader accepts", async () => {
+		await runInit({ withSync: true, configDir: tempDir });
+		const { collectConfigWarnings, loadRequiredConfigs } = await import("@bound/core");
+		const { allowlistSchema, modelBackendsSchema } = await import("@bound/shared");
+		const result = await loadRequiredConfigs(tempDir, allowlistSchema, modelBackendsSchema);
+		expect(result.ok).toBe(true);
+		expect(await collectConfigWarnings(tempDir)).toEqual([]);
+	});
+
+	it("leaves an existing config untouched when rerun without a preset", async () => {
+		await runInit({ ollama: true, configDir: tempDir });
+		const before = readFileSync(join(tempDir, "config.js"), "utf-8");
+		await runInit({ configDir: tempDir });
+		expect(readFileSync(join(tempDir, "config.js"), "utf-8")).toBe(before);
+	});
 });
 
 describe("bound init sync PSK policy (#427)", () => {
@@ -349,6 +405,13 @@ describe("bound init sync PSK policy (#427)", () => {
 		expect(out).toContain("psk.peers.<this host's site_id> in the hub's config.{js,json}");
 		expect(out).not.toContain("psk.json");
 		expect(out.split(value).length - 1).toBe(1);
+	});
+
+	it("generates host.psk for a spoke without a backend preset", async () => {
+		await runInit({ withSync: true, withPsk: true, configDir });
+		expect(existsSync(join(root, "data", "host.psk"))).toBe(true);
+		expect(lines.join("\n")).toContain("PSK policy: enabled");
+		expect(readUnified(configDir).models).toEqual({ backends: [], default: "" });
 	});
 
 	it("rejects --with-psk without --with-sync or on a hub", async () => {

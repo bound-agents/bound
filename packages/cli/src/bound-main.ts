@@ -42,7 +42,7 @@ USAGE:
   bound <command> --help           Show the flags for one command
 
 COMMANDS:
-  init        Initialize config files (bound init --ollama)
+  init        Initialize config files (add a preset such as --ollama for local inference)
   login       Sign in to a provider or resolve an MCP OAuth challenge
   start       Start the Bound orchestrator
   supervise   Run the daemon under the restart supervisor (used by service units)
@@ -53,6 +53,7 @@ COMMANDS:
   --licenses  Print the licence notices of the third-party programs this binary embeds
 
 OPTIONS:
+  bound init                       Initialize with no local inference
   bound init --ollama              Initialize with Ollama preset
   bound init --bedrock --region <region>  Initialize with AWS Bedrock
   bound init --cerebras            Initialize with Cerebras Cloud preset
@@ -61,10 +62,10 @@ OPTIONS:
   bound init --umans               Initialize with umans.ai preset (self-configuring; needs UMANS_API_KEY)
   bound init --hub                 Initialize as relay hub (no local inference; proxies to spokes)
   bound init --name <name>         Set operator name
-  bound init --with-sync           Also create sync.json template
+  bound init --with-sync           Also add a spoke sync section to config.js
   bound init --with-sync --with-psk
                                    Also generate data/host.psk (spoke; optional sync pre-shared key)
-  bound init --with-mcp            Also create mcp.json template
+  bound init --with-mcp            Also add an mcp section to config.js
   bound init --force               Overwrite existing config
 
   bound login --chatgpt            Sign in with ChatGPT (OAuth) for the chatgpt-oauth provider
@@ -129,7 +130,7 @@ type InitFlags = Required<Omit<InitArgs, "anthropic" | "region" | "name">> &
 	Pick<InitArgs, "region" | "name">;
 
 const initCommand = buildCommand({
-	docs: { brief: "Initialize config files" },
+	docs: { brief: "Initialize config files; without a preset, no local inference is configured" },
 	parameters: {
 		flags: {
 			hub: booleanFlag("Initialize as relay hub (no local inference; proxies to spokes)"),
@@ -141,9 +142,9 @@ const initCommand = buildCommand({
 			umans: booleanFlag("Initialize with umans.ai preset (needs UMANS_API_KEY)"),
 			region: stringFlag("AWS region for --bedrock", "region"),
 			name: stringFlag("Operator name", "name"),
-			withSync: booleanFlag("Also create sync.json template"),
+			withSync: booleanFlag("Also add a spoke sync section to config.js"),
 			withPsk: booleanFlag("With --with-sync on a spoke: also generate data/host.psk"),
-			withMcp: booleanFlag("Also create mcp.json template"),
+			withMcp: booleanFlag("Also add an mcp section to config.js"),
 			force: booleanFlag("Overwrite existing config"),
 			configDir: configDirFlag,
 		},

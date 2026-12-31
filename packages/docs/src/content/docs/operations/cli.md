@@ -124,13 +124,15 @@ enforces it.
 
 ### `bound init`
 
-Create a configuration directory from one backend preset:
+Create a configuration directory:
 
 ```text
-bound init (--ollama | --bedrock --region REGION | --cerebras | --zai | --opencode-go | --umans | --hub) [OPTIONS]
+bound init [--ollama | --bedrock [--region REGION] | --cerebras | --zai | --opencode-go | --umans | --hub] [OPTIONS]
 ```
 
-Choose exactly one backend preset flag.
+Without a preset flag, `bound init` configures no local inference: it writes
+`models: { backends: [], default: "" }`. The host can use models on other hosts in its cluster,
+or you can add a backend to the `models` section later. Pass at most one preset flag.
 
 | Preset flag | Purpose |
 | --- | --- |
@@ -140,7 +142,7 @@ Choose exactly one backend preset flag.
 | `--zai` | z.AI using `ZAI_API_KEY` |
 | `--opencode-go` | OpenCode Go |
 | `--umans` | Self-configuring umans.ai backend using `UMANS_API_KEY` |
-| `--hub` | Relay hub with no local inference backend |
+| `--hub` | Relay hub with no local inference backend; prints hub setup steps |
 
 Common options:
 
@@ -156,6 +158,8 @@ Common options:
 Examples:
 
 ```bash
+bound init
+bound init --with-sync --name spoke-1
 bound init --ollama
 bound init --bedrock --region us-west-2 --name workstation
 bound init --hub --name hub-node

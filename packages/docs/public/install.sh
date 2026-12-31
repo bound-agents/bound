@@ -285,5 +285,5 @@ fi
 echo ""
 echo "Next steps:"
 echo "  mkdir bound && cd bound"
-echo "  bound init --ollama    # or: bound init --hub && bound login --chatgpt"
+echo "  bound init --ollama    # or: bound init && bound login --chatgpt"
 echo "  bound start"

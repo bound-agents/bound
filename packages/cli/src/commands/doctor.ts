@@ -761,7 +761,7 @@ async function checkModels(state: DoctorState): Promise<void> {
 			"models",
 			"models.backends",
 			"warn",
-			"no local backends (hub-only node relays all inference)",
+			"no local backends; add one to the models section, or use models on other cluster hosts",
 		);
 	}
 
