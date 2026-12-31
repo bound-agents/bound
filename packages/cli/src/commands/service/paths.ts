@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { posix, win32 } from "node:path";
 import { compareSemver, isDevVersion } from "@bound/shared";
 
@@ -131,6 +132,31 @@ export function serviceBinDir(dataDir: string): string {
 /** `<serviceBinDir>\<name>.exe`, e.g. the `bound.exe` the SCM service runs. */
 export function serviceBinary(dataDir: string, name: string): string {
 	return joinFor(serviceBinDir(dataDir), `${name}.exe`);
+}
+
+/**
+ * True when two Windows paths name one file. Windows reports `process.execPath`
+ * with junctions resolved, so a binary launched as `C:\bound\data\bin\bound.exe`
+ * can report another spelling of the same file. Paths that differ as text are
+ * compared by volume and file id, plus size and modification time because ReFS
+ * does not guarantee unique 64-bit ids. A missing file, or a filesystem without
+ * file ids, never matches that way.
+ */
+export function sameWin32File(a: string, b: string): boolean {
+	if (win32.normalize(a).toLowerCase() === win32.normalize(b).toLowerCase()) return true;
+	try {
+		const left = statSync(a, { bigint: true });
+		const right = statSync(b, { bigint: true });
+		return (
+			left.ino !== 0n &&
+			left.ino === right.ino &&
+			left.dev === right.dev &&
+			left.size === right.size &&
+			left.mtimeNs === right.mtimeNs
+		);
+	} catch {
+		return false;
+	}
 }
 
 /** Control file the Windows SCM shim writes to ask `bound supervise` to stop. */

@@ -22,7 +22,7 @@ import {
 	type ServiceManager,
 	type ServiceStatus,
 } from "./manager.js";
-import { type ServicePaths, serviceBinary, serviceBinDir } from "./paths.js";
+import { type ServicePaths, sameWin32File, serviceBinary, serviceBinDir } from "./paths.js";
 
 const SERVICE_NAME = "Bound";
 const SERVICE_DISPLAY_NAME = "Bound Agent Daemon";
@@ -81,26 +81,35 @@ export interface WindowsScmContext extends ManagerContext {
 /**
  * Copies every binary to `<to>.tmp` first and renames them into place only
  * once all copies succeeded, so a failed copy leaves the installed files as
- * they were.
+ * they were. A failed rename removes the copies not yet in place and names the
+ * source, which the rename error itself does not show.
  */
 function installBinariesAtomically(copies: readonly BinaryCopy[]): void {
-	const staged: BinaryCopy[] = [];
+	const staged: (BinaryCopy & { tmp: string })[] = [];
+	const discard = () => {
+		for (const { tmp } of staged) rmSync(tmp, { force: true });
+	};
 	try {
 		for (const copy of copies) {
 			const tmp = `${copy.to}.tmp`;
 			rmSync(tmp, { force: true });
+			staged.push({ ...copy, tmp });
 			copyFileSync(copy.from, tmp);
-			staged.push({ from: tmp, to: copy.to });
 		}
 	} catch (error) {
-		for (const tmp of staged) rmSync(tmp.from, { force: true });
+		discard();
 		throw error;
 	}
-	for (const tmp of staged) renameSync(tmp.from, tmp.to);
-}
-
-function samePath(a: string, b: string): boolean {
-	return win32.normalize(a).toLowerCase() === win32.normalize(b).toLowerCase();
+	for (const { from, to, tmp } of staged) {
+		try {
+			renameSync(tmp, to);
+		} catch (error) {
+			discard();
+			throw new Error(
+				`${errorText(error)} (source ${from}; if a process is running ${to}, stop it and retry)`,
+			);
+		}
+	}
 }
 
 /** Poll cadence for `sc queryex` after a stop or delete. */
@@ -499,7 +508,7 @@ export function createWindowsScmManager(
 			// The service is stopped (or not yet started), so its copies are not mapped.
 			// Re-running install from the service copy itself copies nothing onto itself.
 			const copies = manager.binaryCopies.filter(
-				(copy, index) => (index === 0 || exists(copy.from)) && !samePath(copy.from, copy.to),
+				(copy, index) => (index === 0 || exists(copy.from)) && !sameWin32File(copy.from, copy.to),
 			);
 			try {
 				if (copies.length > 0) installBinaries(copies);

@@ -32,6 +32,7 @@ import {
 	isCompiledBinary,
 	resolveServicePaths,
 	type ServicePaths,
+	sameWin32File,
 } from "./paths.js";
 import { missingConfigs, runServicePreflight, type ServicePreflightArgs } from "./preflight.js";
 import { readSupervisorState } from "./supervisor-state.js";
@@ -93,10 +94,14 @@ async function runningBinaryVersion(): Promise<BinaryVersion> {
 	};
 }
 
-function sameBinary(a: string, b: string, platform: NodeJS.Platform): boolean {
+function samePath(a: string, b: string, platform: NodeJS.Platform): boolean {
 	return platform === "win32"
 		? win32.normalize(a).toLowerCase() === win32.normalize(b).toLowerCase()
 		: posix.normalize(a) === posix.normalize(b);
+}
+
+function sameBinary(a: string, b: string, platform: NodeJS.Platform): boolean {
+	return platform === "win32" ? sameWin32File(a, b) : samePath(a, b, platform);
 }
 
 /**
@@ -231,7 +236,7 @@ export async function runServiceInstall(
 		const ours =
 			sameBinary(installed.execPath, paths.execPath, deps.platform) ||
 			(managed !== undefined && sameBinary(installed.execPath, managed, deps.platform));
-		if (!ours || !sameBinary(installed.configDir, paths.configDir, deps.platform)) {
+		if (!ours || !samePath(installed.configDir, paths.configDir, deps.platform)) {
 			deps.io.error(
 				`${mgr.unitPath} already runs ${installed.execPath} with --config-dir ${installed.configDir}; pass --force to replace it`,
 			);
