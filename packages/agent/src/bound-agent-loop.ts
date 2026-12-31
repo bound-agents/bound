@@ -52,20 +52,12 @@ import {
 	type ParsedToolCall,
 	type PreparedLoopFrame,
 	scaledSilenceTimeout,
-	shouldRetryRelayCall,
 	startLoopWait,
 	type ToolExecutionResult,
 	type ToolResultErrorKind,
 	traceLoopWait,
 } from "@bound/loop";
-import type { McpAppBinding } from "@bound/sandbox";
-import type {
-	ClientToolPayload,
-	ContextDebugInfo,
-	EventMap,
-	McpCallRecord,
-	RelayConfig,
-} from "@bound/shared";
+import type { ClientToolPayload, ContextDebugInfo, EventMap, RelayConfig } from "@bound/shared";
 import {
 	appendToolDuration,
 	capToolResultContent,
@@ -108,6 +100,8 @@ import {
 	resolveToolAnnotations,
 	serializeAssistantText,
 } from "./agent-loop-utils";
+import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
+import { clientToolWaitMs } from "./client-tool-wait";
 import { applyActualUsageToContextDebug } from "./context-assembly";
 import { findThreadWorkspaceRefString, resolveClientSessionHost } from "./delegation";
 import {
@@ -165,21 +159,6 @@ import {
 	relayHostRouteKey,
 	servedRelayRouteKey,
 } from "./relay-stream$";
-import { createRelayWait$, RELAY_TOOL_WAIT_TIMEOUT_MS, type RelayWaitResult } from "./relay-wait$";
-import { clientToolTargetRef, routeClientToolCall } from "./satellite-routing";
-import { logSlowStep } from "./slow-step";
-import { arePromptSourcesCurrent, type PromptSources } from "./stable-prefix";
-import { createSummaryFailoverBackend } from "./summary-failover";
-
-/** Settle reason for a `loop.relay_wait` span. */
-function relayWaitOutcome(result: RelayWaitResult): LoopWaitOutcome {
-	if (result === RELAY_WAIT_CANCELLED || result.content.startsWith("Cancelled:")) return "aborted";
-	if (result.content.startsWith("Timeout:")) return "timeout";
-	return "resolved";
-}
-
-import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
-import { clientToolWaitMs } from "./client-tool-wait";
 import { resolveRequestFallback } from "./resolve-request-fallback";
 import {
 	describeChainReset,
@@ -190,6 +169,10 @@ import { parseModelHint } from "./routing-preferences";
 import { projectLiveToolResult } from "./row-projection";
 import { observableToAsyncIterable } from "./rx-async-iterable";
 import { fromAbortSignal, fromEventBus, pollUntil$ } from "./rx-utils";
+import { clientToolTargetRef, routeClientToolCall } from "./satellite-routing";
+import { logSlowStep } from "./slow-step";
+import { arePromptSourcesCurrent, type PromptSources } from "./stable-prefix";
+import { createSummaryFailoverBackend } from "./summary-failover";
 import { hostOperatorUserId } from "./task-ownership";
 import {
 	resolveThinkToolChoice,
@@ -198,11 +181,7 @@ import {
 	THINK_TOOL_FORCE_AFTER,
 } from "./think-tool-force";
 import { threadReader } from "./thread-identity";
-import {
-	RELAY_WAIT_CANCELLED,
-	ToolCallDispatcher,
-	type ToolDispatchResult,
-} from "./tool-call-dispatcher";
+import { ToolCallDispatcher, type ToolDispatchResult } from "./tool-call-dispatcher";
 import {
 	buildOffloadMessage,
 	offloadToolResultPath,
@@ -3495,12 +3474,6 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				continue;
 			}
 			this.toolCallsMade++;
-			let resultContent = "";
-			let exitCode = 0;
-			let mcpAppBinding: McpAppBinding | undefined;
-			let mcpCallRecords: McpCallRecord[] | undefined;
-			let deferredPlaceholder = false;
-			let toolMetadata: Record<string, unknown> | undefined;
 			let toolStartTime = performance.now();
 			let precommitMs = 0;
 
@@ -3516,133 +3489,62 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				continue;
 			}
 
-			try {
-				// #559: no blind heartbeat timer here. The inactivity watchdog is
-				// fed by real progress — Yard lifecycle events and nested aux turns
-				// report through ToolContext.onActivity, relay retries and client
-				// results report below. A tool that reports nothing is bounded by
-				// that watchdog: when it aborts the loop, the dispatch is released
-				// here even if the tool ignores the signal, so the thread lock
-				// never stays held forever.
-				const MAX_RELAY_RETRIES = 1;
-				let retryAttempt = 0;
-				const precommitOutcome = precommitted ? await precommitted : undefined;
-				if (precommitOutcome?.status === "failed") throw precommitOutcome.error;
-				const early =
-					precommitOutcome?.status === "executed"
-						? (precommitOutcome.value as TimedPrecommit)
-						: undefined;
-				if (early) {
-					precommitMs = early.durationMs;
-					// The start-to-result time already includes any wait for this dispatch.
-					toolStartTime = performance.now();
-				}
-				let dispatchResult =
-					early?.dispatch ??
-					(await this.raceToolAgainstAbort(
+			// #559: no blind heartbeat timer here. The inactivity watchdog is
+			// fed by real progress — Yard lifecycle events and nested aux turns
+			// report through ToolContext.onActivity, relay retries and client
+			// results report below. A tool that reports nothing is bounded by
+			// that watchdog: when it aborts the loop, the dispatch is released
+			// here even if the tool ignores the signal, so the thread lock
+			// never stays held forever.
+			const resolution = await this.toolDispatcher.resolve(toolCall, {
+				start: async () => {
+					const precommitOutcome = precommitted ? await precommitted : undefined;
+					if (precommitOutcome?.status === "failed") throw precommitOutcome.error;
+					const early =
+						precommitOutcome?.status === "executed"
+							? (precommitOutcome.value as TimedPrecommit)
+							: undefined;
+					if (early) {
+						precommitMs = early.durationMs;
+						// The start-to-result time already includes any wait for this dispatch.
+						toolStartTime = performance.now();
+					}
+					return (
+						early?.dispatch ??
+						(await this.raceToolAgainstAbort(
+							this.executeToolCall(toolCall, context.active()),
+							toolCall.name,
+						))
+					);
+				},
+				redispatch: () =>
+					this.raceToolAgainstAbort(
 						this.executeToolCall(toolCall, context.active()),
 						toolCall.name,
-					));
-				for (;;) {
-					if ("outboxEntryId" in dispatchResult) {
-						const relayRequest = dispatchResult;
-						// A retry re-dispatches; keep the latest attempt's record so one
-						// shell command counts its MCP calls once (#682).
-						mcpCallRecords = (relayRequest as { mcpCalls?: McpCallRecord[] }).mcpCalls;
-						const previousRelayState = this.enterPhaseOverlay("RELAY_WAIT");
-						let waitResult: RelayWaitResult;
-						try {
-							waitResult = await traceLoopWait(
-								"loop.relay_wait",
-								RELAY_TOOL_WAIT_TIMEOUT_MS,
-								() =>
-									firstValueFrom(
-										createRelayWait$(
-											{
-												db: this.ctx.db,
-												eventBus: this.ctx.eventBus,
-												siteId: this.ctx.siteId,
-												logger: this.ctx.logger,
-												topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
-											},
-											{
-												outboxEntryId: relayRequest.outboxEntryId,
-												toolName: relayRequest.toolName,
-												toolInput: toolCall.input,
-												eligibleHosts: relayRequest.eligibleHosts,
-												currentHostIndex: relayRequest.currentHostIndex,
-												currentTurnId: this.currentTurnId,
-												threadId: this.config.threadId,
-											},
-											this.aborted$,
-										),
-										{ defaultValue: RELAY_WAIT_CANCELLED },
-									),
-								relayWaitOutcome,
-								{
-									attributes: {
-										"tool.name": toolCall.name,
-										"tool.call_id": toolCall.id,
-										"relay.retry": retryAttempt,
-										"relay.eligible_hosts":
-											relayRequest.eligibleHosts.length - relayRequest.currentHostIndex,
-									},
-									isAborted: () => this.aborted,
-								},
-							);
-						} finally {
-							this.restorePhase(previousRelayState);
-						}
-						if (
-							shouldRetryRelayCall({
-								waitResult,
-								attempt: retryAttempt,
-								maxAttempts: MAX_RELAY_RETRIES,
-								aborted: this.aborted,
-								annotations: dispatchResult.annotations,
-							})
-						) {
-							retryAttempt++;
-							await new Promise((resolve) => setTimeout(resolve, 2000 * retryAttempt));
-							this.config.onActivity?.();
-							dispatchResult = await this.raceToolAgainstAbort(
-								this.executeToolCall(toolCall, context.active()),
-								toolCall.name,
-							);
-							continue;
-						}
-						resultContent = waitResult.content;
-						break;
+					),
+				aborted$: () => this.aborted$,
+				isAborted: () => this.aborted,
+				duringRelayWait: async (wait) => {
+					const previousRelayState = this.enterPhaseOverlay("RELAY_WAIT");
+					try {
+						return await wait();
+					} finally {
+						this.restorePhase(previousRelayState);
 					}
-					if (isClientToolCallRequest(dispatchResult)) {
-						deferred.push({ toolCall, value: dispatchResult });
-						resultContent = "";
-						exitCode = 0;
-						break;
-					}
-					if (isDeferredToolResult(dispatchResult)) {
-						resultContent =
-							dispatchResult.description ??
-							`[Background: tool "${toolCall.name}" deferred \u2014 result will arrive when complete.]`;
-						exitCode = 0;
-						deferredPlaceholder = true;
-						// Metadata stamped on the PLACEHOLDER row survives resolution:
-						// resolveDeferredToolResult drops only the `background` marker
-						// and preserves sibling keys (e.g. aux_thread).
-						toolMetadata = dispatchResult.metadata;
-						break;
-					}
-					resultContent = dispatchResult.content;
-					exitCode = dispatchResult.exitCode;
-					mcpAppBinding = dispatchResult.mcpApp;
-					mcpCallRecords = dispatchResult.mcpCalls;
-					toolMetadata = dispatchResult.metadata;
-					break;
-				}
-			} catch (error) {
-				resultContent = `Error: ${formatError(error)}`;
-				exitCode = 1;
+				},
+			});
+			if (resolution.kind === "client") {
+				deferred.push({ toolCall, value: resolution.request });
+				continue;
 			}
+			const {
+				content: resultContent,
+				exitCode,
+				mcpApp: mcpAppBinding,
+				mcpCalls: mcpCallRecords,
+				metadata: toolMetadata,
+				deferred: deferredPlaceholder,
+			} = resolution;
 
 			if (deferred.some((pending) => pending.toolCall.id === toolCall.id)) {
 				continue;

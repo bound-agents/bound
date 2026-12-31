@@ -5,21 +5,27 @@
  */
 import type { AppContext } from "@bound/core";
 import { findThreadOwnerId } from "@bound/core";
-import type { ParsedToolCall } from "@bound/loop";
+import type { LoopWaitOutcome, ParsedToolCall } from "@bound/loop";
+import { shouldRetryRelayCall, traceLoopWait } from "@bound/loop";
 import type { McpAppBinding } from "@bound/sandbox";
 import type { McpCallRecord } from "@bound/shared";
-import { appendToolDuration, capToolResultContent, describeRetiredShellTool } from "@bound/shared";
+import {
+	appendToolDuration,
+	capToolResultContent,
+	describeRetiredShellTool,
+	formatError,
+} from "@bound/shared";
 import { createShellOutputBuffer } from "@bound/shared/shell-output";
 import type { Context } from "@opentelemetry/api";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
-import { firstValueFrom } from "rxjs";
+import { firstValueFrom, type Observable } from "rxjs";
 import { buildCommandOutput, liftMediaCommandOutput } from "./agent-loop-utils";
 import type { BashLike } from "./bound-agent-loop";
 import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
 import { isRelayRequest, type RelayToolCallRequest } from "./mcp-bridge";
 import { recordAgentOperationalMetric, recordAgentToolDuration } from "./operational-metrics";
 import { resolveTopologyRole } from "./relay-router";
-import { createRelayWait$, type RelayWaitResult } from "./relay-wait$";
+import { createRelayWait$, RELAY_TOOL_WAIT_TIMEOUT_MS, type RelayWaitResult } from "./relay-wait$";
 import { fromAbortSignal } from "./rx-utils";
 import { persistImageBlocksAsFileRefs } from "./tool-result-images";
 import {
@@ -29,13 +35,20 @@ import {
 } from "./tool-result-offload";
 import { suggestCorrectTool } from "./tools/tool-suggestion";
 import type { AgentLoopConfig, ClientToolCallRequest, DeferredToolResult } from "./types";
-import { isDeferredToolResult, isToolResultWithMetadata } from "./types";
+import { isClientToolCallRequest, isDeferredToolResult, isToolResultWithMetadata } from "./types";
 
 /** What the tool relay wait yields when the loop is cancelled before a response. */
-export const RELAY_WAIT_CANCELLED: RelayWaitResult = {
+const RELAY_WAIT_CANCELLED: RelayWaitResult = {
 	content: "Cancelled: relay request was cancelled by user",
 	retriable: false,
 };
+
+/** Settle reason for a `loop.relay_wait` span. */
+function relayWaitOutcome(result: RelayWaitResult): LoopWaitOutcome {
+	if (result === RELAY_WAIT_CANCELLED || result.content.startsWith("Cancelled:")) return "aborted";
+	if (result.content.startsWith("Timeout:")) return "timeout";
+	return "resolved";
+}
 
 /** Same tracer name as the loop's, so tool spans keep their instrumentation scope. */
 function getTracer() {
@@ -71,6 +84,35 @@ export type ToolDispatchResult =
 	| RelayToolCallRequest
 	| ClientToolCallRequest
 	| DeferredToolResult;
+
+/**
+ * One call's outcome after relay waits: a client request the caller must wait
+ * on itself, or the result to store (a deferred placeholder sets `deferred`).
+ */
+export type ToolResolution =
+	| { kind: "client"; request: ClientToolCallRequest }
+	| {
+			kind: "result";
+			content: string;
+			exitCode: number;
+			mcpApp?: McpAppBinding;
+			mcpCalls?: McpCallRecord[];
+			metadata?: Record<string, unknown>;
+			deferred: boolean;
+	  };
+
+/** What the caller supplies to {@link ToolCallDispatcher.resolve}; each is read when used. */
+export interface ToolResolveOptions {
+	/** The first dispatch (or an early-dispatched result); a throw becomes an `Error:` result. */
+	start(): Promise<ToolDispatchResult>;
+	/** A fresh dispatch for the relay retry. */
+	redispatch(): Promise<ToolDispatchResult>;
+	/** Emits when the caller is cancelled; ends the relay wait. */
+	aborted$(): Observable<unknown>;
+	isAborted(): boolean;
+	/** Runs the relay wait; the loop enters its RELAY_WAIT phase around it. */
+	duringRelayWait<T>(wait: () => Promise<T>): Promise<T>;
+}
 
 /**
  * The state a dispatch reads. Each is a function so every access sees the
@@ -304,6 +346,123 @@ export class ToolCallDispatcher {
 		);
 		const content = waitResult.content;
 		return { content, exitCode: content.startsWith("Error:") ? 1 : 0 };
+	}
+
+	/**
+	 * Take one call from dispatch to the result to store: wait on a relay request
+	 * (retrying once when the policy allows), map a deferred placeholder, and turn
+	 * a throw into an `Error:` result. A client request is handed back unwaited.
+	 */
+	async resolve(toolCall: ParsedToolCall, opts: ToolResolveOptions): Promise<ToolResolution> {
+		let resultContent = "";
+		let exitCode = 0;
+		let mcpAppBinding: McpAppBinding | undefined;
+		let mcpCallRecords: McpCallRecord[] | undefined;
+		let deferredPlaceholder = false;
+		let toolMetadata: Record<string, unknown> | undefined;
+		try {
+			const MAX_RELAY_RETRIES = 1;
+			let retryAttempt = 0;
+			let dispatchResult = await opts.start();
+			for (;;) {
+				if ("outboxEntryId" in dispatchResult) {
+					const relayRequest = dispatchResult;
+					// A retry re-dispatches; keep the latest attempt's record so one
+					// shell command counts its MCP calls once (#682).
+					mcpCallRecords = (relayRequest as { mcpCalls?: McpCallRecord[] }).mcpCalls;
+					const waitResult: RelayWaitResult = await opts.duringRelayWait(() =>
+						traceLoopWait(
+							"loop.relay_wait",
+							RELAY_TOOL_WAIT_TIMEOUT_MS,
+							() =>
+								firstValueFrom(
+									createRelayWait$(
+										{
+											db: this.ctx.db,
+											eventBus: this.ctx.eventBus,
+											siteId: this.ctx.siteId,
+											logger: this.ctx.logger,
+											topologyRole: resolveTopologyRole(this.ctx.optionalConfig),
+										},
+										{
+											outboxEntryId: relayRequest.outboxEntryId,
+											toolName: relayRequest.toolName,
+											toolInput: toolCall.input,
+											eligibleHosts: relayRequest.eligibleHosts,
+											currentHostIndex: relayRequest.currentHostIndex,
+											currentTurnId: this.currentTurnId,
+											threadId: this.config.threadId,
+										},
+										opts.aborted$(),
+									),
+									{ defaultValue: RELAY_WAIT_CANCELLED },
+								),
+							relayWaitOutcome,
+							{
+								attributes: {
+									"tool.name": toolCall.name,
+									"tool.call_id": toolCall.id,
+									"relay.retry": retryAttempt,
+									"relay.eligible_hosts":
+										relayRequest.eligibleHosts.length - relayRequest.currentHostIndex,
+								},
+								isAborted: () => opts.isAborted(),
+							},
+						),
+					);
+					if (
+						shouldRetryRelayCall({
+							waitResult,
+							attempt: retryAttempt,
+							maxAttempts: MAX_RELAY_RETRIES,
+							aborted: opts.isAborted(),
+							annotations: dispatchResult.annotations,
+						})
+					) {
+						retryAttempt++;
+						await new Promise((resolve) => setTimeout(resolve, 2000 * retryAttempt));
+						this.config.onActivity?.();
+						dispatchResult = await opts.redispatch();
+						continue;
+					}
+					resultContent = waitResult.content;
+					break;
+				}
+				if (isClientToolCallRequest(dispatchResult)) {
+					return { kind: "client", request: dispatchResult };
+				}
+				if (isDeferredToolResult(dispatchResult)) {
+					resultContent =
+						dispatchResult.description ??
+						`[Background: tool "${toolCall.name}" deferred \u2014 result will arrive when complete.]`;
+					exitCode = 0;
+					deferredPlaceholder = true;
+					// Metadata stamped on the PLACEHOLDER row survives resolution:
+					// resolveDeferredToolResult drops only the `background` marker
+					// and preserves sibling keys (e.g. aux_thread).
+					toolMetadata = dispatchResult.metadata;
+					break;
+				}
+				resultContent = dispatchResult.content;
+				exitCode = dispatchResult.exitCode;
+				mcpAppBinding = dispatchResult.mcpApp;
+				mcpCallRecords = dispatchResult.mcpCalls;
+				toolMetadata = dispatchResult.metadata;
+				break;
+			}
+		} catch (error) {
+			resultContent = `Error: ${formatError(error)}`;
+			exitCode = 1;
+		}
+		return {
+			kind: "result",
+			content: resultContent,
+			exitCode,
+			mcpApp: mcpAppBinding,
+			mcpCalls: mcpCallRecords,
+			metadata: toolMetadata,
+			deferred: deferredPlaceholder,
+		};
 	}
 
 	/**
