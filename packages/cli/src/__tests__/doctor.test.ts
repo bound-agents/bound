@@ -423,6 +423,27 @@ describe("bound doctor", () => {
 		expect(JSON.stringify(report)).not.toContain("not-a-valid-psk");
 	});
 
+	it("warns when the spoke's hub entry has no url, and passes once it matches", async () => {
+		writeBaseConfigs();
+		writeConfig("sync.json", { hub: "https://hub.example" });
+		writeConfig("keyring.json", {
+			hosts: { hub: { public_keys: { "ml-dsa-87": "QUJDRA==" } } },
+		});
+		const report = await collectDoctorReport({ configDir, json: true }, deps());
+		expect(byId(report, "sync.keyring")?.status).toBe("pass");
+		expect(byId(report, "sync.hub_keyring")?.status).toBe("warn");
+
+		writeConfig("keyring.json", {
+			hosts: {
+				inbound: { public_keys: { "ml-dsa-87": "QUJDRA==" } },
+				hub: { url: "https://hub.example", public_keys: { "ml-dsa-87": "QUJDRA==" } },
+			},
+		});
+		const fixed = await collectDoctorReport({ configDir, json: true }, deps());
+		expect(byId(fixed, "sync.keyring")?.status).toBe("pass");
+		expect(byId(fixed, "sync.hub_keyring")).toBeUndefined();
+	});
+
 	it("never prints hub psk.json key material", async () => {
 		writeBaseConfigs();
 		writeConfig("sync.json", {});
