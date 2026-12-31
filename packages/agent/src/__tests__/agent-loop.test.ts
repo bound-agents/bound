@@ -1320,6 +1320,117 @@ describe("MainAgentLoop", () => {
 		expect(advisories.length).toBe(1);
 	});
 
+	it("#1079: an expired request signature is re-sent freshly signed, with no refresh and no re-login advisory", async () => {
+		const { LLMError } = await import("@bound/llm");
+		let chatCalls = 0;
+		let refreshCalls = 0;
+		const backend: LLMBackend = {
+			async *chat() {
+				chatCalls++;
+				if (chatCalls === 1) {
+					throw new LLMError(
+						"bedrock request failed: Signature expired: 20261228T051757Z is now earlier than 20261228T052325Z (20261228T052825Z - 5 min.)",
+						"bedrock",
+						403,
+					);
+				}
+				yield { type: "text" as const, content: "after re-sign" };
+				yield {
+					type: "done" as const,
+					usage: {
+						input_tokens: 10,
+						output_tokens: 5,
+						cache_write_tokens: null,
+						cache_read_tokens: null,
+						estimated: false,
+					},
+				};
+			},
+			capabilities: () => ({
+				streaming: true,
+				tool_use: true,
+				system_prompt: true,
+				prompt_caching: false,
+				vision: false,
+				max_context: 8000,
+			}),
+			async refreshAuth() {
+				refreshCalls++;
+				return true;
+			},
+		};
+		const router = new ModelRouter(new Map([["claude-opus", backend]]), "claude-opus");
+		const agentLoop = new MainAgentLoop(makeCtx(), createMockSandbox(), router, {
+			threadId,
+			userId: "test-user",
+		});
+		const result = await agentLoop.run();
+
+		expect(result.error).toBeUndefined();
+		expect(chatCalls).toBe(2); // a second, freshly signed request
+		expect(refreshCalls).toBe(0); // the credential was never in question
+		expect(router.getRouteHealthState("claude-opus").status).toBe("healthy");
+		const advisories = db
+			.query("SELECT type FROM advisories WHERE thread_id = ? AND deleted = 0")
+			.all(threadId) as Array<{ type: string }>;
+		expect(advisories.find((a) => a.type === "route_auth_expired")).toBeUndefined();
+	});
+
+	it("#1079: a signature-age error that keeps failing backs the route off briefly and points to the clock", async () => {
+		const { mapError } = await import("../../../llm/src/bridge/errors");
+		let chatCalls = 0;
+		let refreshCalls = 0;
+		const backend: LLMBackend = {
+			// biome-ignore lint/correctness/useYield: throws before first yield
+			async *chat() {
+				chatCalls++;
+				throw mapError(
+					Object.assign(
+						new Error(
+							"Signature not yet current: 20261228T053825Z is still later than 20261228T053325Z (20261228T052825Z + 5 min.)",
+						),
+						{ statusCode: 403 },
+					),
+					"bedrock",
+				);
+			},
+			capabilities: () => ({
+				streaming: true,
+				tool_use: true,
+				system_prompt: true,
+				prompt_caching: false,
+				vision: false,
+				max_context: 8000,
+			}),
+			async refreshAuth() {
+				refreshCalls++;
+				return true;
+			},
+		};
+		const router = new ModelRouter(new Map([["claude-opus", backend]]), "claude-opus");
+		const agentLoop = new MainAgentLoop(makeCtx(), createMockSandbox(), router, {
+			threadId,
+			userId: "test-user",
+		});
+		const result = await agentLoop.run();
+
+		expect(chatCalls).toBeGreaterThan(1); // retried with fresh signatures, bounded
+		expect(chatCalls).toBeLessThan(10);
+		expect(refreshCalls).toBe(0);
+		const state = router.getRouteHealthState("claude-opus");
+		expect(state.status).toBe("backoff");
+		if (state.status === "backoff") {
+			expect(state.last_error_kind).toBe("transport");
+			expect(state.consecutive_failures).toBe(1);
+		}
+		const advisories = db
+			.query("SELECT type FROM advisories WHERE thread_id = ? AND deleted = 0")
+			.all(threadId) as Array<{ type: string }>;
+		expect(advisories.find((a) => a.type === "route_auth_expired")).toBeUndefined();
+		expect(String(result.error ?? "")).toMatch(/clock/i);
+		expect(String(result.error ?? "")).not.toMatch(/login/i);
+	});
+
 	it("R-RT13: a sustained driver-bug 400 raises a single advisory while the route keeps recovering", async () => {
 		const { LLMError } = await import("@bound/llm");
 		const backend: LLMBackend = {

@@ -5,6 +5,7 @@
 import { formatError } from "@bound/shared";
 import { classifyGeminiInteractions400, LLMRefusalError } from "../model-declined";
 import { modelRouteUnavailableGuidance } from "../model-route-unavailable";
+import { isSignatureAgeText, SIGNATURE_AGE_GUIDANCE } from "../signature-age";
 import { LLMError } from "../types";
 import {
 	asRecord,
@@ -314,7 +315,14 @@ function mapReadableError(err: unknown, provider: string): LLMError {
 			? `${provider} request failed: ${baseMessage} — ${detail}`
 			: `${provider} request failed: ${baseMessage}`;
 	// Account-scoped model rejection (#681): name the cause and where to look.
-	const guidance = modelRouteUnavailableGuidance(detailedMessage);
+	const guidance =
+		modelRouteUnavailableGuidance(detailedMessage) ??
+		// A signature-age rejection (#1079) is about the clock, not the credential.
+		((reportedStatus === undefined || reportedStatus === 401 || reportedStatus === 403) &&
+		!wordingIgnored &&
+		isSignatureAgeText(detailedMessage)
+			? SIGNATURE_AGE_GUIDANCE
+			: undefined);
 	const guidedMessage = guidance ? `${detailedMessage} (${guidance})` : detailedMessage;
 	// Name a cap or an oversized prompt the provider reported only through its
 	// code, so readers of the message do not take it for something else.

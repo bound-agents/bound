@@ -25,6 +25,7 @@ import {
 	isModelOutputChunk,
 	isModelRouteUnavailableError,
 	isRouteFault,
+	isSignatureAgeError,
 	isUnsendableRequest,
 	LLMError,
 	LLMRefusalError,
@@ -1529,12 +1530,16 @@ const RESPONSES_RETRY_BASE_MS = 1000;
 /** The longest stated wait to sit out while the caller's request stays open (#994). */
 const RESPONSES_MAX_RETRY_WAIT_MS = 30_000;
 
-/** A rejected credential, unless the provider says the account lacks the model (#651). */
+/**
+ * A rejected credential, unless the provider says the account lacks the model (#651)
+ * or that the request signature's time was off (#1079), which a resend re-signs.
+ */
 function isAuthFailure(err: unknown): boolean {
 	return (
 		err instanceof LLMError &&
 		(err.statusCode === 401 || err.statusCode === 403) &&
-		!isModelRouteUnavailableError(err)
+		!isModelRouteUnavailableError(err) &&
+		!isSignatureAgeError(err)
 	);
 }
 
@@ -1606,7 +1611,7 @@ async function* withTransientRetry(
 			if (outputYielded) throw err;
 			if (attempt >= opts.maxRetries) throw err;
 			const llmErr = err instanceof LLMError ? err : null;
-			if (!isTransientStatus(llmErr?.statusCode)) throw err;
+			if (!isTransientStatus(llmErr?.statusCode) && !isSignatureAgeError(err)) throw err;
 			if (opts.signal?.aborted || !opts.mayRetry()) throw err;
 			const stated = llmErr?.retryAfterMs;
 			const isTooLong = stated !== undefined && stated > RESPONSES_MAX_RETRY_WAIT_MS;

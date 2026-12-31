@@ -75,6 +75,7 @@ export {
 } from "./refusal-capture";
 export { isRouteFault, isUnsendableRequest, namesRetentionMode } from "./route-fault";
 export type { RouteRequest } from "./route-request";
+export { isSignatureAgeError, SIGNATURE_AGE_GUIDANCE } from "./signature-age";
 export { type OAuthTokenStoreProvider, resolveTokenStorePath } from "./token-store-path";
 export type {
 	BackendCapabilities,

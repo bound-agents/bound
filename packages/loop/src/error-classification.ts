@@ -1,6 +1,7 @@
 import {
 	isContextLengthText,
 	isModelRouteUnavailableError,
+	isSignatureAgeError,
 	isUsageCapText,
 	isUsageLimitText,
 	LLMError,
@@ -140,6 +141,9 @@ export function isTransientLLMError(error: unknown): boolean {
 
 	// If we have a status code, use it as the primary signal.
 	// 4xx errors (except 429 rate-limit) are client errors — not transient.
+	// A signature the provider judged too old or too new (#1079) is cured by
+	// re-signing: each attempt signs afresh, so resend at once.
+	if (isSignatureAgeError(error)) return true;
 	if (error instanceof LLMError && error.statusCode !== undefined) {
 		if (error.statusCode === 429) return false; // handled separately by rate-limit logic
 		if (error.statusCode >= 400 && error.statusCode < 500) return false;
@@ -234,7 +238,10 @@ export function isRateLimitStatus(
  *   402 is a payment/credit cap, which backs off like a rate limit rather than a
  *   generic server fault.
  * - `auth`       — 401 / 403. The loop attempts a token refresh before backing
- *   off and only advises the operator when refresh fails (R-RT13).
+ *   off and only advises the operator when refresh fails (R-RT13). A 401/403
+ *   whose message reports the request signature expired or not yet current
+ *   (#1079) is `transport` instead: the credential is valid, the signing time
+ *   was off, and a freshly signed resend is the cure.
  * - `payload_too_large` — 413 (or, with no status, a "request entity too large" /
  *   "payload too large" message), or a prompt past the model's context window
  *   ("prompt is too long", "context_length_exceeded"; #748). REQUEST-scoped, like
@@ -327,6 +334,7 @@ export function classifyRouteError(error: unknown): RouteErrorClassification {
 	const hasReset = error instanceof LLMError && Number.isFinite(error.resetsAt);
 	if (isRateLimitStatus(statusCode, message, hasReset)) return "rate_limit";
 	if (isModelRouteUnavailableError(error)) return "model_unavailable";
+	if (isSignatureAgeError(error)) return "transport";
 	if (statusCode === 401 || statusCode === 403) return "auth";
 	if (isPayloadTooLargeError(error) || isContextLengthExceededError(error)) {
 		return "payload_too_large";
