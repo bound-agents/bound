@@ -97,12 +97,15 @@ function toByteString(piece: string): string {
 function bytePairCount(piece: string, ranks: Map<string, number>): number {
 	const n = piece.length;
 	if (n === 1) return 1;
+	const ids0 = getByteIds(ranks);
 	// Part k spans [k, next[k]); next[k] === n marks the last part.
 	const next = new Int32Array(n);
 	const prev = new Int32Array(n);
+	const ids = new Int32Array(n);
 	for (let i = 0; i < n; i++) {
 		next[i] = i + 1;
 		prev[i] = i - 1;
+		ids[i] = ids0[piece.charCodeAt(i)] as number;
 	}
 	const alive = new Uint8Array(n).fill(1);
 	// rank[k]: rank of part k merged with its successor.
@@ -152,12 +155,13 @@ function bytePairCount(piece: string, ranks: Map<string, number>): number {
 		const j = next[k] as number;
 		const r =
 			j < n
-				? (ranks.get(piece.slice(k, next[j] as number)) ?? Number.POSITIVE_INFINITY)
+				? pairRank(piece, k, next[j] as number, ids[k] as number, ids[j] as number, ranks)
 				: Number.POSITIVE_INFINITY;
 		rank[k] = r;
 		if (r !== Number.POSITIVE_INFINITY) push(r, k);
 	};
 	for (let k = 0; k < n - 1; k++) rerank(k);
+	let parts = n;
 	while (heapRank.length > 0) {
 		const r = heapRank[0] as number;
 		const k = heapStart[0] as number;
@@ -169,16 +173,134 @@ function bytePairCount(piece: string, ranks: Map<string, number>): number {
 		const after = next[j] as number;
 		next[k] = after;
 		if (after < n) prev[after] = k;
+		// A rank is the merged token's id.
+		ids[k] = r;
+		parts--;
 		rerank(k);
 		const p = prev[k] as number;
 		if (p >= 0) rerank(p);
 	}
-	// js-tiktoken drops parts without a rank (`.filter(x => x != null)`).
-	let count = 0;
-	for (let k = 0; k < n; k = next[k] as number) {
-		if (ranks.has(piece.slice(k, next[k] as number))) count++;
+	// Every part is a single byte or a merged token, so each has a rank and
+	// js-tiktoken's `.filter(x => x != null)` drops nothing.
+	return parts;
+}
+
+/**
+ * Rank of the token formed by joining adjacent parts with token ids `a` and `b`
+ * (the bytes `piece[start, end)`), or +Infinity when the join is not a token.
+ *
+ * A token id fixes its bytes, so the pair `(a, b)` determines the answer. Cold
+ * assembly of a long thread runs the merge on hundreds of thousands of distinct
+ * pieces (#677); keying the lookup on two integers instead of a freshly sliced
+ * and hashed substring is where that time went.
+ */
+function pairRank(
+	piece: string,
+	start: number,
+	end: number,
+	a: number,
+	b: number,
+	ranks: Map<string, number>,
+): number {
+	const key = a * PAIR_KEY_STRIDE + b;
+	const cached = pairRankCache.get(key);
+	if (cached !== undefined) return cached;
+	const r = ranks.get(piece.slice(start, end)) ?? Number.POSITIVE_INFINITY;
+	if (pairRankCache.size >= PAIR_CACHE_MAX) pairRankCache.clear();
+	pairRankCache.set(key, r);
+	return r;
+}
+
+/** Exceeds every cl100k token id, so `a * stride + b` is unique per pair. */
+const PAIR_KEY_STRIDE = 1 << 17;
+const PAIR_CACHE_MAX = 1_000_000;
+const pairRankCache = new Map<number, number>();
+let byteIds: Int32Array | null = null;
+
+/** Token id of each single byte; cl100k has a token for all 256. */
+function getByteIds(ranks: Map<string, number>): Int32Array {
+	if (byteIds) return byteIds;
+	const ids = new Int32Array(256);
+	for (let b = 0; b < 256; b++) {
+		const id = ranks.get(String.fromCharCode(b));
+		if (id === undefined) throw new Error(`cl100k has no token for byte ${b}`);
+		ids[b] = id;
 	}
-	return count;
+	byteIds = ids;
+	return ids;
+}
+
+/**
+ * Byte length at or below which a piece is merged by {@link smallBytePairCount}.
+ * Most first-seen pieces are short words, identifiers and digit runs; the heap
+ * path's per-call typed-array and closure allocations dominated their cost.
+ */
+const SMALL_PIECE_MAX = 32;
+const smallStarts = new Int32Array(SMALL_PIECE_MAX + 1);
+const smallIds = new Int32Array(SMALL_PIECE_MAX);
+const smallPairRanks = new Float64Array(SMALL_PIECE_MAX);
+
+/**
+ * Same greedy merge as {@link bytePairCount} (lowest rank first, lowest index on
+ * ties) for short pieces: a linear min-scan over reused module buffers.
+ * Quadratic, so length-capped.
+ */
+function smallBytePairCount(piece: string, ranks: Map<string, number>): number {
+	const n = piece.length;
+	if (n === 1) return 1;
+	const ids0 = getByteIds(ranks);
+	const starts = smallStarts;
+	const ids = smallIds;
+	const pairRanks = smallPairRanks;
+	for (let i = 0; i < n; i++) {
+		starts[i] = i;
+		ids[i] = ids0[piece.charCodeAt(i)] as number;
+	}
+	starts[n] = n;
+	for (let i = 0; i < n - 1; i++) {
+		pairRanks[i] = pairRank(piece, i, i + 2, ids[i] as number, ids[i + 1] as number, ranks);
+	}
+	// Part i spans [starts[i], starts[i + 1]); pair i joins parts i and i + 1.
+	let parts = n;
+	while (parts > 1) {
+		let best = Number.POSITIVE_INFINITY;
+		let at = -1;
+		for (let i = 0; i < parts - 1; i++) {
+			const r = pairRanks[i] as number;
+			if (r < best) {
+				best = r;
+				at = i;
+			}
+		}
+		if (at < 0) break;
+		// A rank is the merged token's id.
+		ids[at] = best;
+		for (let i = at + 1; i < parts - 1; i++) ids[i] = ids[i + 1] as number;
+		for (let i = at + 1; i < parts; i++) starts[i] = starts[i + 1] as number;
+		for (let i = at; i < parts - 2; i++) pairRanks[i] = pairRanks[i + 1] as number;
+		parts--;
+		if (at < parts - 1) {
+			pairRanks[at] = pairRank(
+				piece,
+				starts[at] as number,
+				starts[at + 2] as number,
+				ids[at] as number,
+				ids[at + 1] as number,
+				ranks,
+			);
+		}
+		if (at > 0) {
+			pairRanks[at - 1] = pairRank(
+				piece,
+				starts[at - 1] as number,
+				starts[at + 1] as number,
+				ids[at - 1] as number,
+				ids[at] as number,
+				ranks,
+			);
+		}
+	}
+	return parts;
 }
 
 const PIECE_CACHE_MAX = 200_000;
@@ -187,13 +309,20 @@ const pieceCache = new Map<string, number>();
 function fastEncodeLength(text: string): number {
 	const ranks = getByteRanks();
 	if (!pieceRegex) pieceRegex = new RegExp(cl100k_base.pat_str, "ug");
-	const re = pieceRegex;
-	re.lastIndex = 0;
+	// `match` with the global flag returns every piece in one native call; it is
+	// markedly cheaper than an `exec` loop over megabytes of history (#677).
+	const pieces = text.match(pieceRegex);
+	if (pieces === null) return 0;
 	let total = 0;
-	for (let m = re.exec(text); m !== null; m = re.exec(text)) {
-		const piece = m[0];
-		if (piece.length === 0) {
-			re.lastIndex++;
+	for (let i = 0; i < pieces.length; i++) {
+		const piece = pieces[i] as string;
+		if (piece.length === 0) continue;
+		// Most pieces are ASCII and a token on their own: one rank lookup settles
+		// them without touching the piece cache (#677). The ASCII check matters:
+		// rank keys are byte strings, so a U+0080-U+00FF char would alias a byte.
+		const ascii = isAscii(piece);
+		if (ascii && ranks.has(piece)) {
+			total++;
 			continue;
 		}
 		const cached = pieceCache.get(piece);
@@ -201,8 +330,12 @@ function fastEncodeLength(text: string): number {
 			total += cached;
 			continue;
 		}
-		const bytes = toByteString(piece);
-		const count = ranks.has(bytes) ? 1 : bytePairCount(bytes, ranks);
+		const bytes = ascii ? piece : toByteString(piece);
+		const count = ranks.has(bytes)
+			? 1
+			: bytes.length <= SMALL_PIECE_MAX
+				? smallBytePairCount(bytes, ranks)
+				: bytePairCount(bytes, ranks);
 		// Bound retained key lengths too; large unique pieces rarely recur.
 		if (piece.length <= 64) {
 			if (pieceCache.size >= PIECE_CACHE_MAX) pieceCache.clear();

@@ -23,6 +23,7 @@
  *
  *   bun run packages/agent/scripts/context-assembly-bench.ts \
  *     [--turns 1500] [--runs 5] [--restarts 3] [--window 240000]
+ *     [--shape production [--scale 1]]
  */
 import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
@@ -39,6 +40,7 @@ import {
 	TracerProvider,
 } from "@opentelemetry/sdk-trace";
 import { assembleContext } from "../src/context-assembly";
+import { seedProductionShapeThread } from "./production-shape-seed";
 
 function arg(name: string, fallback: number): number {
 	const i = process.argv.indexOf(`--${name}`);
@@ -54,6 +56,9 @@ const RUNS = arg("runs", 5);
 const RESTARTS = arg("restarts", 3);
 const CONTEXT_WINDOW = arg("window", 240_000);
 const CHILD_DB = strArg("child-db");
+// `--shape production` seeds the long-thread shape from #677 instead.
+const SHAPE = strArg("shape") ?? "synthetic";
+const SCALE = arg("scale", 1);
 
 type Attrs = Record<string, unknown>;
 interface Sample {
@@ -202,31 +207,36 @@ const insert = db.prepare(
 );
 let t = base;
 let totalChars = 0;
-db.transaction(() => {
-	const put = (role: string, content: string, toolName: string | null, model: string | null) => {
-		t += 1000;
-		const at = new Date(t).toISOString();
-		totalChars += content.length;
-		insert.run(randomUUID(), threadId, role, content, model, toolName, at, at, "local");
-	};
-	for (let turn = 0; turn < TURNS; turn++) {
-		put("user", prose(40), null, null);
-		const cycles = 1 + Math.floor(rand() * 3);
-		for (let c = 0; c < cycles; c++) {
-			const toolUseId = `toolu_${turn}_${c}`;
-			put(
-				"tool_call",
-				JSON.stringify([
-					{ type: "tool_use", id: toolUseId, name: "bash", input: { command: prose(12) } },
-				]),
-				null,
-				"bench-model",
-			);
-			put("tool_result", prose(200 + Math.floor(rand() * 600)), toolUseId, null);
+if (SHAPE === "production") {
+	// --turns is ignored; --scale sizes the thread against the 14,616-row original.
+	totalChars = seedProductionShapeThread(db, threadId, { scale: SCALE, startMs: base }).chars;
+} else {
+	db.transaction(() => {
+		const put = (role: string, content: string, toolName: string | null, model: string | null) => {
+			t += 1000;
+			const at = new Date(t).toISOString();
+			totalChars += content.length;
+			insert.run(randomUUID(), threadId, role, content, model, toolName, at, at, "local");
+		};
+		for (let turn = 0; turn < TURNS; turn++) {
+			put("user", prose(40), null, null);
+			const cycles = 1 + Math.floor(rand() * 3);
+			for (let c = 0; c < cycles; c++) {
+				const toolUseId = `toolu_${turn}_${c}`;
+				put(
+					"tool_call",
+					JSON.stringify([
+						{ type: "tool_use", id: toolUseId, name: "bash", input: { command: prose(12) } },
+					]),
+					null,
+					"bench-model",
+				);
+				put("tool_result", prose(200 + Math.floor(rand() * 600)), toolUseId, null);
+			}
+			put("assistant", prose(80 + Math.floor(rand() * 120)), null, "bench-model");
 		}
-		put("assistant", prose(80 + Math.floor(rand() * 120)), null, "bench-model");
-	}
-})();
+	})();
+}
 
 const fmt = (n: unknown) => (typeof n === "number" ? n.toFixed(0).padStart(6) : "     -");
 const fmtMb = (m: Memory) => `rss ${m.rssMb.toFixed(0)} MB, heap ${m.heapMb.toFixed(0)} MB`;
