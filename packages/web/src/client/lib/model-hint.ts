@@ -94,6 +94,12 @@ export interface InitialModelSources {
  * thread's latest message model, the cluster `default` role, then the host
  * default. Each may be a backend id or a logical id; all resolve to the
  * logical option (#38).
+ *
+ * An empty result means "no override": the message is sent without a model and
+ * the server resolves its own default. The selection is persisted as the
+ * thread's hint on send, so an arbitrary option must never stand in for a
+ * missing default. The host default applies only when the cluster role is unset,
+ * matching the server's `resolveDefaultModelId`.
  */
 export function resolveInitialModel(
 	options: ModelOption[],
@@ -103,11 +109,13 @@ export function resolveInitialModel(
 	sources: InitialModelSources = {},
 ): ResolvedModel {
 	const routing = sources.routing ?? [];
-	for (const candidate of [hint, sources.fallbackModel, sources.clusterDefault, defaultModel]) {
+	const configuredDefault = sources.clusterDefault || defaultModel;
+	for (const candidate of [hint, sources.fallbackModel, configuredDefault]) {
 		if (!candidate) continue;
 		const logical = logicalModelFor(candidate, options, models, routing);
 		if (logical) return { selectedModel: logical, modelId: logical };
 	}
+	if (sources.clusterDefault) return { selectedModel: "", modelId: "" };
 	const knownIncompatible = routing.some(
 		(entry) =>
 			(entry.logical_model === defaultModel &&
@@ -118,7 +126,7 @@ export function resolveInitialModel(
 					parseRouteId(r.route_id)?.backendId === defaultModel && !routeMatchesModality(r, "chat"),
 			),
 	);
-	const fallback = defaultModel && !knownIncompatible ? defaultModel : (options[0]?.id ?? "");
+	const fallback = knownIncompatible ? "" : defaultModel;
 	return { selectedModel: fallback, modelId: fallback };
 }
 

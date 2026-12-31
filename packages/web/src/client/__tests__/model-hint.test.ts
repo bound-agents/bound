@@ -109,6 +109,19 @@ describe("resolveInitialModel", () => {
 		).toBe("claude-opus-5-5");
 	});
 
+	it("selects nothing, rather than the first option, when no default is configured", () => {
+		expect(resolveInitialModel(rOptions, [], "", null, { routing }).modelId).toBe("");
+	});
+
+	it("does not replace an unavailable cluster default with the host default", () => {
+		expect(
+			resolveInitialModel(rOptions, [], "deepseek-v4-1-flash", null, {
+				clusterDefault: "offline-model",
+				routing,
+			}).modelId,
+		).toBe("");
+	});
+
 	it("the thread hint still wins over the latest message model", () => {
 		expect(
 			resolveInitialModel(rOptions, [], "deepseek-v4-1-flash", "claude-opus-5-5", {

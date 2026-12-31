@@ -36,9 +36,11 @@ async function mount(
 	defaultModel: string,
 	props: Record<string, unknown> = {},
 	routing: Routing[] = [],
+	clusterDefaults: () => unknown = () => ({ roles: {} }),
 ) {
 	dom = installDom();
 	dom.route("GET", "/api/status/models", () => ({ models, default: defaultModel }));
+	dom.route("GET", "/api/routing/cluster-defaults", clusterDefaults);
 	dom.route("GET", "/api/routing/models", () => ({ models: routing }));
 	const ModelSelector = (await import("../../components/ModelSelector.svelte")).default;
 	const { modelStore } = await import("../../lib/modelStore");
@@ -200,6 +202,47 @@ describe("ModelSelector", () => {
 	it("keeps an unknown default in the store", async () => {
 		const { modelStore } = await mount([{ id: "opus", host: "alpha" }], "ghost-model");
 		expect(modelStore.getModel()).toBe("ghost-model");
+	});
+
+	it("selects no model when neither the cluster nor the host has a default", async () => {
+		const { target, modelStore } = await mount(
+			[{ id: "copilot-auto", display_name: "auto", host: "mac" }, ...expanded],
+			"",
+		);
+		expect(selectedValue(target)).toBe("");
+		expect(modelStore.getModel()).toBe("");
+		expect(target.querySelector(".trigger-label")?.textContent).toBe("Default");
+	});
+
+	it("adopts a cluster default that syncs in after mount", async () => {
+		let roles: Record<string, string> = {};
+		const { target, modelStore } = await mount(expanded, "", {}, expandedRouting, () => ({
+			roles,
+		}));
+		expect(modelStore.getModel()).toBe("");
+		roles = { default: "kimi-k3" };
+		await openList(target);
+		expect(modelStore.getModel()).toBe("kimi-k3");
+	});
+
+	it("replaces a prefilled host default, but not an explicit pick, when the cluster default changes", async () => {
+		let roles: Record<string, string> = {};
+		const { target, modelStore } = await mount(
+			expanded,
+			"glm-5-3-flash",
+			{},
+			expandedRouting,
+			() => ({ roles }),
+		);
+		expect(modelStore.getModel()).toBe("glm-5-3-flash");
+		roles = { default: "kimi-k3" };
+		const options = await openList(target);
+		expect(modelStore.getModel()).toBe("kimi-k3");
+		(options[1] as HTMLElement).click();
+		await dom?.settle();
+		roles = { default: "glm-5-3-flash" };
+		await openList(target);
+		expect(modelStore.getModel()).toBe("kimi-k3");
 	});
 
 	it("selects by click and sends the logical id", async () => {

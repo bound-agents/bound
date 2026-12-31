@@ -116,12 +116,22 @@
 		if (routingRefreshInFlight) return;
 		routingRefreshInFlight = true;
 		try {
-			const fresh = await client.getRoutingModels();
+			const [fresh, defaults] = await Promise.all([
+				client.getRoutingModels(),
+				client.getClusterDefaults().catch(() => null),
+			]);
+			// A new host can serve the UI before its cluster defaults have synced.
+			const freshDefault = defaults ? (defaults.roles?.default ?? null) : clusterDefault;
+			const defaultChanged = freshDefault !== clusterDefault;
+			clusterDefault = freshDefault;
 			if (!Array.isArray(fresh.models)) return;
 			const priorOption = options.some((o) => o.id === selectedModel);
 			routing = fresh.models;
 			if (!options.some((o) => o.id === selectedModel)) {
 				prefill(priorOption && selectedModel === hostDefault ? "" : hostDefault);
+			} else if (defaultChanged && !userPicked) {
+				// A hint or the thread's own model still wins inside prefill.
+				prefill();
 			}
 			activeIndex = Math.min(activeIndex, Math.max(0, filtered.length - 1));
 		} catch {
@@ -380,7 +390,7 @@
 			onclick={() => (open ? close() : openList())}
 			onkeydown={onKeydown}
 		>
-			<span class="trigger-label">{selectedLabel || "\u2014"}</span>
+			<span class="trigger-label">{selectedLabel || "Default"}</span>
 			<span class="caret" aria-hidden="true">{open ? "\u25b4" : "\u25be"}</span>
 		</button>
 	</span>
