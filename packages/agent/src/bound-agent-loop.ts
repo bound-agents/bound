@@ -4501,12 +4501,16 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 	}
 
 	/** Broadcast a persisted message to WS clients without re-triggering the agent loop. */
-	private broadcastMessage(messageId: string): void {
+	private broadcastMessage(
+		messageId: string,
+		turnMessages?: EventMap["message:broadcast"]["turn_messages"],
+	): void {
 		const message = findMessageById(this.ctx.db, messageId);
 		if (message) {
 			this.ctx.eventBus.emit("message:broadcast", {
 				message: message as EventMap["message:broadcast"]["message"],
 				thread_id: this.config.threadId,
+				...(turnMessages && { turn_messages: turnMessages }),
 			});
 		}
 	}
@@ -4523,7 +4527,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			},
 			this.ctx.siteId,
 		);
-		this.broadcastMessage(id);
+		this.broadcastMessage(id, this.config.turnMessages?.());
 		this.reportFriction("agent_loop_alert", content, "The turn ended with an operator alert.");
 	}
 

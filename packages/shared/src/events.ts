@@ -38,8 +38,9 @@ export interface EventMap {
 	/** The turn that took these client messages is over (#986). */
 	"turn:ended": { thread_id: string; messages: NumberedMessage[] } & TurnEnd;
 	/** Emitted after a local agent loop run to push the new assistant message to
-	 *  WebSocket clients without re-triggering the agent loop handler. */
-	"message:broadcast": { message: Message; thread_id: string };
+	 *  WebSocket clients without re-triggering the agent loop handler. `turn_messages`, on an
+	 *  alert: the client messages of the turn that wrote it, naming its run (#1002). */
+	"message:broadcast": { message: Message; thread_id: string; turn_messages?: NumberedMessage[] };
 	"task:triggered": { task_id: string; trigger: string };
 	/**
 	 * A task row's status as last applied on this host. The sync transport emits
@@ -179,7 +180,8 @@ export interface EventMap {
 		entryId: string;
 		connectionId: string;
 	};
-	"stream:chunk": { thread_id: string; chunk: WsStreamChunk };
+	/** `messages`: the client messages of the turn that streamed it, naming its run (#1002). */
+	"stream:chunk": { thread_id: string; chunk: WsStreamChunk; messages?: NumberedMessage[] };
 	/** An aux invocation created its child thread and is now executing. */
 	"aux:started": {
 		thread_id: string;

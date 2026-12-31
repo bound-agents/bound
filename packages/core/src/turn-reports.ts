@@ -152,6 +152,19 @@ export function openTurnMessages(db: Database, threadId: string): NumberedMessag
 }
 
 /**
+ * The client messages of the thread's running turn, which its output frames carry to name
+ * their run (#1002). Empty for a turn that took none. Undefined when this process does not
+ * report turns, no turn is running, or the turn's messages are not all known, as for
+ * {@link noteTurnCall}: such output names no run.
+ */
+export function runningTurnMessages(db: Database, threadId: string): NumberedMessage[] | undefined {
+	const turn = turnReports.get(db)?.open.get(threadId)?.current;
+	if (!turn) return undefined;
+	const taken = takenBy(turn);
+	return taken.length === 0 && (turn.resumed || turn.tookUnknown) ? undefined : taken;
+}
+
+/**
  * The thread's turn makes a client call that it will stop for. Returns the messages it has
  * taken, to store with the call (#998), or undefined when they are not all known.
  */

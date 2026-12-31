@@ -13,7 +13,7 @@ import type {
 } from "@bound/agent";
 import { resolveEffectiveModelHint, WATCHED_TURN_INACTIVITY_TIMEOUT_MS } from "@bound/core";
 import type { PlatformRegisteredTool } from "@bound/platforms";
-import type { TypedEventEmitter } from "@bound/shared";
+import type { NumberedMessage, TypedEventEmitter } from "@bound/shared";
 
 interface TimeoutScheduler {
 	setTimeout(callback: () => void, delayMs: number): unknown;
@@ -61,6 +61,11 @@ export interface RunLocalLoopParams {
 	noTools?: boolean;
 	/** Hard cap on output tokens for this turn (see AgentLoopConfig.maxOutputTokens). */
 	maxOutputTokens?: number;
+	/**
+	 * The client messages of the executor turn this loop runs, read when it emits output, so
+	 * that its stream chunks and alerts name their run (#1002). Undefined: they name none.
+	 */
+	turnMessages?: () => NumberedMessage[] | undefined;
 }
 
 export interface RunLocalLoopResult {
@@ -112,6 +117,7 @@ export async function runLocalAgentLoop(params: RunLocalLoopParams): Promise<Run
 		handleMessageTracker,
 		noTools,
 		maxOutputTokens,
+		turnMessages,
 		abortSignal: parentAbortSignal,
 	} = params;
 
@@ -160,7 +166,12 @@ export async function runLocalAgentLoop(params: RunLocalLoopParams): Promise<Run
 			onActivity: resetTimeout,
 			onStreamChunk: (chunk) => {
 				resetTimeout();
-				eventBus.emit("stream:chunk", { thread_id: threadId, chunk });
+				const messages = turnMessages?.();
+				eventBus.emit("stream:chunk", {
+					thread_id: threadId,
+					chunk,
+					...(messages && { messages }),
+				});
 			},
 			shouldYield,
 			platform,
@@ -172,6 +183,7 @@ export async function runLocalAgentLoop(params: RunLocalLoopParams): Promise<Run
 			handleMessageTracker,
 			noTools,
 			maxOutputTokens,
+			...(turnMessages && { turnMessages }),
 		});
 		const agentResult = await agentLoop.run();
 		return { agentResult, signal: abortController.signal };

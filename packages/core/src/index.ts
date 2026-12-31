@@ -320,5 +320,5 @@ export {
 	WATCHED_TURN_INACTIVITY_TIMEOUT_MS,
 } from "./thread-executor";
 export { hasLiveThreadRun, startThreadRun, type ThreadRun } from "./thread-status";
-export { findTurnState, reportsTurns } from "./turn-reports";
+export { findTurnState, reportsTurns, runningTurnMessages } from "./turn-reports";
 export { InMemoryTurnStateStore, type TurnStateStore } from "./turn-state-store";

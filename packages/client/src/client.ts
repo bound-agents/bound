@@ -886,7 +886,7 @@ export class BoundClient {
 			}
 			if (msg.type === "turn:started") {
 				if (!this.reportsTurns) return;
-				this.findAwaited(msg)?.onTurnStarted?.();
+				this.findAwaited(msg)?.onTurnStarted?.(msg.messages as NumberedMessage[]);
 				return;
 			}
 			if (msg.type === "turn:ended") {

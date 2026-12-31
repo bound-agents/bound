@@ -39,7 +39,11 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 	let server: Awaited<ReturnType<typeof initServer>>;
 	let processor: RelayProcessor;
 	let backgroundTools: BackgroundToolManager;
-	let runs: Array<{ finish(result?: Record<string, unknown>): void; fail(error: Error): void }>;
+	let runs: Array<{
+		config: { onStreamChunk?: (chunk: unknown) => void };
+		finish(result?: Record<string, unknown>): void;
+		fail(error: Error): void;
+	}>;
 	let clients: BoundClient[];
 	/** Builds the next loops, instead of the fakes. */
 	let loop: ((config: never) => { run(): Promise<unknown> }) | undefined;
@@ -55,6 +59,7 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 					run: () =>
 						new Promise<Record<string, unknown>>((resolve, reject) => {
 							runs.push({
+								config,
 								finish: (result = {}) =>
 									resolve({
 										messagesCreated: 0,
@@ -204,7 +209,10 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 			session.handleThreadStatus(data.active);
 			statuses.push(data.active);
 		});
-		client.on("stream:chunk", (data) => void session.handleStreamChunk(data.chunk));
+		client.on("stream:chunk", (data) => void session.handleStreamChunk(data.chunk, data.messages));
+		client.on("message:created", (msg) => {
+			if (msg.role === "alert") session.handleAlert(String(msg.content), msg.turn_messages);
+		});
 		const send = (text: string) => {
 			const outcomes: string[] = [];
 			session.runPrompt(text).then(
@@ -938,5 +946,81 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 		scheduled.end();
 		await answered(outcomes);
 		expect(outcomes).toEqual(["end_turn"]);
+	});
+
+	/** A text chunk the run streams, as the real loop does. */
+	const stream = (run: (typeof runs)[number] | undefined, content: string) =>
+		run?.config.onStreamChunk?.({ type: "text", content });
+
+	it("another run's text shows but does not save a failing prompt (#1002)", async () => {
+		const { prompt, texts } = acp(await connect());
+		enqueueNotification(db, THREAD, { type: "proactive", content: "news" });
+		bus.emit("notify:enqueued", { thread_id: THREAD });
+		await started(1);
+		const outcomes = await prompt("mine");
+		stream(runs[0], "about the news");
+		runs[0]?.finish();
+		await started(2);
+		runs[1]?.finish({ outcome: "model-failed", error: "only mine failed" });
+		await answered(outcomes);
+		expect(outcomes).toEqual([expect.stringContaining("only mine failed")]);
+		expect(texts.join("")).toContain("about the news");
+	});
+
+	it("rejects a prompt whose own turn fails after streaming text (#1002)", async () => {
+		const { prompt, texts } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await started(1);
+		stream(runs[0], "half an answer");
+		runs[0]?.finish({ outcome: "model-failed", error: "cut off" });
+		await answered(outcomes);
+		expect(outcomes).toEqual([expect.stringContaining("cut off")]);
+		expect(texts.join("")).toContain("half an answer");
+	});
+
+	it("attributes output after a reconnect during the turn (#1002)", async () => {
+		const editor = await connect();
+		const { prompt, texts, synced } = acp(editor);
+		const outcomes = await prompt("mine");
+		await started(1);
+		editor.disconnect();
+		editor.connect();
+		editor.subscribe(THREAD);
+		await until(() => editor.connectionState === "connected", "connected");
+		await synced();
+		stream(runs[0], "after the reconnect");
+		runs[0]?.finish({ outcome: "model-failed", error: "failed late" });
+		await answered(outcomes);
+		expect(outcomes).toEqual([expect.stringContaining("failed late")]);
+		expect(texts.join("")).toContain("after the reconnect");
+	});
+
+	it("keeps today's rule for output that names no run, as from an older daemon (#1002)", async () => {
+		const { prompt, texts } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await started(1);
+		bus.emit("stream:chunk", { thread_id: THREAD, chunk: { type: "text", content: "unnamed" } });
+		await until(() => texts.join("").includes("unnamed"), "shown");
+		runs[0]?.finish();
+		await answered(outcomes);
+		expect(outcomes).toEqual(["end_turn"]);
+	});
+
+	it("output of an overlapping run, also one relayed from another host, is not the prompt's (#1002)", async () => {
+		const { prompt, texts } = acp(await connect());
+		const outcomes = await prompt("mine");
+		await started(1);
+		// Another run on the thread, here or on a peer, names the messages it took.
+		const other = [{ client_id: "another-client", client_seq: 7 }];
+		bus.emit("stream:chunk", {
+			thread_id: THREAD,
+			chunk: { type: "text", content: "from the other run" },
+			messages: other,
+		});
+		await until(() => texts.join("").includes("from the other run"), "shown");
+		stream(runs[0], "mine so far");
+		runs[0]?.finish({ outcome: "model-failed", error: "mine failed" });
+		await answered(outcomes);
+		expect(outcomes).toEqual([expect.stringContaining("mine failed")]);
 	});
 });

@@ -73,6 +73,7 @@ import {
 	resolveDeferredToolResult,
 	resolveRelayConfig,
 	retireUnclaimableAuxToolResults,
+	runningTurnMessages,
 	setAsideUnreadableMessages,
 	softDelete,
 	startThreadRun,
@@ -1527,6 +1528,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 										handleMessageTracker,
 										noTools: isCacheWarmPoke,
 										maxOutputTokens: isCacheWarmPoke ? WARM_POKE_MAX_OUTPUT_TOKENS : undefined,
+										turnMessages: () => runningTurnMessages(appContext.db, thread_id),
 									}),
 								);
 								agentLoopResult = result;

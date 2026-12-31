@@ -68,6 +68,8 @@ export interface DispatchEntry {
 	relay_source_site?: string;
 	/** The `tool_call` message that made this client call (#1016). */
 	call_message?: string;
+	/** On a client call: the messages its turn had taken, if known (#998, #1002). */
+	turn_messages?: NumberedMessage[];
 }
 
 /** JSON payload of a `dispatch_message` durable row. */
@@ -725,6 +727,7 @@ function toClientEntry(row: ClientCallRow): DispatchEntry {
 		...(payload.relay_request_id ? { relay_request_id: payload.relay_request_id } : {}),
 		...(payload.relay_source_site ? { relay_source_site: payload.relay_source_site } : {}),
 		...(payload.call_message ? { call_message: payload.call_message } : {}),
+		...(payload.turn_messages ? { turn_messages: payload.turn_messages } : {}),
 	};
 }
 

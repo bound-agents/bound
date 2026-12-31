@@ -33,6 +33,11 @@ export interface AgentLoopConfig extends LoopAgentLoopConfig {
 	 */
 	effort?: string;
 	/**
+	 * The client messages of the executor turn this loop runs, read when it writes an alert, so
+	 * that the alert names its run (#1002). Absent, or returning undefined: it names none.
+	 */
+	turnMessages?: () => import("@bound/shared").NumberedMessage[] | undefined;
+	/**
 	 * Dispatcher-owned background runner (#384). When set, `background: true`
 	 * on a sandbox (`bms_bash`, MCP bridge commands) or client tool
 	 * (`boundless_shell`, ...) returns a placeholder immediately and the tool

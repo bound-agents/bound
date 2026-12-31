@@ -5,6 +5,7 @@ import type {
 	ContextDebugInfo,
 	MemoryTier,
 	Message,
+	NumberedMessage,
 	PendingMcpElicitation,
 	SessionWelcome,
 	Task,
@@ -136,9 +137,11 @@ export interface SendMessageOptions {
 	onCancelled?: () => void;
 	/**
 	 * The turn that took this message started, or was running when the client reconnected
-	 * (#986). Can repeat. Only from a daemon for which `reportsTurns` is true.
+	 * (#986). Can repeat. Only from a daemon for which `reportsTurns` is true. `messages` are
+	 * the client messages the turn has taken; output frames that name their run carry the same
+	 * list (#1002).
 	 */
-	onTurnStarted?: () => void;
+	onTurnStarted?: (messages: NumberedMessage[]) => void;
 	/**
 	 * Called at most once, when that turn is over or the daemon refused the message (#986).
 	 * Not called after `onCancelled`. Kept only for the last message sent on a thread.
@@ -926,6 +929,8 @@ export interface ToolCallRequest {
 	tool_name: string;
 	arguments: Record<string, unknown>;
 	trace_context?: string; // W3C trace context JSON (optional)
+	/** The client messages of the turn that made the call, naming its run (#1002). Absent from older daemons. */
+	messages?: NumberedMessage[];
 }
 
 export interface ToolCallResult {
@@ -967,7 +972,8 @@ export interface TerminalSessionInfo {
 }
 
 export interface BoundClientEvents {
-	"message:created": (msg: Message) => void;
+	/** `turn_messages`, on an alert: the client messages of the turn that wrote it (#1002). */
+	"message:created": (msg: Message & { turn_messages?: NumberedMessage[] }) => void;
 	"file:updated": (data: { path: string; operation: string }) => void;
 	"mcp_challenges:updated": (data: Record<string, never>) => void;
 	"mcp_elicitations:updated": (
@@ -983,7 +989,12 @@ export interface BoundClientEvents {
 		tokens: number;
 		model: string | null;
 	}) => void;
-	"stream:chunk": (data: { thread_id: string; chunk: WsStreamChunk }) => void;
+	/** `messages`: the client messages of the turn that streamed it, naming its run (#1002). */
+	"stream:chunk": (data: {
+		thread_id: string;
+		chunk: WsStreamChunk;
+		messages?: NumberedMessage[];
+	}) => void;
 	"aux:started": (data: {
 		thread_id: string;
 		parent_thread_id: string;

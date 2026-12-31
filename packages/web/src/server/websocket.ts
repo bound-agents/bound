@@ -59,7 +59,6 @@ import type {
 	SerializedSpan,
 	StatusForwardPayload,
 	TypedEventEmitter,
-	WsStreamChunk,
 	YardExecutionEvent,
 } from "@bound/shared";
 import {
@@ -780,7 +779,11 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		});
 	}
 
-	const handleMessageCreated = (data: { message: unknown; thread_id: string }): void => {
+	const handleMessageCreated = (data: {
+		message: unknown;
+		thread_id: string;
+		turn_messages?: NumberedMessage[];
+	}): void => {
 		let outboundMessage = data.message;
 		if (db && typeof data.message === "object" && data.message !== null) {
 			const message = data.message as Message;
@@ -807,6 +810,9 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 				}
 			}
 		}
+		// An alert names the turn that wrote it, as stream chunks do (#1002).
+		if (data.turn_messages && typeof outboundMessage === "object" && outboundMessage !== null)
+			outboundMessage = { ...outboundMessage, turn_messages: data.turn_messages };
 		broadcastToThread(data.thread_id, { type: "message:created", data: outboundMessage });
 	};
 
@@ -2303,6 +2309,14 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		// it registers, with the same arguments; the result persists under the
 		// call's own id, so the transcript keeps `boundless_shell`.
 		const wireToolName = registeredShellToolFor(call.toolName, conn.clientTools) ?? call.toolName;
+		// The messages of the turn that made the call name its run (#1002). A row that cannot be
+		// read names none: the call still goes out.
+		let turnMessages: NumberedMessage[] | undefined;
+		try {
+			turnMessages = db ? findClientToolCallEntry(db, call.entryId)?.turn_messages : undefined;
+		} catch {
+			turnMessages = undefined;
+		}
 		const toolCallMessage = JSON.stringify({
 			type: "tool:call",
 			call_id: call.callId,
@@ -2310,6 +2324,7 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			thread_id: call.threadId,
 			tool_name: wireToolName,
 			arguments: call.arguments,
+			...(turnMessages && { messages: turnMessages }),
 			...(call.traceContext ? { trace_context: JSON.stringify(call.traceContext) } : {}),
 		});
 		const handoffStartedAt = performance.now();
@@ -2518,13 +2533,15 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		}
 	};
 
-	const handleStreamChunk = (data: { thread_id: string; chunk: WsStreamChunk }): void => {
+	const handleStreamChunk = (data: EventMap["stream:chunk"]): void => {
 		// Streaming emits one event per LLM chunk. Encode it once, then share the
 		// immutable wire payload among every viewport subscribed to this thread.
+		// `messages` names the run that streamed it (#1002).
 		const message = JSON.stringify({
 			type: "stream:chunk",
 			thread_id: data.thread_id,
 			chunk: data.chunk,
+			...(data.messages && { messages: data.messages }),
 		});
 		for (const [, conn] of clients) {
 			if (conn.subscriptions.has(data.thread_id) && conn.ws.readyState === 1) {

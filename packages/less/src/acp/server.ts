@@ -669,7 +669,7 @@ export class BoundAcpAgent {
 
 		this.opts.client.on("stream:chunk", (data) => {
 			const entry = this.sessions.get(data.thread_id);
-			if (entry) void entry.session.handleStreamChunk(data.chunk);
+			if (entry) void entry.session.handleStreamChunk(data.chunk, data.messages);
 		});
 
 		this.opts.client.on("thread:status", (data) => {
@@ -717,7 +717,7 @@ export class BoundAcpAgent {
 			entry.session.noteMessage(msg.created_at);
 			if (msg.role === "alert") {
 				const text = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
-				entry.session.handleAlert(text);
+				entry.session.handleAlert(text, msg.turn_messages);
 				return;
 			}
 			// Daemon-side (native) tool results never cross the response stream —

@@ -32,7 +32,13 @@ import {
 	type ToolCallResult,
 } from "@bound/client";
 import type { ContentBlock } from "@bound/llm";
-import { legacyShellKind, type Message, type TurnEnd, type WsStreamChunk } from "@bound/shared";
+import {
+	legacyShellKind,
+	type Message,
+	type NumberedMessage,
+	type TurnEnd,
+	type WsStreamChunk,
+} from "@bound/shared";
 import type { ToolOutputEvent } from "@bound/shared/shell-output";
 import type { AppLogger } from "../logging";
 import {
@@ -109,7 +115,15 @@ interface TurnState {
 	 * treated as turn-fatal and rejects the prompt.
 	 */
 	alert: string | null;
-	/** True once an `agent_message_chunk` (real response text) has been sent. */
+	/**
+	 * The client messages that `turn:started` reported for this prompt's turn (#1002). Output
+	 * frames that name their run are this prompt's only when they share one of these.
+	 */
+	messages: NumberedMessage[];
+	/**
+	 * True once text that names no run has been sent: from a daemon older than #1002, or
+	 * output it could not attribute. Only such text lets a failed turn end as `end_turn`.
+	 */
 	sawAgentText: boolean;
 	/**
 	 * Daemon-side (native) tool calls surfaced this turn, holding the
@@ -229,6 +243,9 @@ function shellTerminalOutput(
 	return shellResultUpdate(toolCallId, output, text, exitCode);
 }
 
+const sameMessage = (a: NumberedMessage, b: NumberedMessage): boolean =>
+	a.client_id === b.client_id && a.client_seq === b.client_seq;
+
 /** A client tool result's text, without the provenance block. */
 function resultText(content: ToolCallResult["content"]): string {
 	if (typeof content === "string") return content;
@@ -314,9 +331,11 @@ export class AcpSession {
 				onCancelled: () => {
 					if (turn && this.turn === turn && !turn.cancelling) this.settleCancelled();
 				},
-				onTurnStarted: () => {
+				onTurnStarted: (messages) => {
 					if (!turn || this.turn !== turn) return;
 					turn.seenActive = true;
+					for (const m of messages ?? [])
+						if (!turn.messages.some((t) => sameMessage(t, m))) turn.messages.push(m);
 					this.lateOutput = "none";
 				},
 				onTurnEnded: (end) => {
@@ -341,6 +360,7 @@ export class AcpSession {
 				seenActive: false,
 				resolved: false,
 				alert: null,
+				messages: [],
 				sawAgentText: false,
 				openDaemonToolCalls: new Set(),
 				acpToolCallIds: new Map(),
@@ -770,13 +790,14 @@ export class AcpSession {
 	/**
 	 * Translates a bound stream chunk into ACP notifications. Text and thinking
 	 * become message/thought chunks; daemon-side tool_use streams become
-	 * tool_call lifecycle updates; errors are recorded on the turn.
+	 * tool_call lifecycle updates; errors are recorded on the turn. `messages` names the
+	 * run that streamed it (#1002): another run's text is shown but is not the prompt's.
 	 */
-	async handleStreamChunk(chunk: WsStreamChunk): Promise<void> {
+	async handleStreamChunk(chunk: WsStreamChunk, messages?: NumberedMessage[]): Promise<void> {
 		if (this.lateOutput === "hidden") return;
 		const simple = streamChunkToSessionUpdate(chunk);
 		if (simple) {
-			if (simple.sessionUpdate === "agent_message_chunk" && this.turn) {
+			if (simple.sessionUpdate === "agent_message_chunk" && this.turn && messages === undefined) {
 				this.turn.sawAgentText = true;
 			}
 			await this.send(simple);
@@ -848,11 +869,23 @@ export class AcpSession {
 		}
 	}
 
+	/**
+	 * Whether output may be the prompt's own (#1002). Output that names no run, from a daemon
+	 * older than #1002, may be. Output that names one is the prompt's only when that run took
+	 * a message that `turn:started` reported for the prompt's turn.
+	 */
+	private mayBeOwn(turn: TurnState, messages: NumberedMessage[] | undefined): boolean {
+		if (messages === undefined) return true;
+		return messages.some((m) => turn.messages.some((t) => sameMessage(t, m)));
+	}
+
 	/** The turn that took the open prompt is over (#986). */
 	private settleEnded(turn: TurnState, end: TurnEnd): void {
 		if (turn.cancelled || end.outcome === "cancelled") this.resolveTurn("cancelled");
-		// As with the idle rule below, a failure after some text ends the turn normally: its
-		// alert is on screen. An alert alone proves nothing, as another run may have sent it.
+		// A failure rejects the prompt, also after its own text has streamed (#1002). Only text
+		// that names no run, from a daemon older than #1002, still ends it normally: that text
+		// may be the reply of a turn whose failure came later, as before. An alert alone proves
+		// nothing, as another run may have sent it.
 		else if (end.outcome === "failed" && !turn.sawAgentText) {
 			this.rejectTurn(RequestError.internalError(undefined, end.error ?? turn.alert ?? undefined));
 		} else this.resolveTurn("end_turn");
@@ -911,11 +944,12 @@ export class AcpSession {
 	 * turn and surfaces it to the editor as assistant text. Whether it is treated
 	 * as turn-fatal is decided at idle (see `handleThreadStatus`): an alert with
 	 * no subsequent assistant text rejects the prompt; otherwise it is shown as an
-	 * informational notice and the turn completes normally.
+	 * informational notice and the turn completes normally. An alert that names another
+	 * run (`messages`, #1002) is shown but is not recorded on the prompt.
 	 */
-	handleAlert(content: string): void {
+	handleAlert(content: string, messages?: NumberedMessage[]): void {
 		if (this.lateOutput === "hidden") return;
-		if (this.turn && !this.turn.resolved) {
+		if (this.turn && !this.turn.resolved && this.mayBeOwn(this.turn, messages)) {
 			this.turn.alert = content;
 		}
 		void this.send({
@@ -996,7 +1030,8 @@ export class AcpSession {
 		// A call that arrives before the first status after a cancel is the cancelled
 		// turn's: it is still asked and answered, but belongs to no prompt (#986).
 		const late = this.lateOutput !== "none";
-		const turn = late ? null : this.turn;
+		// A call that names another run's turn belongs to no prompt either (#1002).
+		const turn = late || !this.turn || !this.mayBeOwn(this.turn, call.messages) ? null : this.turn;
 		if (!late) this.pendingClientToolCalls.set(call, turn);
 		try {
 			return await this.dispatchToolCall(call, turn, signal);
