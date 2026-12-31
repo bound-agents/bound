@@ -5,7 +5,7 @@ import {
 	insertDurableWork,
 	LOCAL_WORK_TARGET,
 } from "@bound/core";
-import type { CapabilityRequirements } from "@bound/llm";
+import { type CapabilityRequirements, turnModeExcludes } from "@bound/llm";
 import type { HostModelEntry, RelayKind } from "@bound/shared";
 import { hintMatchesLogicalModel, type NormalizeKeyFn } from "@bound/shared";
 import { DURABLE_WORK_REGISTRY } from "./durable-work-registry";
@@ -65,6 +65,8 @@ export interface EligibleHost {
 	routeId?: string;
 	/** Bound-side reasoning transport advertised by the serving host. */
 	thinkingMode?: "tool";
+	/** Advertised turn mode (R-ET2); absent means `native`. */
+	turnMode?: "native" | "external";
 	/** Advertised reasoning surface (`HostModelEntry.reasoning`); absent on older peers. */
 	reasoning?: { supported: boolean; effort_values?: string[] };
 	/**
@@ -271,10 +273,13 @@ export function findEligibleHostsByModel(
 					maxOutputTokens: hostEntry.max_output_tokens,
 					routeId: hostEntry.route_id,
 					thinkingMode: hostEntry.thinking_mode,
+					...(hostEntry.turn_mode === "external" ? { turnMode: "external" as const } : {}),
 					reasoning: hostEntry.reasoning,
 					unverified: false,
 				};
 				if (prefs?.drainedRouteIds?.has(relayHostRouteKey(host))) continue;
+				// R-ET20: an external route serves neither caller-run tools nor decisions.
+				if (turnModeExcludes(hostEntry.turn_mode, requirements)) continue;
 				const verifiedBucket = isLiteral ? verified : logicalVerified;
 				const unverifiedBucket = isLiteral ? unverified : logicalUnverified;
 
@@ -412,6 +417,7 @@ export function findAnyRemoteModel(
 			if (requirements?.tool_use && !capabilities?.tool_use) continue;
 			if (requirements?.system_prompt && !capabilities?.system_prompt) continue;
 			if (requirements?.prompt_caching && !capabilities?.prompt_caching) continue;
+			if (turnModeExcludes(hostEntry?.turn_mode, requirements)) continue;
 
 			candidates.push({
 				site_id: row.site_id,
@@ -423,6 +429,7 @@ export function findAnyRemoteModel(
 				capabilities,
 				maxOutputTokens: hostEntry?.max_output_tokens,
 				thinkingMode: hostEntry?.thinking_mode,
+				...(hostEntry?.turn_mode === "external" ? { turnMode: "external" as const } : {}),
 				reasoning: hostEntry?.reasoning,
 				modelId,
 			});
@@ -456,6 +463,7 @@ export function findAnyRemoteModel(
 				capabilities: best.capabilities,
 				maxOutputTokens: best.maxOutputTokens,
 				thinkingMode: best.thinkingMode,
+				...(best.turnMode ? { turnMode: best.turnMode } : {}),
 				reasoning: best.reasoning,
 			},
 		],

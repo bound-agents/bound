@@ -483,14 +483,55 @@ export type ContentBlock =
 
 export interface CapabilityRequirements {
 	vision?: boolean;
+	/**
+	 * The caller sends tool definitions and runs the tool calls itself. An
+	 * `external` route never serves such a request (R-ET20).
+	 */
 	tool_use?: boolean;
+	/**
+	 * The caller runs the tool calls itself, without asking that the route claims
+	 * tool support. It rules out `external` routes only (R-ET20), for a caller such
+	 * as the Responses API that leaves tool support to the native route.
+	 */
+	caller_runs_tools?: boolean;
 	system_prompt?: boolean;
 	prompt_caching?: boolean;
 	/**
 	 * Requested output modality. `"decision"` admits only decision routes;
-	 * absent or `"chat"` admits only chat routes.
+	 * absent or `"chat"` admits only chat routes. An `external` route never
+	 * serves a decision request (R-ET20).
 	 */
 	modality?: ModelModality;
+}
+
+/**
+ * How a route serves a turn (R-ET1). `native`: Bound runs the agent loop and
+ * sends one model request per step. `external`: a separate agent harness runs
+ * the whole turn. A missing value means `native`, including on an
+ * advertisement from a host that predates the field.
+ */
+export type TurnMode = "native" | "external";
+
+/** The turn mode a missing or unrecognised value stands for. */
+export function effectiveTurnMode(mode: string | null | undefined): TurnMode {
+	return mode === "external" ? "external" : "native";
+}
+
+/**
+ * Whether a route of this turn mode cannot serve a request with these
+ * requirements (R-ET20): an `external` route serves neither a request whose
+ * caller runs the tool calls itself nor a decision call.
+ */
+export function turnModeExcludes(
+	mode: string | null | undefined,
+	requirements: CapabilityRequirements | undefined,
+): boolean {
+	if (effectiveTurnMode(mode) !== "external") return false;
+	return (
+		requirements?.tool_use === true ||
+		requirements?.caller_runs_tools === true ||
+		requirements?.modality === "decision"
+	);
 }
 
 /**
@@ -702,6 +743,11 @@ export interface BackendConfig {
 	id: string;
 	provider: string;
 	providerMode?: "anthropic" | "openai_responses";
+	/**
+	 * Turn mode of this backend (R-ET1); absent means `native`. Set by the
+	 * provider that builds the backend, never read from user configuration.
+	 */
+	turnMode?: TurnMode;
 	/**
 	 * Preferred cross-region inference-profile scope for a self-configuring
 	 * `bedrock` / `bedrock-mantle` namespace entry (`global` | `us` | `eu` | …).

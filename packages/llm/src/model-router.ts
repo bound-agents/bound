@@ -25,8 +25,9 @@ import type {
 	ChatParams,
 	LLMBackend,
 	ModelBackendsConfig,
+	TurnMode,
 } from "./types";
-import { LLMError } from "./types";
+import { effectiveTurnMode, LLMError, turnModeExcludes } from "./types";
 export interface BackendInfo {
 	id: string;
 	capabilities: BackendCapabilities;
@@ -498,6 +499,8 @@ export class ModelRouter {
 			// Decision routes never serve chat selection and chat routes never serve
 			// a decision request (absent requirement → chat).
 			if ((requirements?.modality === "decision") !== (caps.modality === "decision")) continue;
+			// R-ET20: an external route serves neither caller-run tools nor decisions.
+			if (turnModeExcludes(this.getTurnMode(id), requirements)) continue;
 
 			result.push({ id, capabilities: caps });
 		}
@@ -972,6 +975,7 @@ export class ModelRouter {
 			const caps = this.effectiveCaps.get(id);
 			if (!caps || (requirements?.modality === "decision") !== (caps.modality === "decision"))
 				return false;
+			if (turnModeExcludes(this.getTurnMode(id), requirements)) return false;
 			if (requirements) {
 				if (requirements.vision && !caps.vision) return false;
 				if (requirements.tool_use && !caps.tool_use) return false;
@@ -1111,6 +1115,14 @@ export class ModelRouter {
 		if (!config) return undefined;
 		const cap = config.maxOutputTokens;
 		return typeof cap === "number" ? cap : undefined;
+	}
+
+	/**
+	 * The backend's turn mode (R-ET1): `native` unless its config says
+	 * `external`. Unregistered ids are `native`.
+	 */
+	getTurnMode(backendId: string): TurnMode {
+		return effectiveTurnMode(this.backendConfigs.get(backendId)?.turnMode);
 	}
 
 	/** Returns the per-backend system prompt suffix, if configured. */

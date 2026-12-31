@@ -102,7 +102,14 @@ export type {
 	StreamChunk,
 	StreamChunkPayload,
 	ToolDefinition,
+	TurnMode,
 } from "./types";
-export { isDecisionModality, isModelOutputChunk, LLMError } from "./types";
+export {
+	effectiveTurnMode,
+	isDecisionModality,
+	isModelOutputChunk,
+	LLMError,
+	turnModeExcludes,
+} from "./types";
 export type { UmansModelMeta, UmansUsage } from "./umans-metadata";
 export { isContextLengthText, isUsageCapText, isUsageLimitText } from "./usage-limit";

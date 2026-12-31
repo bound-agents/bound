@@ -16,7 +16,7 @@ Google Antigravity serves Gemini and Claude models against a personal plan's quo
 
 ### 1.2 Context / Domain Framing
 
-Bound's sandbox guests run an unmodified `aarch64` Linux userland. The unmodified Linux build of `agy` runs in one when its image provides the GNU C library, which Debian does and Alpine does not. Bound already runs each guest MCP server in a virtual machine of its own, beside the `bms_bash` guest. All of these guests share `/home/user`, `/tmp`, and the host's network policy.
+Bound's sandbox guests run an unmodified `aarch64` Linux userland. The unmodified Linux build of `agy` runs in one when its image provides the GNU C library, which Debian does and Alpine does not. Bound already runs each guest MCP server in a virtual machine of its own, beside the `bms_bash` guest. All of these guests share `/home/user` and `/tmp`. The `bms_bash` guest has the host's network policy. A guest MCP server has that policy only when its configuration allows network access, and otherwise has no network.
 
 The following behavior was observed on `agy` 1.6.5:
 

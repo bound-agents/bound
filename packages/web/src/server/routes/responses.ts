@@ -181,9 +181,18 @@ export function createResponsesRoutes(
 
 		// resolveModel checks local backends first, then remote hosts.
 		// Handles "default"/undefined → default model, same as the agent loop.
-		const resolution = resolveModel(body.model || undefined, modelRouter, db, siteId, undefined, {
-			claimTrial: true,
-		});
+		// The API's caller runs its own tools, which an external route cannot serve (R-ET20).
+		const requirements = tools?.length ? { caller_runs_tools: true } : undefined;
+		const resolution = resolveModel(
+			body.model || undefined,
+			modelRouter,
+			db,
+			siteId,
+			requirements,
+			{
+				claimTrial: true,
+			},
+		);
 		if (resolution.kind === "error") {
 			const status =
 				resolution.reason === "unknown-model"
@@ -405,7 +414,7 @@ export function createResponsesRoutes(
 				const routeId = failed.kind === "local" ? modelRouter.getRouteId(key) : null;
 				if (routeId) failedRouteIds.add(routeId);
 			}
-			const next = resolveModel(body.model || undefined, modelRouter, db, siteId, undefined, {
+			const next = resolveModel(body.model || undefined, modelRouter, db, siteId, requirements, {
 				claimTrial: true,
 				excludeRouteIds: new Set(failedRouteIds),
 				sameLogicalModelOnly: true,

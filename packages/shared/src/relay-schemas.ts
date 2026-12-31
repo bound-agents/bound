@@ -580,6 +580,9 @@ export const hostModelsSchema = z.union([
 			max_output_tokens: z.number().int().optional(),
 			cache_ttl: z.string().optional(),
 			thinking_mode: z.literal("tool").optional(),
+			// R-ET2. Absent means `native`; an unknown value from a newer peer decodes
+			// as absent rather than rejecting the host's whole advertisement.
+			turn_mode: z.enum(["native", "external"]).optional().catch(undefined),
 			reasoning: z
 				.object({
 					supported: z.boolean(),

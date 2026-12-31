@@ -666,6 +666,9 @@ export function advertiseLocalModels(
 				typeof rawBackend?.thinking === "object" && rawBackend.thinking?.type === "tool"
 					? "tool"
 					: undefined,
+			// R-ET2: only an external route carries the field, so a native route's
+			// advertisement is unchanged and an absent value reads as `native`.
+			...(modelRouter.getTurnMode(b.id) === "external" ? { turn_mode: "external" as const } : {}),
 			reasoning: modelRouter.getAdvertisedReasoning(b.id),
 			capabilities:
 				resolvedMaxContext !== undefined

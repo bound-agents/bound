@@ -381,6 +381,11 @@ export interface HostModelEntry {
 	/** Bound-side reasoning transport selected by this host's backend config. */
 	thinking_mode?: "tool";
 	/**
+	 * How this route serves a turn (R-ET2). Absent means `native`, which is
+	 * also how a host that predates the field reads every route.
+	 */
+	turn_mode?: "native" | "external";
+	/**
 	 * Reasoning surface this route applies: `supported` is false when the
 	 * serving host would suppress every effort, `effort_values` the resolved
 	 * ladder. Absent on older advertisements; a requester then sends no effort.

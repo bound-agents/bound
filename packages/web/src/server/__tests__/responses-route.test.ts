@@ -662,6 +662,96 @@ describe("POST /v1/responses — route that cannot serve the model (#651)", () =
 		expect(b.calls).toBe(0);
 	});
 
+	describe("a request with tools and an external route (#1086, R-ET20)", () => {
+		const ok = () =>
+			new CapsBackend(() =>
+				chunkStream([{ type: "text", content: "ok" } as StreamChunk, doneChunk()]),
+			);
+		function modeRouter(
+			routes: Array<{
+				id: string;
+				backend: LLMBackend;
+				turnMode?: "external";
+				caps?: BackendCapabilities;
+			}>,
+		): ModelRouter {
+			return new ModelRouter(
+				new Map(routes.map((r) => [r.id, r.backend])),
+				routes[0]?.id ?? "",
+				new Map(routes.map((r) => [r.id, r.caps ?? CAPS])),
+				new Map(
+					routes.map((r): [string, BackendConfig] => [
+						r.id,
+						{
+							id: r.id,
+							provider: "test",
+							model: "m1",
+							logicalModel: "m1",
+							...(r.turnMode && { turnMode: r.turnMode }),
+						},
+					]),
+				),
+			);
+		}
+		const postTools = (app: ReturnType<typeof createResponsesRoutes>) =>
+			app.request("/", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					input: "hi",
+					model: "m1",
+					tools: [{ type: "function", name: "t" }],
+				}),
+			});
+
+		it("uses a native route of the same model instead", async () => {
+			const external = ok();
+			const native = ok();
+			const router = modeRouter([
+				{ id: "route-a", backend: external, turnMode: "external" },
+				{ id: "route-b", backend: native },
+			]);
+			const res = await postTools(createResponsesRoutes(db, router, bus, SITE_ID));
+			expect(res.status).toBe(200);
+			expect([external.calls, native.calls]).toEqual([0, 1]);
+		});
+
+		it("is refused as a bad request when only an external route serves the model", async () => {
+			const external = ok();
+			const router = modeRouter([{ id: "route-a", backend: external, turnMode: "external" }]);
+			const app = createResponsesRoutes(db, router, bus, SITE_ID);
+			const res = await postTools(app);
+			expect(res.status).toBe(400);
+			expect(await res.text()).toContain("external harness");
+			expect(external.calls).toBe(0);
+			// Without tools the same route serves the call.
+			expect((await post(app)).status).toBe(200);
+			expect(external.calls).toBe(1);
+		});
+
+		it("does not fail over to an external route", async () => {
+			const unavailable = new CapsBackend(() => errorStream(retentionError()));
+			const external = ok();
+			const router = modeRouter([
+				{ id: "route-a", backend: unavailable },
+				{ id: "route-b", backend: external, turnMode: "external" },
+			]);
+			const res = await postTools(createResponsesRoutes(db, router, bus, SITE_ID));
+			expect(res.status).toBe(502);
+			expect([unavailable.calls, external.calls]).toEqual([1, 0]);
+		});
+
+		it("still reaches a native route that does not claim tool support", async () => {
+			const native = ok();
+			const router = modeRouter([
+				{ id: "route-a", backend: native, caps: { ...CAPS, tool_use: false } },
+			]);
+			const res = await postTools(createResponsesRoutes(db, router, bus, SITE_ID));
+			expect(res.status).toBe(200);
+			expect(native.calls).toBe(1);
+		});
+	});
+
 	describe("remote routes over the relay", () => {
 		const ROUTE_A = "peer-a:bedrock-main:m1";
 		const ROUTE_B = "peer-b:bedrock-share:m1";

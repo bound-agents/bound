@@ -18,6 +18,8 @@ import {
 	normalizeModelKey,
 	type RouteRequest,
 	type StreamChunk,
+	type TurnMode,
+	turnModeExcludes,
 } from "@bound/llm";
 import { classifyRouteError, getLlmRetryAfterMs } from "@bound/loop";
 import {
@@ -69,6 +71,8 @@ export type ModelResolution =
 			// a resolution that can't determine the window is a `kind: "error"`,
 			// never a live resolution carrying a guessed default.
 			max_context: number;
+			/** Turn mode of the picked route (R-ET1); absent means `native`. */
+			turnMode?: TurnMode;
 			/**
 			 * Set when thread stickiness resolved onto a refusal SUBSTITUTE (§7.3
 			 * step 4, R-RT20): the originally requested logical model, so the loop
@@ -97,6 +101,8 @@ export type ModelResolution =
 			/** Mirrored from the serving host's `HostModelEntry.reasoning` advertisement. */
 			reasoning?: { supported: boolean; effort_values?: string[] };
 			max_context: number;
+			/** Turn mode advertised with the picked route (R-ET2); absent means `native`. */
+			turnMode?: TurnMode;
 			/** See the local variant: the requested logical model a sticky substitute serves. */
 			substitutedFrom?: string;
 			/**
@@ -224,6 +230,7 @@ function buildLocalResolution(
 		systemPromptSuffix: modelRouter.getSystemPromptSuffix(modelId),
 		cacheTtl: modelRouter.getCacheTtl(modelId),
 		max_context,
+		...(modelRouter.getTurnMode(modelId) === "external" ? { turnMode: "external" as const } : {}),
 	};
 }
 
@@ -695,7 +702,9 @@ function resolveModelRoute(
 	const compatibleLocalIds = localIdsForHint.filter(
 		(id) =>
 			(modelRouter.getEffectiveCapabilities(id)?.modality === "decision") ===
-			(requirements.modality === "decision"),
+				(requirements.modality === "decision") &&
+			// R-ET20: an external route serves neither caller-run tools nor decisions.
+			!turnModeExcludes(modelRouter.getTurnMode(id), requirements),
 	);
 	const preferredLocal = modelRouter.resolveLocalBackendIdForHint(effectiveModelId);
 	const primaryLocalModelId =
@@ -821,7 +830,10 @@ function resolveModelRoute(
 		// Phase 2: Qualify (local)
 		{
 			const caps = modelRouter.getEffectiveCapabilities(localModelId);
-			const unmet = caps ? getUnmetCapabilities(caps, requirements) : Object.keys(requirements);
+			// `caller_runs_tools` is about turn mode, checked above, not a capability.
+			const unmet = caps
+				? getUnmetCapabilities(caps, requirements)
+				: Object.keys(requirements).filter((key) => key !== "caller_runs_tools");
 
 			if (unmet.length > 0) {
 				// A capable route for this model takes priority over general capability rerouting.
@@ -942,6 +954,7 @@ function resolveModelRoute(
 				maxOutputTokens: anyRemote.hosts[0]?.maxOutputTokens,
 				reasoning: anyRemote.hosts[0]?.reasoning,
 				max_context,
+				...(anyRemote.hosts[0]?.turnMode === "external" ? { turnMode: "external" as const } : {}),
 			};
 		}
 		return {
@@ -973,11 +986,18 @@ function resolveModelRoute(
 		if (!availableModalities.has(requirements.modality ?? "chat")) {
 			return modalityMismatch(effectiveModelId, requirements);
 		}
+		if (servedOnlyByExcludedExternalRoutes(effectiveModelId, modelRouter, db, requirements)) {
+			return externalTurnMismatch(
+				`Model "${effectiveModelId}" is served only by routes that run whole turns in an external harness; they serve neither requests whose caller runs the tools nor decision calls`,
+				requirements,
+			);
+		}
 		const routes = describeUnavailableLocalRoutes(
 			effectiveModelId,
 			modelRouter,
 			operatorDrainedRouteIds,
 			requirements.modality,
+			requirements.tool_use || requirements.caller_runs_tools,
 		);
 		const states = [
 			...routes.states,
@@ -988,6 +1008,7 @@ function resolveModelRoute(
 				localSiteId,
 				operatorDrainedRouteIds,
 				requirements.modality,
+				requirements.tool_use || requirements.caller_runs_tools,
 			),
 		].map(formatRouteState);
 		// Named route states say why; the generic remote error is the fallback only
@@ -1028,7 +1049,9 @@ function buildRankedRemoteResolution(
 	const winner = usable[0];
 	if (!winner) return null;
 	const resolution = buildSingleRemoteResolution(winner, modelId);
-	return resolution ? { ...resolution, hosts: usable } : null;
+	if (!resolution) return null;
+	// Relay failover walks these hosts, and it must not cross turn modes (R-ET6).
+	return { ...resolution, hosts: usable.filter((host) => host.turnMode === winner.turnMode) };
 }
 
 /** One route that cannot serve a request right now, and why. */
@@ -1072,12 +1095,15 @@ function describeUnavailableLocalRoutes(
 	modelRouter: ModelRouter,
 	drainedRouteIds: Set<string>,
 	modality: CapabilityRequirements["modality"],
+	/** When set, external routes are skipped: they could not serve the request anyway (R-ET20). */
+	toolUse?: boolean,
 ): { states: IneligibleRoute[]; earliestRecovery: number | null } {
 	const states: IneligibleRoute[] = [];
 	let earliestRecovery: number | null = null;
 	for (const id of modelRouter.listRegisteredBackendIdsForHint(modelId)) {
 		const caps = modelRouter.getEffectiveCapabilities(id);
 		if ((caps?.modality === "decision") !== (modality === "decision")) continue;
+		if (turnModeExcludes(modelRouter.getTurnMode(id), { modality, tool_use: toolUse })) continue;
 		const routeId = modelRouter.getRouteId(id);
 		const label = routeId ?? id;
 		if (routeId && drainedRouteIds.has(routeId)) {
@@ -1124,6 +1150,8 @@ function describeUnavailableRemoteRoutes(
 	localSiteId: string,
 	drainedRouteIds: Set<string>,
 	modality: CapabilityRequirements["modality"],
+	/** When set, external routes are skipped: they could not serve the request anyway (R-ET20). */
+	toolUse?: boolean,
 ): IneligibleRoute[] {
 	const states: IneligibleRoute[] = [];
 	const reachable = hostReachability(db);
@@ -1145,6 +1173,7 @@ function describeUnavailableRemoteRoutes(
 						: null;
 			if (!hostEntry) continue;
 			if ((hostEntry.capabilities?.modality === "decision") !== (modality === "decision")) continue;
+			if (turnModeExcludes(hostEntry.turn_mode, { modality, tool_use: toolUse })) continue;
 			const matches =
 				hostEntry.id === modelId ||
 				hintMatchesLogicalModel(
@@ -1195,12 +1224,68 @@ function modelModalitiesInCluster(
 	onlyRouteId?: string,
 ): Set<"chat" | "decision"> {
 	const modalities = new Set<"chat" | "decision">();
-	const record = (caps?: { modality?: "chat" | "decision" } | null) => {
+	forEachClusterRoute(modelId, modelRouter, db, onlyRouteId, (caps) => {
 		modalities.add(caps?.modality === "decision" ? "decision" : "chat");
+	});
+	return modalities;
+}
+
+/**
+ * True when every route of the requested modality that serves `modelId`
+ * (inventory, readiness and liveness ignored, like modelModalitiesInCluster)
+ * runs whole turns externally and so cannot serve this request (R-ET20). A
+ * model with any native route of that modality returns false, so its errors
+ * keep their existing wording.
+ */
+function servedOnlyByExcludedExternalRoutes(
+	modelId: string,
+	modelRouter: ModelRouter,
+	db: Database,
+	requirements: CapabilityRequirements,
+	onlyRouteId?: string,
+): boolean {
+	let excluded = false;
+	let other = false;
+	forEachClusterRoute(modelId, modelRouter, db, onlyRouteId, (caps, turnMode) => {
+		if ((caps?.modality === "decision") !== (requirements.modality === "decision")) return;
+		if (turnModeExcludes(turnMode, requirements)) excluded = true;
+		else other = true;
+	});
+	return excluded && !other;
+}
+
+/** The request-scoped mismatch for a route that runs whole turns externally (R-ET20). */
+function externalTurnMismatch(
+	error: string,
+	requirements: CapabilityRequirements,
+): ModelResolution {
+	return {
+		kind: "error",
+		error,
+		reason: "capability-mismatch",
+		unmetCapabilities: [requirements.modality === "decision" ? "decision" : "tool_use"],
+		alternatives: [],
 	};
+}
+
+/**
+ * Visits every route registered for `modelId` locally or advertised by any
+ * host (the local hosts row included), staleness-ignored, with its
+ * capabilities and turn mode. A legacy string entry has neither.
+ */
+function forEachClusterRoute(
+	modelId: string,
+	modelRouter: ModelRouter,
+	db: Database,
+	onlyRouteId: string | undefined,
+	visit: (
+		caps: { modality?: "chat" | "decision" } | null | undefined,
+		turnMode: string | undefined,
+	) => void,
+): void {
 	for (const id of modelRouter.listRegisteredBackendIdsForHint(modelId)) {
 		if (!onlyRouteId || modelRouter.getRouteId(id) === onlyRouteId) {
-			record(modelRouter.getEffectiveCapabilities(id));
+			visit(modelRouter.getEffectiveCapabilities(id), modelRouter.getTurnMode(id));
 		}
 	}
 
@@ -1221,7 +1306,7 @@ function modelModalitiesInCluster(
 					!onlyRouteId &&
 					(entry === modelId || hintMatchesLogicalModel(modelId, entry, normalizeModelKey))
 				)
-					record();
+					visit(undefined, undefined);
 			} else if (
 				entry &&
 				typeof entry === "object" &&
@@ -1241,12 +1326,11 @@ function modelModalitiesInCluster(
 						normalizeModelKey,
 					)
 				) {
-					record(hostEntry.capabilities);
+					visit(hostEntry.capabilities, hostEntry.turn_mode);
 				}
 			}
 		}
 	}
-	return modalities;
 }
 
 /** Inline replay uses a bare model name, not a dispatched route. Mixed and
@@ -1360,6 +1444,7 @@ function buildSingleRemoteResolution(
 		maxOutputTokens: host.maxOutputTokens,
 		reasoning: host.reasoning,
 		max_context,
+		...(host.turnMode === "external" ? { turnMode: "external" as const } : {}),
 	};
 }
 
@@ -1386,6 +1471,12 @@ function resolvePinnedRoute(
 		const caps = modelRouter.getEffectiveCapabilities(id);
 		if ((caps?.modality === "decision") !== (requirements.modality === "decision")) {
 			return modalityMismatch(id, requirements);
+		}
+		if (turnModeExcludes(modelRouter.getTurnMode(id), requirements)) {
+			return externalTurnMismatch(
+				`Pinned route "${routeId}" runs whole turns in an external harness; it serves neither requests whose caller runs the tools nor decision calls`,
+				requirements,
+			);
 		}
 		if (modelRouter.isNotReady(id)) {
 			return {
@@ -1414,6 +1505,13 @@ function resolvePinnedRoute(
 	);
 	if (remote.ok) {
 		const host = remote.hosts.find((h) => h.routeId === routeId);
+		// The pinned lookup filters on modality only, so apply R-ET20 here.
+		if (host && turnModeExcludes(host.turnMode, requirements)) {
+			return externalTurnMismatch(
+				`Pinned route "${routeId}" runs whole turns in an external harness; it serves neither requests whose caller runs the tools nor decision calls`,
+				requirements,
+			);
+		}
 		const resolution = host ? buildSingleRemoteResolution(host, effectiveModelId) : null;
 		if (resolution) return resolution;
 	}
@@ -1544,7 +1642,11 @@ function resolveStickyForThread(
 	) {
 		const localRouteId = modelRouter.getRouteId(poolModelId);
 		const caps = modelRouter.getEffectiveCapabilities(poolModelId);
-		const meets = caps && getUnmetCapabilities(caps, requirements).length === 0;
+		const meets =
+			caps &&
+			getUnmetCapabilities(caps, requirements).length === 0 &&
+			// R-ET20: a thread never sticks to an external route for caller-run tools.
+			!turnModeExcludes(modelRouter.getTurnMode(poolModelId), requirements);
 		if (localRouteId && !drained.has(localRouteId) && meets) {
 			eligible.add(localRouteId);
 			localStickyRouteId = localRouteId;

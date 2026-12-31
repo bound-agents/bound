@@ -3993,6 +3993,25 @@ export class RelayProcessor {
 			);
 			return;
 		}
+		// R-ET21: an external route runs whole turns, so it cannot serve a request
+		// whose caller runs the tools, or a decision call (R-ET20). Reuse the
+		// request-scoped rejection code every peer already decodes: it backs off no
+		// route and is never retried on the same route.
+		if (
+			router.getTurnMode(resolvedModelId) === "external" &&
+			(wantsDecision || (Array.isArray(payload.tools) && payload.tools.length > 0))
+		) {
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify({
+					error: `Model "${payload.model}" on this host runs whole turns in an external harness and does not serve ${wantsDecision ? "decision calls" : "requests with tool definitions"} (backend "${resolvedModelId}")`,
+					retriable: false,
+					code: "inference_modality_mismatch",
+				} satisfies ErrorPayload),
+			);
+			return;
+		}
 		// The request's claim on this host's route health, opened in the same tick as the
 		// backend call. A peer's request never holds a trial: only this host claims one.
 		const openRequest = () => router.openRouteRequest({ keys: [resolvedModelId], backend });
