@@ -563,6 +563,9 @@ export class MainAgentLoop extends BoundAgentLoop {
 							contextWindow,
 							truncationTargetTokens,
 							precomputedEstimate: storedTokens,
+							// #885: the target covers the whole request, so thinking is
+							// stripped until history fits beside the system prompt and tools.
+							fixedCostTokens: systemTokens + toolTokenEstimate,
 							threadId: this.config.threadId,
 						});
 						if (compactionResult.compacted) {

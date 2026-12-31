@@ -318,6 +318,34 @@ describe("warm-compaction", () => {
 			expect(hasStrippableThinking(messages[0].content as string)).toBe(false);
 		});
 
+		it("#885: counts fixed costs against the target, and a second pass is a no-op", () => {
+			const thinkingContent = JSON.stringify([
+				{ type: "thinking", thinking: "deep reasoning ".repeat(2000) },
+				{ type: "tool_use", id: "call_f", name: "bash", input: {} },
+			]);
+			const build = (): LLMMessage[] => [
+				{ role: "tool_call", content: thinkingContent },
+				{ role: "user", content: "now" },
+				{ role: "assistant", content: "now" },
+			];
+			const base = { recentWindow: 4, contextWindow: 200_000, truncationTargetTokens: 10_000 };
+
+			// History alone fits the target: nothing is stripped.
+			const historyOnly = build();
+			expect(compactStoredMessagesInPlace(historyOnly, base).thinkingStripped).toBe(0);
+
+			// With fixed costs the whole request is over target: thinking goes.
+			const withFixed = build();
+			const opts = { ...base, fixedCostTokens: 9_000 };
+			const first = compactStoredMessagesInPlace(withFixed, opts);
+			expect(first.thinkingStripped).toBe(1);
+			expect(hasStrippableThinking(withFixed[0].content as string)).toBe(false);
+			const snapshot = withFixed.map((m) => m.content);
+			const second = compactStoredMessagesInPlace(withFixed, opts);
+			expect(second.compacted).toBe(false);
+			expect(withFixed.map((m) => m.content)).toEqual(snapshot);
+		});
+
 		it("returns compacted=false when nothing was changed", () => {
 			const messages: LLMMessage[] = [
 				{ role: "user", content: "small" },

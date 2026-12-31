@@ -112,6 +112,12 @@ export interface CompactStoredMessagesOptions {
 	 */
 	precomputedEstimate?: number;
 	/**
+	 * #885: tokens the request carries beside `messages` (system prompt and
+	 * tool schemas). `truncationTargetTokens` budgets the whole request, so
+	 * the thinking-strip threshold is the target minus these. Defaults to 0.
+	 */
+	fixedCostTokens?: number;
+	/**
 	 * #482: thread scope for stub recovery queries. A stub always names the
 	 * thread; when the exact source row id is known it names that row too.
 	 */
@@ -144,9 +150,9 @@ export interface CompactStoredMessagesResult {
  *     exact row id from `source-locator.ts` (falling back to a thread-scoped
  *     `tool_name` listing) so the agent can recover full content via `query`.
  *     Offload pointers and tool_results without a tool_use_id are left alone.
- *  2. If the post-step-1 token estimate still exceeds `truncationTargetTokens`,
- *     walk older `tool_call` messages and strip thinking blocks. Stops as soon
- *     as the estimate falls below the threshold.
+ *  2. If the post-step-1 token estimate plus `fixedCostTokens` still exceeds
+ *     `truncationTargetTokens`, walk older `tool_call` messages and strip
+ *     thinking blocks. Stops as soon as the request falls within the target.
  *
  * Idempotent: a second call on already-compacted content produces no further
  * changes.
@@ -216,7 +222,7 @@ export function compactStoredMessagesInPlace(
 	}
 
 	// Step 2: thinking strip if still over threshold.
-	const thinkingThreshold = opts.truncationTargetTokens;
+	const thinkingThreshold = opts.truncationTargetTokens - (opts.fixedCostTokens ?? 0);
 	// Reuse caller's pre-computed sum when available (warm-path budget gate
 	// already tokenized the array). Apply Step 1 savings to get the
 	// post-step-1 estimate without re-summing.

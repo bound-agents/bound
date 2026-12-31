@@ -1800,6 +1800,88 @@ describe("warm-cold-path", () => {
 			expect(compactedToolResult?.content as string).toContain(oversizedToolUseId);
 		});
 
+		it("#885: strips thinking when history fits the target but the whole request does not", async () => {
+			// History alone (~100k tokens, almost all of it one thinking block) fits
+			// the 192k target, but the system prompt (~100k tokens) pushes the whole
+			// request over it. Stripping the old thinking block brings the request
+			// back under target, so the turn must stay warm.
+			const now = new Date().toISOString();
+			globalDb.run(
+				"INSERT INTO threads (id, user_id, interface, host_origin, color, title, summary, summary_through, summary_model_id, extracted_through, created_at, last_message_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				[
+					globalThreadId,
+					globalUserId,
+					"web",
+					"local",
+					0,
+					"Fixed Cost",
+					null,
+					null,
+					null,
+					null,
+					now,
+					now,
+					now,
+					0,
+				],
+			);
+			const varied = (size: number, seed: string) => {
+				const words = `${seed} the quick brown fox jumps over the lazy dog. `;
+				return words.repeat(Math.ceil(size / words.length)).slice(0, size);
+			};
+			const toolUseId = "tooluse_fixed_cost_885";
+			const seededMessages: LLMMessage[] = [
+				{ role: "user", content: "Think hard, then run a tool" },
+				{
+					role: "tool_call",
+					content: JSON.stringify([
+						{ type: "thinking", thinking: varied(520_000, "ponder"), signature: "sig" },
+						{ type: "tool_use", id: toolUseId, name: "bash", input: { command: "ls" } },
+					]),
+				},
+				{ role: "tool_result", tool_use_id: toolUseId, content: "ok" },
+				{ role: "assistant", content: "done" },
+				{ role: "cache", content: "" },
+			];
+			const sharedStore = new InMemoryTurnStateStore();
+			sharedStore.set(globalThreadId, {
+				messages: seededMessages,
+				systemPrompt: varied(520_000, "system"),
+				cacheMessagePositions: [seededMessages.length - 1],
+				fixedCacheIdx: seededMessages.length - 1,
+				promptSources: { summaries: [], memories: [] },
+				history: {
+					lastMessageCreatedAt: new Date(Date.now() - 5_000).toISOString(),
+					liveCount: 0,
+					editSeq: 0,
+				},
+				key: seededKey(),
+				debugSections: [],
+			});
+			globalDb.run(
+				"INSERT INTO messages (id, thread_id, role, content, model_id, tool_name, created_at, modified_at, host_origin, deleted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				[randomUUID(), globalThreadId, "user", "Follow-up", null, null, now, now, "local", 0],
+			);
+
+			const mockBackend = new MockLLMBackend();
+			mockBackend.setTextResponse("warm");
+			const pathLogs: CachePathLog[] = [];
+			const loop = new MainAgentLoop(
+				makeCtx(pathLogs, sharedStore),
+				createMockSandbox(),
+				createMockRouter(mockBackend),
+				{ threadId: globalThreadId, userId: globalUserId },
+			);
+			await loop.run();
+
+			expect(pathLogs[0]?.path).toBe("warm");
+			const toolCall = sharedStore
+				.get(globalThreadId)
+				?.messages.find((m) => m.role === "tool_call");
+			expect(toolCall?.content as string).not.toContain('"thinking"');
+			expect(toolCall?.content as string).toContain(toolUseId);
+		});
+
 		describe("warm assemble-context span", () => {
 			let exporter: InMemorySpanExporter;
 			let provider: TracerProvider;
