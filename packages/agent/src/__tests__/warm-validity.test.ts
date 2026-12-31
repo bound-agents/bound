@@ -364,7 +364,196 @@ describe("warm state validity (#884)", () => {
 		resolveDeferredToolResult(db, threadId, "bg", "the background answer", false, SITE);
 		await run();
 		expect(backend.lastWire()).toContain("the background answer");
-		expect(backend.lastWire()).not.toContain("placeholder: running");
+		// #1099: the placeholder the model saw stays; the result follows it as its own message.
+		expect(backend.lastWire()).toContain("placeholder: running");
+		expect(backend.lastWire()).toContain("this is the call's actual result");
+	});
+
+	it("#1099: a background result arriving between turns keeps the sent bytes and the next turn warm", async () => {
+		add("user", "start it", at(1));
+		add(
+			"tool_call",
+			JSON.stringify([{ type: "tool_use", id: "bg", name: "probe", input: {} }]),
+			at(2),
+		);
+		add("tool_result", "placeholder: running", at(3), {
+			toolName: "bg",
+			metadata: '{"background":true}',
+		});
+		await run();
+		const firstSent = JSON.stringify(backend.calls[0].messages);
+		expect(firstSent).toContain("placeholder: running");
+
+		resolveDeferredToolResult(db, threadId, "bg", "the background answer", false, SITE);
+		await run();
+		const second = backend.calls[1].messages;
+		// What the model already saw is a byte-for-byte prefix of the wake turn's request.
+		const prefix = JSON.stringify(second.slice(0, backend.calls[0].messages.length - 1));
+		const sentPrefix = JSON.stringify(
+			backend.calls[0].messages.slice(0, backend.calls[0].messages.length - 1),
+		);
+		expect(paths[1]).toEqual({ path: "warm", reason: "warm-eligible" });
+		expect(prefix).toBe(sentPrefix);
+		expect(backend.lastWire()).toContain("the background answer");
+	});
+
+	describe("#1099 projected background deliveries", () => {
+		const seed = () => {
+			add("user", "start it", at(1));
+			add(
+				"tool_call",
+				JSON.stringify([{ type: "tool_use", id: "bg", name: "probe", input: {} }]),
+				at(2),
+			);
+			return add("tool_result", "placeholder: running", at(3), {
+				toolName: "bg",
+				metadata: '{"background":true}',
+			});
+		};
+		const deliver = () =>
+			resolveDeferredToolResult(db, threadId, "bg", "the background answer", false, SITE);
+		const stable = (i: number, upTo?: number) =>
+			JSON.stringify(
+				backend.calls[i].messages
+					.slice(0, upTo ?? backend.calls[i].messages.length - 1)
+					.filter((m) => m.role !== "cache"),
+			);
+		const count = (s: string, needle: string) => s.split(needle).length - 1;
+
+		it("cold and warm send equal bytes, and a restart sends the result exactly once", async () => {
+			seed();
+			await run();
+			deliver();
+			await run();
+			expect(paths[1]).toEqual({ path: "warm", reason: "warm-eligible" });
+			const warmLen = backend.calls[1].messages.length - 1;
+			store = new InMemoryTurnStateStore();
+			await run();
+			expect(paths[2].path).toBe("cold");
+			const cold = backend.calls[2].messages.filter((m) => m.role !== "cache");
+			const warm = backend.calls[1].messages.slice(0, warmLen).filter((m) => m.role !== "cache");
+			expect(JSON.stringify(cold.slice(0, warm.length))).toBe(JSON.stringify(warm));
+			const wire = backend.lastWire();
+			expect(count(wire, "the background answer")).toBe(1);
+			expect(count(wire, "placeholder: running")).toBe(1);
+			expect(stable(2).length).toBeGreaterThan(0);
+		});
+
+		it("redaction after delivery, before the next turn, keeps the text out", async () => {
+			const id = seed();
+			await run();
+			deliver();
+			expect(redactMessage(db, id, SITE).ok).toBe(true);
+			await run();
+			expect(paths[1].path).toBe("cold");
+			expect(backend.lastWire()).not.toContain("the background answer");
+			expect(backend.lastWire()).not.toContain("placeholder: running");
+		});
+
+		it("redaction after the delivery was sent keeps the text out of later requests", async () => {
+			const id = seed();
+			await run();
+			deliver();
+			await run();
+			expect(backend.lastWire()).toContain("the background answer");
+			expect(redactMessage(db, id, SITE).ok).toBe(true);
+			await run();
+			expect(paths[2].path).toBe("cold");
+			expect(backend.lastWire()).not.toContain("the background answer");
+			expect(backend.lastWire()).not.toContain("placeholder: running");
+		});
+
+		it("a purge of the delivered row hides the placeholder and the result", async () => {
+			const id = seed();
+			await run();
+			deliver();
+			await run();
+			add("purge", JSON.stringify({ target_ids: [id], summary: "probe ran" }), now());
+			await run();
+			expect(paths[2].path).toBe("cold");
+			expect(backend.lastWire()).not.toContain("the background answer");
+			expect(backend.lastWire()).not.toContain("placeholder: running");
+		});
+
+		for (const [owner, visible] of [
+			["u", true],
+			["other", false],
+		] as const) {
+			it(`sends a background image as media, warm and cold, when the file belongs to ${owner}`, async () => {
+				db.run(
+					"INSERT INTO files (id,path,content,is_binary,size_bytes,created_at,modified_at,created_by) VALUES ('shot','mcp-resource/shot',?,1,5,?,?,?)",
+					["c2VjcmV0", at(0), at(0), owner],
+				);
+				backend = new CapturingBackend(true);
+				router = new ModelRouter(new Map([["model-a", backend]]), "model-a");
+				seed();
+				await run();
+				const content = JSON.stringify([
+					{
+						type: "image",
+						source: { type: "file_ref", file_id: "shot", media_type: "image/png" },
+					},
+				]);
+				resolveDeferredToolResult(db, threadId, "bg", content, false, SITE);
+				await run();
+				store = new InMemoryTurnStateStore();
+				await run();
+				expect(paths[1].path).toBe("warm");
+				expect(paths[2].path).toBe("cold");
+				const sent = [1, 2].map((i) =>
+					backend.calls[i].messages.find(
+						(m) =>
+							m.role === "developer" &&
+							JSON.stringify(m.content).includes("the call's actual result"),
+					),
+				);
+				for (const message of sent) {
+					const blocks = message?.content as Array<{ type: string; source?: { data?: string } }>;
+					expect(Array.isArray(blocks)).toBe(true);
+					expect(blocks[1].type).toBe(visible ? "image" : "text");
+					expect(blocks[1].source?.data).toBe(visible ? "c2VjcmV0" : undefined);
+				}
+				expect(JSON.stringify(sent[1])).toBe(JSON.stringify(sent[0]));
+			});
+		}
+
+		it("a delivery while a turn is running is sent once, after the bytes already sent", async () => {
+			seed();
+			backend.script.push(() => toolCall("call-1"));
+			onProbe = deliver;
+			await run(probeTools());
+			expect(backend.calls).toHaveLength(2);
+			const sentLen = backend.calls[0].messages.filter((m) => m.role !== "cache").length - 1;
+			const history = (i: number) =>
+				JSON.stringify(
+					backend.calls[i].messages.filter((m) => m.role !== "cache").slice(0, sentLen),
+				);
+			expect(history(1)).toBe(history(0));
+			expect(count(backend.lastWire(), "the background answer")).toBe(1);
+			expect(count(backend.lastWire(), "placeholder: running")).toBe(1);
+
+			add("user", "next", now());
+			await run(probeTools());
+			expect(history(2)).toBe(history(0));
+			expect(count(backend.lastWire(), "the background answer")).toBe(1);
+			expect(count(backend.lastWire(), "placeholder: running")).toBe(1);
+		});
+
+		it("an old in-place delivered row renders as before", async () => {
+			add("user", "start it", at(1));
+			add(
+				"tool_call",
+				JSON.stringify([{ type: "tool_use", id: "bg", name: "probe", input: {} }]),
+				at(2),
+			);
+			add("tool_result", "the old answer", at(3), {
+				toolName: "bg",
+				metadata: '{"background_delivered":true}',
+			});
+			await run();
+			expect(backend.lastWire()).toContain('"content":"the old answer"');
+			expect(backend.lastWire()).not.toContain("this is the call's actual result");
+		});
 	});
 
 	it("stays warm when a background result lands on a row the delta still has to read", async () => {

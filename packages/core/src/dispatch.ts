@@ -22,6 +22,7 @@ import {
 	countBackgroundToolCallsByThread,
 	findBackgroundAuxSeed,
 	findBackgroundPlaceholderDeliveryState,
+	findLatestLiveMessageCreatedAtByThread,
 	findMessageById,
 	findToolResultByCallRow,
 	listRunningBackgroundExecutions,
@@ -602,6 +603,18 @@ export function takeEarlyBackgroundResult(
 }
 
 /**
+ * #1099: when a background result is delivered. It is never at or before the
+ * thread's newest live row, so the projected result sorts after everything the
+ * model has already been sent, even when the clock reads earlier than that row.
+ */
+function backgroundDeliveryInstant(db: Database, threadId: string): string {
+	const now = Date.now();
+	const newest = findLatestLiveMessageCreatedAtByThread(db, threadId)?.created_at;
+	const floor = newest ? Date.parse(newest) + 1 : Number.NEGATIVE_INFINITY;
+	return new Date(Number.isFinite(floor) && floor > now ? floor : now).toISOString();
+}
+
+/**
  * Resolve a deferred tool result by updating the placeholder tool_result message
  * with the real content and queueing the wake of its thread, in one transaction:
  * a crash leaves both or neither. Events are emitted after the commit.
@@ -660,6 +673,17 @@ export function resolveDeferredToolResult(
 			// having been present (#220: a placeholder that missed its stamp must
 			// still be resolvable). Any sibling metadata is preserved.
 			const { background: _wasBackground, ...rest } = readMessageMetadata(db, row.id) ?? {};
+			// #1099: keep the text the model already saw and the delivery instant, so the
+			// context projects the result as a new message after the cached history instead
+			// of rewriting the placeholder in place. A repeat delivery keeps the first stamp.
+			const previous = findMessageById(db, row.id);
+			const placeholderStamp =
+				!row.delivered && previous && typeof rest.background_placeholder !== "string"
+					? {
+							background_placeholder: previous.content,
+							background_delivered_at: backgroundDeliveryInstant(db, threadId),
+						}
+					: {};
 			updateRow(
 				db,
 				"messages",
@@ -672,6 +696,7 @@ export function resolveDeferredToolResult(
 						...extraMetadata,
 						// An unlabelled row is recognised by its text, which is now replaced.
 						...(owner && "auxThread" in owner ? { aux_thread: owner.auxThread } : {}),
+						...placeholderStamp,
 						background_delivered: true,
 					}),
 				},

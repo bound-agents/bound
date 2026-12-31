@@ -11,6 +11,7 @@ import type { CapabilityRequirements, ContentBlock, LLMMessage } from "@bound/ll
 import type { Message } from "@bound/shared";
 import { parseDiagnosticJson } from "@bound/shared";
 import { type AnnotationState, annotateMessagesWithTokens } from "./annotation/annotate";
+import { type ProjectedDeliveries, projectBackgroundDeliveries } from "./background-delivery";
 import { readFileRef } from "./file-access";
 import type { ModelResolution } from "./model-resolution";
 import { projectToolResultRows } from "./row-projection";
@@ -379,9 +380,12 @@ export function convertDeltaMessages(
 		state?: AnnotationState;
 		taskId?: string;
 		operatorUserId?: string;
+		/** #1099: delivered rows outside the delta whose results this turn appends. */
+		deliveries?: ReadonlyArray<Message>;
+		onProjected?: (projected: ProjectedDeliveries | null) => void;
 	} = {},
 ): LLMMessage[] {
-	const messages = projectToolResultRows(
+	const projectedRows = projectToolResultRows(
 		rows
 			.filter(
 				(row) => !isYardClientBookkeepingRow(row) && row.role !== "purge" && row.role !== "system",
@@ -396,6 +400,13 @@ export function convertDeltaMessages(
 		options.db,
 		{ taskId: options.taskId, operatorUserId: options.operatorUserId },
 	);
+	const extra = projectToolResultRows(options.deliveries ?? [], options.db, {
+		taskId: options.taskId,
+		operatorUserId: options.operatorUserId,
+	});
+	const deliveries = projectBackgroundDeliveries(projectedRows, extra);
+	options.onProjected?.(deliveries.projected);
+	const messages = deliveries.messages;
 	// Reorder complete delta pairs just like cold. Do not manufacture repair stubs
 	// here: hasOrphanedToolCall must send incomplete windows through full cold repair.
 	const reordered = reorderPass(messages);

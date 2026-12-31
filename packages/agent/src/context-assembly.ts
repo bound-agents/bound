@@ -46,6 +46,7 @@ import { loadAgentName } from "./agent-name";
 import { annotateMessagesWithTokens } from "./annotation";
 import { type AnnotationState, createAnnotationState } from "./annotation/annotate";
 import { formatInstant } from "./annotation/format-instant";
+import { projectBackgroundDeliveries } from "./background-delivery";
 import { createInlineImageBudget, substituteUnsupportedBlocks } from "./content-substitution";
 import { listThreadSatellites } from "./delegation";
 import { buildErrandPin, loadCurrentErrand } from "./errand-pin";
@@ -770,6 +771,8 @@ export interface ContextAssemblyResult {
 	volatileTokenEstimate?: number;
 	/** Present only when `ContextParams.withParts` was set (#1088). */
 	parts?: AssembledContextParts;
+	/** #1099: delivered background rows projected as developer messages, and the latest instant. */
+	projectedDeliveries?: { ids: string[]; through: string };
 }
 
 export interface VolatileContext {
@@ -1914,7 +1917,10 @@ function assembleContextInner(
 	// input — see purge-substitution/__tests__/purge.property.test.ts.
 	const stage2 = startContextStage(historySpan, "context.stage-2-purge-substitution");
 	eventOwner.stage = stage2;
-	const messagesAfterPurge = substitutePurgedMessages({ messages, threadId });
+	// #1099: a delivered background result keeps its placeholder in place and is
+	// shown as a later developer message. After purge, so a purged row shows neither.
+	const deliveries = projectBackgroundDeliveries(substitutePurgedMessages({ messages, threadId }));
+	const messagesAfterPurge = deliveries.messages;
 	stage2.finish();
 	eventOwner.stage = undefined;
 
@@ -2852,6 +2858,7 @@ function assembleContextInner(
 				promptSources,
 				tailSources,
 				...partsFor(truncatedMessages),
+				...(deliveries.projected ? { projectedDeliveries: deliveries.projected } : {}),
 				...(suffixContent !== undefined
 					? { volatileTokenEstimate: countTokens(suffixContent) }
 					: {}),
@@ -2921,6 +2928,7 @@ function assembleContextInner(
 		promptSources,
 		tailSources,
 		...partsFor(outMessages),
+		...(deliveries.projected ? { projectedDeliveries: deliveries.projected } : {}),
 		...(suffixContent !== undefined ? { volatileTokenEstimate: countTokens(suffixContent) } : {}),
 		debug: {
 			contextWindow: contextWindow,

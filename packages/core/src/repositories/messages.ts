@@ -628,6 +628,14 @@ const MESSAGE_PROJECTION_COLUMNS = [
 	"modified_at",
 	"host_origin",
 	sql<string | null>`CASE WHEN role = 'user' THEN metadata
+		WHEN role = 'tool_result' AND json_valid(metadata) AND json_extract(metadata, '$.background_placeholder') IS NOT NULL
+			AND json_extract(metadata, '$.call_message') IS NOT NULL
+		THEN json_object('call_message', json_extract(metadata, '$.call_message'),
+			'background_placeholder', json_extract(metadata, '$.background_placeholder'),
+			'background_delivered_at', json_extract(metadata, '$.background_delivered_at'))
+		WHEN role = 'tool_result' AND json_valid(metadata) AND json_extract(metadata, '$.background_placeholder') IS NOT NULL
+		THEN json_object('background_placeholder', json_extract(metadata, '$.background_placeholder'),
+			'background_delivered_at', json_extract(metadata, '$.background_delivered_at'))
 		WHEN role = 'tool_result' AND json_valid(metadata) AND json_extract(metadata, '$.call_message') IS NOT NULL
 		THEN json_object('call_message', json_extract(metadata, '$.call_message')) END`.as("metadata"),
 ] as const;
@@ -718,6 +726,37 @@ export function hasMessageEditSince(
 		.limit(1);
 	if (through !== undefined) q = q.where("created_at", "<=", through);
 	return getOne(db, q) !== null;
+}
+
+/**
+ * #1099: ids of the messages edited after `editSeq`, optionally only rows created
+ * by `through`. The warm path accepts an edit only when it can name every row.
+ */
+export function listMessageEditIdsSince(
+	db: Database,
+	threadId: string,
+	editSeq: number,
+	through?: string,
+): string[] {
+	let q = queryBuilder
+		.selectFrom("message_edits")
+		.select("message_id")
+		.where("thread_id", "=", threadId)
+		.where("seq", ">", editSeq);
+	if (through !== undefined) q = q.where("created_at", "<=", through);
+	return getAll(db, q.orderBy("seq", "asc")).map((r) => r.message_id);
+}
+
+/**
+ * #1099: no row at or before the mark arrived late or was removed. Edits are
+ * checked separately by the caller, which may accept some of them.
+ */
+export function isThreadRowCountUnchanged(
+	db: Database,
+	threadId: string,
+	mark: ThreadHistoryMark,
+): boolean {
+	return countLiveMessagesThrough(db, threadId, mark.lastMessageCreatedAt) === mark.liveCount;
 }
 
 /** Reads only the partial live index, never message rows; `deleted = 0` must stay a literal. */

@@ -108,6 +108,11 @@ export interface CachedTurnState {
 	 * partition forward (warm never re-tiers) and add their own deltas/stubs.
 	 */
 	reduction?: ContextReductionReport;
+	/**
+	 * #1099: delivered background rows these messages already show as developer
+	 * messages, and the latest delivery instant among them.
+	 */
+	projectedDeliveries?: import("./background-delivery").ProjectedDeliveries;
 }
 
 /**

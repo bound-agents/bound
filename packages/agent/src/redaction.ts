@@ -12,6 +12,7 @@ import {
 	listThreadIdsWithRedactions,
 	type QueuedText,
 	REDACTED_CONTENT,
+	readMessageMetadata,
 	readSummaryInput,
 	updateRow,
 	withTx,
@@ -62,6 +63,20 @@ function eraseMessage(
 				SUPERSEDE,
 			);
 		}
+	}
+	// #1099: the placeholder text goes too, so no later projection can show either copy.
+	const metadata = readMessageMetadata(db, message.id);
+	if (metadata && "background_placeholder" in metadata) {
+		const { background_placeholder: _dropped, ...kept } = metadata;
+		updateRow(
+			db,
+			"messages",
+			message.id,
+			{ content: REDACTED_CONTENT, metadata: JSON.stringify(kept) },
+			siteId,
+			SUPERSEDE,
+		);
+		return;
 	}
 	updateRow(db, "messages", message.id, { content: REDACTED_CONTENT }, siteId, SUPERSEDE);
 }

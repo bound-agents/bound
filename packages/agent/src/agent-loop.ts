@@ -1,6 +1,6 @@
 import {
 	DEFAULT_MODEL_HINT,
-	isThreadHistoryUnchanged,
+	isThreadRowCountUnchanged,
 	listLiveMessageDeltaByThreadSince,
 	readThreadHistoryMark,
 	resolveEffectiveModelHint,
@@ -10,7 +10,6 @@ import type { ContentBlock, LLMMessage } from "@bound/llm";
 import type { ContextDebugInfo, ContextSection } from "@bound/shared";
 import { composeModelSystemPromptSuffix, countContentTokens, formatError } from "@bound/shared";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
-
 import {
 	acquireSummaryBackendWithFallback,
 	convertDeltaMessages,
@@ -20,6 +19,11 @@ import {
 	refreshModelHintAtTurnBoundary,
 } from "./agent-loop-utils";
 import { loadAgentName } from "./agent-name";
+import {
+	acceptableDeliveryEdits,
+	mergeProjectedDeliveries,
+	type ProjectedDeliveries,
+} from "./background-delivery";
 import { BoundAgentLoop, type BoundPreparedFrame } from "./bound-agent-loop";
 import {
 	buildCacheMarkers,
@@ -419,12 +423,26 @@ export class MainAgentLoop extends BoundAgentLoop {
 				operatorUserId: hostOperatorUserId(this.ctx.config),
 			}),
 		};
+		// #1099: edits to cached rows are accepted only when each is a fresh background delivery.
+		let acceptedDeliveries: import("@bound/shared").Message[] = [];
 		const staleReason = this.config.noHistory
 			? "no-history"
 			: warmStateStaleReason(
 					cachedForWarm,
 					warmKey,
-					(history) => isThreadHistoryUnchanged(this.ctx.db, this.config.threadId, history),
+					(history) => {
+						if (!isThreadRowCountUnchanged(this.ctx.db, this.config.threadId, history))
+							return false;
+						const accepted = acceptableDeliveryEdits(
+							this.ctx.db,
+							this.config.threadId,
+							history,
+							cachedForWarm?.projectedDeliveries,
+						);
+						if (accepted === null) return false;
+						acceptedDeliveries = accepted;
+						return true;
+					},
 					(sources) => arePromptSourcesCurrent(this.ctx.db, sources),
 				);
 
@@ -472,13 +490,22 @@ export class MainAgentLoop extends BoundAgentLoop {
 				// per-image and request-wide image caps). Only the DELTA is
 				// substituted — carried messages were already projected on an
 				// earlier turn and are never re-substituted.
+				let deltaProjected: ProjectedDeliveries | null = null;
 				const rawDelta = convertDeltaMessages(deltaRows, {
 					db: this.ctx.db,
 					nowMs: warmAssemblyNowMs,
 					taskId: this.config.taskId,
 					operatorUserId: hostOperatorUserId(this.ctx.config),
 					state: annotationState,
+					deliveries: acceptedDeliveries,
+					onProjected: (p) => {
+						deltaProjected = p;
+					},
 				});
+				// Cold orders a row at or before an already-sent projected result ahead of it.
+				const sentThrough = cached.projectedDeliveries?.through;
+				const deliverySkew =
+					sentThrough !== undefined && deltaRows.some((row) => row.created_at <= sentThrough);
 				const { messages: deltaMessages, substituted: deltaSubstituted } = substituteWarmDelta({
 					delta: rawDelta,
 					carried: cachedForWarm.messages,
@@ -501,11 +528,13 @@ export class MainAgentLoop extends BoundAgentLoop {
 				}
 				storedMessages.push(...deltaMessages);
 
-				if (deltaRequiresCold) {
+				if (deltaRequiresCold || deliverySkew) {
 					// Both missing and late results require full-history tool-pair repair.
-					cachePathReason = deltaRows.some((row) => row.role === "purge")
-						? "purge-message"
-						: "orphaned-tool-call";
+					cachePathReason = deltaRequiresCold
+						? deltaRows.some((row) => row.role === "purge")
+							? "purge-message"
+							: "orphaned-tool-call"
+						: "history-changed";
 					assembleContextSpan.setAttribute("context.warm_bail_reason", cachePathReason);
 					this.clearCachedTurnState();
 					endWarmSpan();
@@ -593,6 +622,10 @@ export class MainAgentLoop extends BoundAgentLoop {
 							annotationState,
 							cacheMessagePositions: newCachePositions,
 							history,
+							projectedDeliveries: mergeProjectedDeliveries(
+								cached.projectedDeliveries,
+								deltaProjected,
+							),
 						});
 						const warmSections = cached.debugSections
 							? rebuildWarmSections({
@@ -800,6 +833,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 				assemblyNowMs,
 				budgetPressure: contextDebug.budgetPressure ?? false,
 				annotationState: result.annotationState,
+				projectedDeliveries: result.projectedDeliveries,
 			});
 		}
 		this.lastContextDebug = contextDebug;
