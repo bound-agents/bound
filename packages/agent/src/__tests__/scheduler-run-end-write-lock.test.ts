@@ -26,6 +26,7 @@ describe("scheduler run-end writes take the write lock first", () => {
 	let siteId: string;
 	let otherErrors: string[];
 	let info: (msg: string) => void;
+	let warn: (msg: string) => void;
 	let error: (msg: string) => void;
 
 	beforeEach(() => {
@@ -41,6 +42,7 @@ describe("scheduler run-end writes take the write lock first", () => {
 		other.run("PRAGMA busy_timeout = 20");
 		otherErrors = [];
 		info = () => {};
+		warn = () => {};
 		error = () => {};
 	});
 
@@ -53,13 +55,17 @@ describe("scheduler run-end writes take the write lock first", () => {
 		cleanupTmpDirSync(tmpDir);
 	});
 
-	function makeScheduler(run: () => Promise<AgentLoopResult>, retryBackoffMs = 50): Scheduler {
+	function makeScheduler(
+		run: () => Promise<AgentLoopResult>,
+		retryBackoffMs = 50,
+		completionWriteRetry = { retries: 3, delayMs: 10 },
+	): Scheduler {
 		const ctx = {
 			db,
 			logger: {
 				debug: () => {},
 				info: (msg: string) => info(msg),
-				warn: () => {},
+				warn: (msg: string) => warn(msg),
 				error: (msg: string) => error(msg),
 			},
 			eventBus: new TypedEventEmitter(),
@@ -75,6 +81,7 @@ describe("scheduler run-end writes take the write lock first", () => {
 			modelValidator: () => ({ ok: true as const }),
 			leaseVerifySettleMs: 0,
 			retryBackoffMs,
+			completionWriteRetry,
 			basePollIntervalMs: 20,
 		} as never);
 	}
@@ -234,15 +241,63 @@ describe("scheduler run-end writes take the write lock first", () => {
 		expect(otherErrors.join()).toContain("database is locked");
 	});
 
-	it("a lock held past busy_timeout still records a finished run as failed (known limit)", async () => {
+	const BUSY_RETRY = "Completion write found the database locked";
+
+	for (const [type, spec] of [
+		["deferred", "manual"],
+		["cron", "0 0 1 1 *"],
+	] as const) {
+		it(`a lock released during the completion retries gives one ${type} run`, async () => {
+			const id = insertTask(type, spec);
+			let runs = 0;
+			let retries = 0;
+			const scheduler = makeScheduler(async () => {
+				runs++;
+				if (runs === 1) other.run("BEGIN IMMEDIATE");
+				return done;
+			});
+			// The lock is released after the first attempt has timed out.
+			warn = (msg) => {
+				if (!msg.includes(BUSY_RETRY)) return;
+				retries++;
+				if (other.inTransaction) other.run("ROLLBACK");
+			};
+			const settled = type === "cron" ? "pending" : "completed";
+			const { stop } = scheduler.start(20);
+			try {
+				await waitFor(() => runs === 1 && running(scheduler) === 0 && row(id).status === settled);
+				await Bun.sleep(100);
+			} finally {
+				stop();
+			}
+			expect(retries).toBe(1);
+			expect(runs).toBe(1);
+			expect(row(id)).toMatchObject({
+				status: settled,
+				error: "",
+				run_count: 1,
+				consecutive_failures: 0,
+			});
+		});
+	}
+
+	it("a lock held through every retry still records the run as failed", async () => {
 		const id = insertTask("deferred", "manual");
 		let runs = 0;
-		const scheduler = makeScheduler(async () => {
-			runs++;
-			if (runs === 1) other.run("BEGIN IMMEDIATE");
-			return done;
-		});
-		// The lock is released once the completion write has failed.
+		let retries = 0;
+		const scheduler = makeScheduler(
+			async () => {
+				runs++;
+				if (runs === 1) other.run("BEGIN IMMEDIATE");
+				return done;
+			},
+			50,
+			{ retries: 2, delayMs: 10 },
+		);
+		warn = (msg) => {
+			if (msg.includes(BUSY_RETRY)) retries++;
+		};
+		// The lock is released once the completion write has given up.
 		error = (msg) => {
 			if (msg.includes("Task hard-failed") && other.inTransaction) other.run("ROLLBACK");
 		};
@@ -252,7 +307,100 @@ describe("scheduler run-end writes take the write lock first", () => {
 		} finally {
 			stop();
 		}
-		// The first run finished, but its completion write timed out, so it ran again.
+		expect(retries).toBe(2);
+		// No safer outcome is available without the write lock: the run is retried.
 		expect(runs).toBe(2);
+	});
+
+	it("an error other than a lock timeout is not retried", async () => {
+		const id = insertTask("deferred", "manual");
+		let runs = 0;
+		let retries = 0;
+		const errors: string[] = [];
+		const scheduler = makeScheduler(async () => {
+			runs++;
+			if (runs === 1) {
+				const original = db.query.bind(db);
+				(db as unknown as { query: typeof db.query }).query = ((sql: string) => {
+					if (!sql.startsWith("SELECT modified_at FROM tasks WHERE id = ?")) return original(sql);
+					(db as unknown as { query: typeof db.query }).query = original;
+					throw new Error("disk exploded");
+				}) as typeof db.query;
+			}
+			return done;
+		});
+		warn = (msg) => {
+			if (msg.includes(BUSY_RETRY)) retries++;
+		};
+		error = (msg) => errors.push(msg);
+		const { stop } = scheduler.start(20);
+		try {
+			await waitFor(() => row(id).status === "completed" && running(scheduler) === 0);
+		} finally {
+			stop();
+		}
+		expect(retries).toBe(0);
+		expect(errors.join()).toContain("Task hard-failed");
+		expect(runs).toBe(2);
+	});
+
+	it("a lease lost while waiting for the lock stops the retries without a write", async () => {
+		const id = insertTask("deferred", "manual");
+		let runs = 0;
+		let retries = 0;
+		const errors: string[] = [];
+		const scheduler = makeScheduler(async () => {
+			runs++;
+			if (runs === 1) other.run("BEGIN IMMEDIATE");
+			return done;
+		});
+		// Another host takes the run over while this one waits for the lock.
+		warn = (msg) => {
+			if (!msg.includes(BUSY_RETRY)) return;
+			retries++;
+			if (!other.inTransaction) return;
+			other.run("UPDATE tasks SET lease_id = 'stolen' WHERE id = ?", [id]);
+			other.run("COMMIT");
+		};
+		error = (msg) => errors.push(msg);
+		const { stop } = scheduler.start(20);
+		try {
+			await waitFor(() => retries === 1 && running(scheduler) === 0);
+			await Bun.sleep(100);
+		} finally {
+			stop();
+		}
+		expect(runs).toBe(1);
+		expect(errors).toEqual([]);
+		const stored = db
+			.query("SELECT status, lease_id, run_count FROM tasks WHERE id = ?")
+			.get(id) as { status: string; lease_id: string; run_count: number };
+		expect(stored).toEqual({ status: "running", lease_id: "stolen", run_count: 0 });
+	});
+
+	it("a failure write that also finds the lock held does not escape the run", async () => {
+		const id = insertTask("deferred", "manual");
+		let runs = 0;
+		const errors: string[] = [];
+		const scheduler = makeScheduler(
+			async () => {
+				runs++;
+				other.run("BEGIN IMMEDIATE");
+				return done;
+			},
+			50,
+			{ retries: 1, delayMs: 10 },
+		);
+		error = (msg) => errors.push(msg);
+		const { stop } = scheduler.start(20);
+		try {
+			await waitFor(() => runs === 1 && running(scheduler) === 0);
+			await Bun.sleep(50);
+		} finally {
+			stop();
+			other.run("ROLLBACK");
+		}
+		expect(errors.join()).toContain("Task failure not recorded");
+		expect(row(id)).toMatchObject({ status: "running", run_count: 0 });
 	});
 });

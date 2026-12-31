@@ -1040,6 +1040,17 @@ export function taskFireIdempotencyKey(payload: TaskFirePayload): string {
 /** Attempt budget before an infrastructure-failing firing is dead-lettered. */
 const TASK_FIRE_MAX_ATTEMPTS = 3;
 
+/**
+ * Retries of a completion write that times out on the write lock. Each attempt
+ * can wait busy_timeout (5 s), so the worst case is about 3 × 5 s + 2 × 250 ms.
+ */
+const COMPLETION_WRITE_RETRY = { retries: 2, delayMs: 250 };
+
+function isSqliteBusy(error: unknown): boolean {
+	const code = (error as { code?: unknown } | null)?.code;
+	return typeof code === "string" && code.startsWith("SQLITE_BUSY");
+}
+
 /** How long a host without an event retry's deliveries leaves it to the host with them (#943). */
 const EVENT_RETRY_HOLDER_GRACE_MS = 2 * 60_000;
 
@@ -1080,6 +1091,11 @@ export interface SchedulerConfig {
 	clientToolResolver?: (threadId: string) => SchedulerClientToolResolution;
 	/** Override deferred retry backoff (default 5000ms). Useful for tests. */
 	retryBackoffMs?: number;
+	/**
+	 * Retries of a completion write that finds the database locked past
+	 * busy_timeout, and the pause between attempts. Useful for tests.
+	 */
+	completionWriteRetry?: { retries: number; delayMs: number };
 	/** Override the sync settle delay before checking a firing's lease. */
 	leaseVerifySettleMs?: number;
 	/**
@@ -1292,6 +1308,38 @@ export class Scheduler {
 			info.abort.abort(new Error(reason));
 		}
 		return true;
+	}
+
+	/**
+	 * Run a completion write, retrying it while the database stays locked past
+	 * busy_timeout. A rolled-back attempt leaves nothing behind, and the write's
+	 * compare-and-swap on status and lease makes a later attempt safe. Retries stop
+	 * when the run no longer holds its lease (returns false, as a lost CAS does) or
+	 * the scheduler stops (rethrows). The run stays in `runningTasks`, so its
+	 * heartbeat keeps refreshing while it waits.
+	 */
+	private async retryCompletionWrite(
+		taskId: string,
+		leaseId: string,
+		write: () => boolean,
+	): Promise<boolean> {
+		const { retries, delayMs } = this.config.completionWriteRetry ?? COMPLETION_WRITE_RETRY;
+		for (let attempt = 0; ; attempt++) {
+			try {
+				return write();
+			} catch (error) {
+				if (!isSqliteBusy(error) || attempt >= retries || !this.running) throw error;
+				this.ctx.logger.warn("[scheduler] Completion write found the database locked; retrying", {
+					taskId,
+					attempt: attempt + 1,
+					retries,
+				});
+				await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+				// A stop during the pause must not wait out another busy_timeout.
+				if (!this.running) throw error;
+			}
+			if (!verifyLeaseStillHeld(this.ctx.db, taskId, this.ctx.siteId, leaseId).held) return false;
+		}
 	}
 
 	/**
@@ -3138,51 +3186,55 @@ export class Scheduler {
 							this.triggerFailureAdvisory(task, error, newConsecutiveFailures);
 						}
 					} else {
-						const nextRunAt =
-							task.type === "event"
-								? getEventNextRunAt(this.ctx.db, { ...task, thread_id: threadId }, true, 0)
-								: (getCronNextRunAt(task, this.ctx.logger, "completion") ??
-									getHeartbeatNextRunAt(task, this.lastUserInteractionAt, this.ctx.logger));
-						// An event listener with no pending intake is still re-armed, but without a timer.
-						const rearm = task.type === "event" || nextRunAt !== null;
-						// A recurring result and its re-arm must share one outbox entry:
-						// a peer's LWW reducer drops a second write with the same modified_at.
-						// Check status as well as lease so a heartbeat-timeout eviction stays sticky.
-						// #1058: a cancel deferred until this run ended is part of the same row
-						// change, so no peer can receive the re-armed row without it.
 						const db = this.ctx.db;
 						const siteId = this.ctx.siteId;
-						const wrote = withTx(
-							db,
-							() => {
-								const cancel = deferredCancelUpdates(db, siteId, task.id);
-								const written = updateRowIf(
-									db,
-									"tasks",
-									task.id,
-									{ status: "running", lease_id: leaseId, deleted: 0 },
-									{
-										status: rearm ? "pending" : "completed",
-										result: resultStr,
-										error: "",
-										run_count: (task.run_count ?? 0) + 1,
-										last_run_at: completedAt,
-										consecutive_failures: 0,
-										...(rearm && {
-											next_run_at: nextRunAt,
-											claimed_by: null,
-											claimed_at: null,
-											lease_id: null,
-										}),
-										...cancel,
-									},
-									siteId,
-								);
-								if (written && cancel) settleDeferredCancel(db, siteId, task.id);
-								return written;
-							},
-							{ immediate: true },
-						);
+						let nextRunAt: string | null = null;
+						const writeCompletion = () =>
+							withTx(
+								db,
+								() => {
+									// Computed in the write, so a retried write re-arms from when it lands.
+									nextRunAt =
+										task.type === "event"
+											? getEventNextRunAt(db, { ...task, thread_id: threadId }, true, 0)
+											: (getCronNextRunAt(task, this.ctx.logger, "completion") ??
+												getHeartbeatNextRunAt(task, this.lastUserInteractionAt, this.ctx.logger));
+									// An event listener with no pending intake is still re-armed, but without a timer.
+									const rearm = task.type === "event" || nextRunAt !== null;
+									// A recurring result and its re-arm must share one outbox entry:
+									// a peer's LWW reducer drops a second write with the same modified_at.
+									// Check status as well as lease so a heartbeat-timeout eviction stays sticky.
+									// #1058: a cancel deferred until this run ended is part of the same row
+									// change, so no peer can receive the re-armed row without it.
+									const cancel = deferredCancelUpdates(db, siteId, task.id);
+									const written = updateRowIf(
+										db,
+										"tasks",
+										task.id,
+										{ status: "running", lease_id: leaseId, deleted: 0 },
+										{
+											status: rearm ? "pending" : "completed",
+											result: resultStr,
+											error: "",
+											run_count: (task.run_count ?? 0) + 1,
+											last_run_at: completedAt,
+											consecutive_failures: 0,
+											...(rearm && {
+												next_run_at: nextRunAt,
+												claimed_by: null,
+												claimed_at: null,
+												lease_id: null,
+											}),
+											...cancel,
+										},
+										siteId,
+									);
+									if (written && cancel) settleDeferredCancel(db, siteId, task.id);
+									return written;
+								},
+								{ immediate: true },
+							);
+						const wrote = await this.retryCompletionWrite(task.id, leaseId, writeCompletion);
 
 						if (!wrote) {
 							schedulerOutcome = "lease_lost";
@@ -3247,9 +3299,19 @@ export class Scheduler {
 					error: errorMsg,
 				});
 
-				const newConsecutiveFailures = this.persistTaskFailure(task, leaseId, errorMsg, {
-					kind: "hard error",
-				});
+				let newConsecutiveFailures: number | null;
+				try {
+					newConsecutiveFailures = this.persistTaskFailure(task, leaseId, errorMsg, {
+						kind: "hard error",
+					});
+				} catch (persistError) {
+					// The row keeps this run's lease; eviction ends it once heartbeats stop.
+					this.ctx.logger.error("[scheduler] Task failure not recorded", {
+						taskId: task.id,
+						error: formatError(persistError),
+					});
+					return;
+				}
 				if (newConsecutiveFailures !== null) {
 					if (newConsecutiveFailures === task.alert_threshold) {
 						this.triggerFailureAdvisory(task, errorMsg, newConsecutiveFailures);
