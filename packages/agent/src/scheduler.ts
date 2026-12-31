@@ -1546,88 +1546,92 @@ export class Scheduler {
 					const newConsecutiveFailures = (task.consecutive_failures ?? 0) + 1;
 					let nextRunAtIso: string | null = null;
 
-					const committed = withTx(this.ctx.db, () => {
-						// Per-type next_run_at computation (reads and computation happen here; they're inside the tx).
-						switch (task.type) {
-							case "cron": {
-								if (task.trigger_spec) {
-									try {
-										const cronExpr = extractCronExpression(task.trigger_spec);
-										nextRunAtIso = computeNextRunAt(cronExpr, new Date()).toISOString();
-									} catch (e) {
-										this.ctx.logger.error(
-											"[scheduler] Failed to compute next cron time during eviction",
-											{
-												error: formatError(e),
-												taskId: task.id,
-											},
-										);
-										nextRunAtIso = null;
+					const committed = withTx(
+						this.ctx.db,
+						() => {
+							// Per-type next_run_at computation (reads and computation happen here; they're inside the tx).
+							switch (task.type) {
+								case "cron": {
+									if (task.trigger_spec) {
+										try {
+											const cronExpr = extractCronExpression(task.trigger_spec);
+											nextRunAtIso = computeNextRunAt(cronExpr, new Date()).toISOString();
+										} catch (e) {
+											this.ctx.logger.error(
+												"[scheduler] Failed to compute next cron time during eviction",
+												{
+													error: formatError(e),
+													taskId: task.id,
+												},
+											);
+											nextRunAtIso = null;
+										}
 									}
+									break;
 								}
-								break;
-							}
 
-							case "heartbeat":
-							case "consolidation": {
-								nextRunAtIso = computeHeartbeatNextRunAt(task, this.lastUserInteractionAt);
-								break;
-							}
+								case "heartbeat":
+								case "consolidation": {
+									nextRunAtIso = computeHeartbeatNextRunAt(task, this.lastUserInteractionAt);
+									break;
+								}
 
-							case "event": {
-								// The durable spool is the sole intake store, drained by
-								// buildEventWakeupContent's claim/ack, so a failed event task does
-								// not self-rearm on a backlog count.
-								nextRunAtIso = null;
-								break;
-							}
-
-							case "deferred": {
-								// R-LR3 deferred-task parity with retryDeferredTask's linear backoff.
-								// RFC formula: now + DEFERRED_RETRY_BACKOFF_MS_DEFAULT * (consecutive_failures + 1).
-								// The (consecutive_failures + 1) here is `newConsecutiveFailures` — the value
-								// we are about to write. Capped at DEFERRED_MAX_RETRIES so deferred tasks that
-								// continue to fail eventually park at status='failed' permanently.
-								if (newConsecutiveFailures > DEFERRED_MAX_RETRIES) {
-									// Don't reschedule — leave as failed permanently; recovery clears claim only.
+								case "event": {
+									// The durable spool is the sole intake store, drained by
+									// buildEventWakeupContent's claim/ack, so a failed event task does
+									// not self-rearm on a backlog count.
 									nextRunAtIso = null;
-								} else {
-									nextRunAtIso = new Date(
-										nowMs + DEFERRED_RETRY_BACKOFF_MS_DEFAULT * newConsecutiveFailures,
-									).toISOString();
+									break;
 								}
-								break;
+
+								case "deferred": {
+									// R-LR3 deferred-task parity with retryDeferredTask's linear backoff.
+									// RFC formula: now + DEFERRED_RETRY_BACKOFF_MS_DEFAULT * (consecutive_failures + 1).
+									// The (consecutive_failures + 1) here is `newConsecutiveFailures` — the value
+									// we are about to write. Capped at DEFERRED_MAX_RETRIES so deferred tasks that
+									// continue to fail eventually park at status='failed' permanently.
+									if (newConsecutiveFailures > DEFERRED_MAX_RETRIES) {
+										// Don't reschedule — leave as failed permanently; recovery clears claim only.
+										nextRunAtIso = null;
+									} else {
+										nextRunAtIso = new Date(
+											nowMs + DEFERRED_RETRY_BACKOFF_MS_DEFAULT * newConsecutiveFailures,
+										).toISOString();
+									}
+									break;
+								}
+
+								default: {
+									this.ctx.logger.error("[scheduler] eviction: unknown task type", {
+										taskId: task.id,
+										type: task.type,
+									});
+									// Don't write — let the throw bubble up and roll back the (empty) transaction.
+									throw new Error(`Unknown task type: ${task.type}`);
+								}
 							}
 
-							default: {
-								this.ctx.logger.error("[scheduler] eviction: unknown task type", {
-									taskId: task.id,
-									type: task.type,
-								});
-								// Don't write — let the throw bubble up and roll back the (empty) transaction.
-								throw new Error(`Unknown task type: ${task.type}`);
-							}
-						}
-
-						// Single updateRowIf — emits exactly one change_log entry. CAS precondition gates on
-						// status='running' so a concurrent local write losing the lease can't double-evict.
-						return updateRowIf(
-							this.ctx.db,
-							"tasks",
-							task.id,
-							{ status: "running" },
-							{
-								status: "pending",
-								error: EVICTION_ERROR,
-								consecutive_failures: newConsecutiveFailures,
-								next_run_at: nextRunAtIso,
-								claimed_by: null,
-								claimed_at: null,
-								lease_id: null,
-							},
-							this.ctx.siteId,
-						);
-					});
+							// Single updateRowIf — emits exactly one change_log entry. CAS precondition gates on
+							// status='running' so a concurrent local write losing the lease can't double-evict.
+							return updateRowIf(
+								this.ctx.db,
+								"tasks",
+								task.id,
+								{ status: "running" },
+								{
+									status: "pending",
+									error: EVICTION_ERROR,
+									consecutive_failures: newConsecutiveFailures,
+									next_run_at: nextRunAtIso,
+									claimed_by: null,
+									claimed_at: null,
+									lease_id: null,
+								},
+								this.ctx.siteId,
+							);
+						},
+						{ immediate: true },
+					);
 
 					if (committed) {
 						// Failure-advisory trigger AFTER commit (invariant #6: events after commit).
@@ -2191,62 +2195,68 @@ export class Scheduler {
 			| { kind: "model validation failure"; park: boolean },
 	): number | null {
 		const { db, logger, siteId } = this.ctx;
-		const persisted = withTx(db, () => {
-			const current = findTaskById(db, task.id);
-			if (
-				!current ||
-				current.lease_id !== leaseId ||
-				current.status !== "running" ||
-				current.deleted
-			) {
-				return null;
-			}
-			const consecutiveFailures = (current.consecutive_failures ?? 0) + 1;
-			const park = outcome.kind === "model validation failure" && outcome.park;
-			const retry = park
-				? null
-				: getDeferredRetry(current, consecutiveFailures, this.config.retryBackoffMs);
-			const nextRunAt = park
-				? null
-				: current.type === "event"
-					? getEventNextRunAt(db, current, false, consecutiveFailures)
-					: (getCronNextRunAt(current, logger, outcome.kind) ??
-						getHeartbeatNextRunAt(current, this.lastUserInteractionAt, logger) ??
-						retry?.nextRunAt ??
-						null);
-			const rearm = !park && (current.type === "event" || nextRunAt !== null);
-			// LWW drops separate writes carrying the same modified_at. Replicate the
-			// failure, counters, and re-arm together while this firing owns the row.
-			const storedError = carryInterruption(error, current.error);
-			// #1058: a cancel deferred until this run ended is part of the same row change.
-			const cancel = deferredCancelUpdates(db, siteId, task.id);
-			const wrote = updateRowIf(
-				db,
-				"tasks",
-				task.id,
-				{ status: "running", lease_id: leaseId, deleted: 0 },
-				{
-					status: rearm ? "pending" : "failed",
-					error: park ? `parked (${MODEL_UNRESOLVABLE_PARK_REASON}): ${storedError}` : storedError,
-					consecutive_failures: consecutiveFailures,
-					...(outcome.kind === "soft error" && {
-						result: outcome.result,
-						run_count: (current.run_count ?? 0) + 1,
-						last_run_at: outcome.completedAt,
-					}),
-					...((rearm || park) && {
-						next_run_at: nextRunAt,
-						claimed_by: null,
-						claimed_at: null,
-						lease_id: null,
-					}),
-					...cancel,
-				},
-				siteId,
-			);
-			if (wrote && cancel) settleDeferredCancel(db, siteId, task.id);
-			return wrote ? { consecutiveFailures, retry: cancel ? null : retry, park } : null;
-		});
+		const persisted = withTx(
+			db,
+			() => {
+				const current = findTaskById(db, task.id);
+				if (
+					!current ||
+					current.lease_id !== leaseId ||
+					current.status !== "running" ||
+					current.deleted
+				) {
+					return null;
+				}
+				const consecutiveFailures = (current.consecutive_failures ?? 0) + 1;
+				const park = outcome.kind === "model validation failure" && outcome.park;
+				const retry = park
+					? null
+					: getDeferredRetry(current, consecutiveFailures, this.config.retryBackoffMs);
+				const nextRunAt = park
+					? null
+					: current.type === "event"
+						? getEventNextRunAt(db, current, false, consecutiveFailures)
+						: (getCronNextRunAt(current, logger, outcome.kind) ??
+							getHeartbeatNextRunAt(current, this.lastUserInteractionAt, logger) ??
+							retry?.nextRunAt ??
+							null);
+				const rearm = !park && (current.type === "event" || nextRunAt !== null);
+				// LWW drops separate writes carrying the same modified_at. Replicate the
+				// failure, counters, and re-arm together while this firing owns the row.
+				const storedError = carryInterruption(error, current.error);
+				// #1058: a cancel deferred until this run ended is part of the same row change.
+				const cancel = deferredCancelUpdates(db, siteId, task.id);
+				const wrote = updateRowIf(
+					db,
+					"tasks",
+					task.id,
+					{ status: "running", lease_id: leaseId, deleted: 0 },
+					{
+						status: rearm ? "pending" : "failed",
+						error: park
+							? `parked (${MODEL_UNRESOLVABLE_PARK_REASON}): ${storedError}`
+							: storedError,
+						consecutive_failures: consecutiveFailures,
+						...(outcome.kind === "soft error" && {
+							result: outcome.result,
+							run_count: (current.run_count ?? 0) + 1,
+							last_run_at: outcome.completedAt,
+						}),
+						...((rearm || park) && {
+							next_run_at: nextRunAt,
+							claimed_by: null,
+							claimed_at: null,
+							lease_id: null,
+						}),
+						...cancel,
+					},
+					siteId,
+				);
+				if (wrote && cancel) settleDeferredCancel(db, siteId, task.id);
+				return wrote ? { consecutiveFailures, retry: cancel ? null : retry, park } : null;
+			},
+			{ immediate: true },
+		);
 		if (!persisted) return null;
 		if (persisted.park) {
 			logger.warn(`[scheduler] parked task: ${MODEL_UNRESOLVABLE_PARK_REASON}`, {
@@ -2740,26 +2750,30 @@ export class Scheduler {
 						);
 						const db = this.ctx.db;
 						const siteId = this.ctx.siteId;
-						const released = withTx(db, () => {
-							const cancel = deferredCancelUpdates(db, siteId, task.id);
-							const wrote = updateRowIf(
-								db,
-								"tasks",
-								task.id,
-								{ status: "running", lease_id: leaseId, deleted: 0 },
-								{
-									status: "pending",
-									next_run_at: null,
-									claimed_by: null,
-									claimed_at: null,
-									lease_id: null,
-									...cancel,
-								},
-								siteId,
-							);
-							if (wrote && cancel) settleDeferredCancel(db, siteId, task.id);
-							return wrote;
-						});
+						const released = withTx(
+							db,
+							() => {
+								const cancel = deferredCancelUpdates(db, siteId, task.id);
+								const wrote = updateRowIf(
+									db,
+									"tasks",
+									task.id,
+									{ status: "running", lease_id: leaseId, deleted: 0 },
+									{
+										status: "pending",
+										next_run_at: null,
+										claimed_by: null,
+										claimed_at: null,
+										lease_id: null,
+										...cancel,
+									},
+									siteId,
+								);
+								if (wrote && cancel) settleDeferredCancel(db, siteId, task.id);
+								return wrote;
+							},
+							{ immediate: true },
+						);
 						if (!released) schedulerOutcome = "lease_lost";
 						this.runningTasks.delete(task.id);
 						return;
@@ -3138,33 +3152,37 @@ export class Scheduler {
 						// change, so no peer can receive the re-armed row without it.
 						const db = this.ctx.db;
 						const siteId = this.ctx.siteId;
-						const wrote = withTx(db, () => {
-							const cancel = deferredCancelUpdates(db, siteId, task.id);
-							const written = updateRowIf(
-								db,
-								"tasks",
-								task.id,
-								{ status: "running", lease_id: leaseId, deleted: 0 },
-								{
-									status: rearm ? "pending" : "completed",
-									result: resultStr,
-									error: "",
-									run_count: (task.run_count ?? 0) + 1,
-									last_run_at: completedAt,
-									consecutive_failures: 0,
-									...(rearm && {
-										next_run_at: nextRunAt,
-										claimed_by: null,
-										claimed_at: null,
-										lease_id: null,
-									}),
-									...cancel,
-								},
-								siteId,
-							);
-							if (written && cancel) settleDeferredCancel(db, siteId, task.id);
-							return written;
-						});
+						const wrote = withTx(
+							db,
+							() => {
+								const cancel = deferredCancelUpdates(db, siteId, task.id);
+								const written = updateRowIf(
+									db,
+									"tasks",
+									task.id,
+									{ status: "running", lease_id: leaseId, deleted: 0 },
+									{
+										status: rearm ? "pending" : "completed",
+										result: resultStr,
+										error: "",
+										run_count: (task.run_count ?? 0) + 1,
+										last_run_at: completedAt,
+										consecutive_failures: 0,
+										...(rearm && {
+											next_run_at: nextRunAt,
+											claimed_by: null,
+											claimed_at: null,
+											lease_id: null,
+										}),
+										...cancel,
+									},
+									siteId,
+								);
+								if (written && cancel) settleDeferredCancel(db, siteId, task.id);
+								return written;
+							},
+							{ immediate: true },
+						);
 
 						if (!wrote) {
 							schedulerOutcome = "lease_lost";
