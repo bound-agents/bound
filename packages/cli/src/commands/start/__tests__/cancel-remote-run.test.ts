@@ -92,6 +92,8 @@ async function startHost(
 	const db = new Database(":memory:");
 	applySchema(db);
 	applyMetricsSchema(db);
+	// Startup stores the site ID before the server exists (#1084).
+	db.run("INSERT INTO host_meta (key, value) VALUES ('site_id', ?)", [siteId]);
 	seed(db, options);
 	const bus = new TypedEventEmitter();
 	const backgroundTools = new BackgroundToolManager({ db, siteId, eventBus: bus });
@@ -282,6 +284,16 @@ describe("a stop reaches a turn on another host (#1077)", () => {
 		]);
 		// B stopped it with its own local cancel, which leaves its own notice (#1057).
 		expect(notices(b)).toBe(1);
+		// It names the host that acted, as the `hosts` table does (#1084).
+		const notice = b.db
+			.query(
+				"SELECT content, host_origin FROM messages WHERE thread_id = ? AND content LIKE 'Agent cancelled by user%'",
+			)
+			.get(THREAD);
+		expect(notice).toEqual({
+			content: "Agent cancelled by user on host host-b",
+			host_origin: "host-b",
+		});
 		expect(a.runs).toHaveLength(0);
 	}, 20_000);
 

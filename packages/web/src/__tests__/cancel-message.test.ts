@@ -19,9 +19,13 @@ describe("R-E14: Cancel persists system cancellation message with host name", ()
 		db = createDatabase(dbPath);
 		applySchema(db);
 
-		// Set up site_id and host_name in host_meta
+		// A started host has its site ID in host_meta and its name in the hosts table (#1084).
 		db.run("INSERT INTO host_meta (key, value) VALUES (?, ?)", ["site_id", "test-site-123"]);
-		db.run("INSERT INTO host_meta (key, value) VALUES (?, ?)", ["host_name", "test-host"]);
+		db.run("INSERT INTO hosts (site_id, host_name, modified_at, deleted) VALUES (?, ?, ?, 0)", [
+			"test-site-123",
+			"test-host",
+			new Date().toISOString(),
+		]);
 
 		// Create a test user
 		userId = randomUUID();
@@ -94,7 +98,7 @@ describe("R-E14: Cancel persists system cancellation message with host name", ()
 		const cancelMsg = messages[0];
 		expect(cancelMsg.role).toBe("developer");
 		expect(cancelMsg.content).toContain("cancelled");
-		expect(cancelMsg.content).toContain("test-host");
+		expect(cancelMsg.content).toBe("Agent cancelled by user on host test-host");
 		expect(cancelMsg.host_origin).toBe("test-host");
 	});
 });

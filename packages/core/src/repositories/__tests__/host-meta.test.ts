@@ -1,7 +1,7 @@
 import type Database from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createCoreTestDb } from "../../__tests__/test-database";
-import { getHostMetaHostName, getHostMetaSiteId, getHostMetaValue } from "../host-meta";
+import { getHostMetaSiteId, getHostMetaValue } from "../host-meta";
 
 /** host_meta is a local, unsynced key/value table. */
 function setMeta(db: Database, key: string, value: string): void {
@@ -38,17 +38,6 @@ describe("host-meta repository", () => {
 
 		it('falls back to "unknown" when site_id is unset', () => {
 			expect(getHostMetaSiteId(db)).toBe("unknown");
-		});
-	});
-
-	describe("getHostMetaHostName", () => {
-		it("returns the stored host_name", () => {
-			setMeta(db, "host_name", "laptop-1");
-			expect(getHostMetaHostName(db)).toBe("laptop-1");
-		});
-
-		it("returns null (not a fallback string) when host_name is unset", () => {
-			expect(getHostMetaHostName(db)).toBeNull();
 		});
 	});
 });

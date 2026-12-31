@@ -68,7 +68,6 @@ describe("status routes", () => {
 		applySchema(db);
 		applyMetricsSchema(db);
 		db.prepare("INSERT INTO host_meta (key, value) VALUES (?, ?)").run("site_id", SITE);
-		db.prepare("INSERT INTO host_meta (key, value) VALUES (?, ?)").run("host_name", HOST);
 		bus = new TypedEventEmitter();
 	});
 

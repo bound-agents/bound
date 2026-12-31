@@ -5,7 +5,6 @@ import {
 	findFileByIdActive,
 	findFileByPathActive,
 	findFileIdByPathActive,
-	getHostMetaHostName,
 	getSiteId,
 	insertRow,
 	listFilesActiveByCreatedDesc,
@@ -395,7 +394,7 @@ export function createFilesRoutes(db: Database, operatorUserId = "default_web_us
 							: file.type || "application/octet-stream",
 					data: await file.arrayBuffer(),
 					createdBy: operatorUserId,
-					hostOrigin: getHostMetaHostName(db) ?? siteId,
+					hostOrigin: siteId,
 				});
 
 				const result = findFileById(db, fileId) as AgentFile;

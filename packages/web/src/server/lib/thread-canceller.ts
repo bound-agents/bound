@@ -8,10 +8,10 @@ import {
 	cancelQueuedWork,
 	cancelWorkBefore,
 	countWaitingNotifications,
+	findHostSiteIdAndNameById,
 	findLaterTurn,
 	findLiveThreadById,
 	findWaitingTurnMessages,
-	getHostMetaHostName,
 	getPendingClientToolCalls,
 	getSiteId,
 	hasPending,
@@ -288,7 +288,8 @@ export function createThreadCanceller(
 			attempt("notice", () => {
 				if (options?.forwarded && !didSomething) return;
 				const localSiteId = getSiteId(db);
-				const hostNameValue = getHostMetaHostName(db) ?? "unknown";
+				// The name the `hosts` table shows; the site ID if this host has no row yet (#1084).
+				const hostNameValue = findHostSiteIdAndNameById(db, localSiteId)?.host_name ?? localSiteId;
 				const addNotice = (
 					content: string,
 					writer: string,

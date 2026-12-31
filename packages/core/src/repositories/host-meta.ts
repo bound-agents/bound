@@ -14,10 +14,6 @@ export function getHostMetaSiteId(db: Database): string {
 	return getHostMetaValue(db, "site_id") ?? "unknown";
 }
 
-export function getHostMetaHostName(db: Database): string | null {
-	return getHostMetaValue(db, "host_name");
-}
-
 /** `host_meta` key holding the daemon's booted sync crypto status (#427). */
 export const SYNC_CRYPTO_STATUS_KEY = "sync_crypto_status";
 
