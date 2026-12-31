@@ -82,7 +82,7 @@ Every synced row interface extends `SoftDeletable` (`deleted: number`, `0` live 
 |---|---|---|
 | `journal_mode` | `WAL` | Concurrent readers do not block writers. |
 | `foreign_keys` | `ON` | Enforces FK constraints on any local table that declares them; synced tables declare **no** foreign keys (Invariant #20) because sync replay and backfill arrive out of dependency order. |
-| `busy_timeout` | `5000` | Waits up to 5 s on write lock contention before raising `SQLITE_BUSY`. |
+| `busy_timeout` | `5000` | Waits up to 5 s on write lock contention before raising `SQLITE_BUSY`. SQLite skips the wait when a transaction already holds a read view, so `insertRow`, `updateRow`, `updateRowIf`, `softDelete` and `withChangeLog` take the write lock first (`BEGIN IMMEDIATE`). Inside an outer transaction they use a savepoint, and the outer transaction decides. |
 | `synchronous` | `NORMAL` | Safe durability under WAL with fewer `fsync` stalls. |
 | `cache_size` | `-65536` | 64 MiB page cache so scheduler ticks, `durable_work` polls, and `change_log` scans do not thrash SQLite's ~8 MiB default cache. |
 | `mmap_size` | `268435456` | Serves up to 256 MiB of hot pages from kernel-mapped memory rather than `pread` syscalls. |

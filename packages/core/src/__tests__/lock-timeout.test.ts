@@ -4,7 +4,9 @@ import { randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
+import { insertRow, softDelete, updateRow, updateRowIf } from "../change-log";
 import { createDatabase } from "../database";
+import { findMemoryValueByKey } from "../repositories/semantic-memory";
 import { applySchema } from "../schema";
 
 describe("R-W3: Database lock timeout returns error (no deadlock)", () => {
@@ -90,5 +92,48 @@ describe("R-W3: Database lock timeout returns error (no deadlock)", () => {
 		}
 
 		expect(timeoutValue).toBe(5000);
+	});
+
+	describe("a synced write waits for the lock after another connection changed the schema", () => {
+		const SITE = "test-site-123";
+		const entry = (id: string) => {
+			const now = new Date().toISOString();
+			return {
+				id,
+				key: id,
+				value: "v",
+				tier: "default",
+				source: "test",
+				created_at: now,
+				modified_at: now,
+				last_accessed_at: now,
+				deleted: 0,
+			} as never;
+		};
+		const writes: Array<[string, (db: Database) => unknown]> = [
+			["insertRow", (db) => insertRow(db, "semantic_memory", entry("new"), SITE)],
+			["updateRow", (db) => updateRow(db, "semantic_memory", "old", { value: "w" }, SITE)],
+			[
+				"updateRowIf",
+				(db) => updateRowIf(db, "semantic_memory", "old", { value: "v" }, { value: "w" }, SITE),
+			],
+			["softDelete", (db) => softDelete(db, "semantic_memory", "old", SITE)],
+		];
+		for (const [name, write] of writes) {
+			it(name, () => {
+				insertRow(db1, "semantic_memory", entry("old"), SITE);
+				db1.run("PRAGMA busy_timeout = 100");
+				db2 = createDatabase(dbPath);
+				db2.run("CREATE INDEX lock_test_index ON semantic_memory (source, key)");
+				findMemoryValueByKey(db1, "missing");
+				db2.run("BEGIN IMMEDIATE");
+				const startedAt = performance.now();
+				expect(() => write(db1)).toThrow("database is locked");
+				expect(performance.now() - startedAt).toBeGreaterThanOrEqual(50);
+				db2.run("ROLLBACK");
+				write(db1);
+				expect(db1.inTransaction).toBe(false);
+			});
+		}
 	});
 });

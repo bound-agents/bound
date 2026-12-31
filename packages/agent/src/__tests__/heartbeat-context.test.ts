@@ -508,13 +508,15 @@ describe("buildHeartbeatContext", () => {
 			const auditQuery = /MIN\("?timestamp"?\).*FROM "?change_log"?/i;
 			const driftQuery = /SELECT MAX\(rowid\) AS n FROM turns/i;
 			const opts = { siteId, logger };
-			const markerCount = () =>
+			const markers = () =>
 				validationDb
-					.query<{ n: number }, []>(
-						`SELECT COUNT(*) AS n FROM semantic_memory
-					WHERE key IN ('_validation:outbox-audit-last-run', '_validation:stable-prefix-drift-last-run')`,
+					.query<{ key: string }, []>(
+						`SELECT key FROM semantic_memory
+					WHERE key IN ('_validation:outbox-audit-last-run', '_validation:stable-prefix-drift-last-run')
+					ORDER BY key`,
 					)
-					.get()?.n;
+					.all()
+					.map(({ key }) => key);
 
 			await runHeartbeatValidations(validationDb, opts, () => true);
 			const failed = buildDeferredIndexesOffThread(path, {
@@ -526,7 +528,7 @@ describe("buildHeartbeatContext", () => {
 			await runHeartbeatValidations(validationDb, opts, () => true);
 			expect(context).toContain("## Anomaly Detection");
 			expect(statements().some((sql) => auditQuery.test(sql) || driftQuery.test(sql))).toBe(false);
-			expect(markerCount()).toBe(0);
+			expect(markers()).toEqual([]);
 			expect(logs.filter(([message]) => String(message).includes("validations skipped"))).toEqual([
 				[
 					"[heartbeat] change_log validations skipped: required indexes missing",
@@ -540,9 +542,14 @@ describe("buildHeartbeatContext", () => {
 
 			await buildDeferredIndexesOffThread(path, { indexes: [index] }).done;
 			await runHeartbeatValidations(validationDb, opts, () => true);
+			// A validation logs its error and goes on, so show it here instead of a missing marker.
+			expect(logs.filter(([message]) => String(message).includes("error"))).toEqual([]);
 			expect(statements().some((sql) => auditQuery.test(sql))).toBe(true);
 			expect(statements().some((sql) => driftQuery.test(sql))).toBe(true);
-			expect(markerCount()).toBe(2);
+			expect(markers()).toEqual([
+				"_validation:outbox-audit-last-run",
+				"_validation:stable-prefix-drift-last-run",
+			]);
 		});
 	}
 });

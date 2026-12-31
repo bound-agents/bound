@@ -865,9 +865,12 @@ describe("ClientConnection type and WS message schemas", () => {
 				}),
 				// Synced writes append to the changelog inside their own transaction.
 				inTransaction: true,
-				transaction: (fn: () => unknown) => () => {
-					fn();
-					return "mock-hlc";
+				transaction: (fn: () => unknown) => {
+					const run = () => {
+						fn();
+						return "mock-hlc";
+					};
+					return Object.assign(run, { immediate: run });
 				},
 				run: (sql: string, values: unknown[]) => {
 					if (sql.includes("INSERT INTO messages")) {
@@ -932,9 +935,12 @@ describe("ClientConnection type and WS message schemas", () => {
 				}),
 				// Synced writes append to the changelog inside their own transaction.
 				inTransaction: true,
-				transaction: (fn: () => unknown) => () => {
-					fn();
-					return "mock-hlc";
+				transaction: (fn: () => unknown) => {
+					const run = () => {
+						fn();
+						return "mock-hlc";
+					};
+					return Object.assign(run, { immediate: run });
 				},
 				run: (sql: string, values: unknown[]) => {
 					if (sql.includes("INSERT INTO messages")) {
@@ -997,9 +1003,12 @@ describe("ClientConnection type and WS message schemas", () => {
 				}),
 				// Synced writes append to the changelog inside their own transaction.
 				inTransaction: true,
-				transaction: (fn: () => unknown) => () => {
-					fn();
-					return "mock-hlc";
+				transaction: (fn: () => unknown) => {
+					const run = () => {
+						fn();
+						return "mock-hlc";
+					};
+					return Object.assign(run, { immediate: run });
 				},
 				run: (sql: string, values: unknown[]) => {
 					if (sql.includes("INSERT INTO messages")) {

@@ -190,7 +190,9 @@ export function withChangeLog<T>(
 	return withCoreSpan("changelog.transaction", (span) => {
 		let committed: { result: T; hlc: string; tableName: SyncedTableName };
 		try {
-			committed = withEventLoopLabel("sqlite.write", transaction) as typeof committed;
+			committed = withEventLoopLabel("sqlite.write", () =>
+				transaction.immediate(),
+			) as typeof committed;
 			recordChangeLogTransaction("committed");
 			span.addEvent?.("changelog.committed", { table_name: committed.tableName });
 		} catch (error) {
@@ -300,7 +302,10 @@ export function insertRow<T extends SyncedTableName>(
 	});
 
 	const threadId = typeof rowData.thread_id === "string" ? rowData.thread_id : undefined;
-	const hlc = withEventLoopLabel("sqlite.write", txFn, threadId);
+	// Take the write lock first. A deferred transaction can already hold a read view when it
+	// asks for the lock, for example after another connection changed the schema, and SQLite
+	// then fails at once with SQLITE_BUSY instead of waiting for `busy_timeout`.
+	const hlc = withEventLoopLabel("sqlite.write", () => txFn.immediate(), threadId);
 
 	// Emit event after transaction commits.
 	emitWrittenChangeLogEvent(db, table, siteId, hlc);
@@ -361,7 +366,7 @@ export function updateRow<T extends SyncedTableName>(
 		return createChangeLogEntry(db, table, id, siteId, updatedRow);
 	});
 
-	const hlc = withEventLoopLabel("sqlite.write", txFn);
+	const hlc = withEventLoopLabel("sqlite.write", () => txFn.immediate());
 
 	// Emit event after transaction commits.
 	emitWrittenChangeLogEvent(db, table, siteId, hlc);
@@ -453,7 +458,7 @@ export function updateRowIf<T extends SyncedTableName>(
 		return createChangeLogEntry(db, table, id, siteId, updatedRow);
 	});
 
-	const hlc = withEventLoopLabel("sqlite.write", txFn);
+	const hlc = withEventLoopLabel("sqlite.write", () => txFn.immediate());
 
 	// Emit event after transaction commits (only if we actually wrote).
 	emitWrittenChangeLogEvent(db, table, siteId, hlc);
@@ -534,7 +539,7 @@ export function softDelete(
 		return createChangeLogEntry(db, table, id, siteId, deletedRow);
 	});
 
-	const hlc = withEventLoopLabel("sqlite.write", txFn);
+	const hlc = withEventLoopLabel("sqlite.write", () => txFn.immediate());
 
 	// Emit event after transaction commits.
 	emitWrittenChangeLogEvent(db, table, siteId, hlc);
