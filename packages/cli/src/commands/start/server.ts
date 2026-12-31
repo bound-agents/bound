@@ -23,6 +23,7 @@ import {
 	isWarmPokeBatch,
 	listRunningAuxLoopThreadIds,
 	ownsBackgroundAux,
+	recoverForegroundAuxErrands,
 	rerouteStrandedNotifyWakeups,
 	resolveDefaultModelId,
 	resolveTopologyRole,
@@ -1799,6 +1800,28 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			}
 		} catch (err) {
 			appContext.logger.warn("[recovery] Retiring unclaimable aux wakes failed", {
+				error: formatError(err),
+			});
+		}
+		// #1082: a foreground aux errand a restart cut off is handed to the background aux path:
+		// a finished one's stored report goes to its parent, an unfinished one runs again from its
+		// seed. It runs before the re-dispatch below, which then finds the queued seeds.
+		try {
+			const recovered = recoverForegroundAuxErrands({
+				db: appContext.db,
+				siteId: appContext.siteId,
+				eventBus: appContext.eventBus,
+				onError: (seedMessageId, error) =>
+					appContext.logger.warn("[recovery] Recovering a foreground aux errand failed", {
+						seedMessageId,
+						error: formatError(error),
+					}),
+			});
+			if (recovered.rerun + recovered.delivered + recovered.dropped + recovered.settled > 0) {
+				appContext.logger.info("[recovery] Recovered foreground aux errands", { ...recovered });
+			}
+		} catch (err) {
+			appContext.logger.warn("[recovery] Listing foreground aux errands failed", {
 				error: formatError(err),
 			});
 		}

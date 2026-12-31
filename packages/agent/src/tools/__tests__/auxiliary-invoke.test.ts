@@ -904,4 +904,72 @@ describe("invoke with background: true", () => {
 		expect(typeof out).toBe("string");
 		expect(out).toContain("no active auxiliary agent named 'ghost'");
 	});
+
+	describe("foreground recovery stamps (#1082)", () => {
+		const seedOf = () =>
+			JSON.parse(
+				(
+					db
+						.query(
+							"SELECT m.metadata FROM messages m JOIN threads t ON t.id = m.thread_id WHERE t.agent_id IS NOT NULL AND m.role = 'user' ORDER BY m.created_at DESC LIMIT 1",
+						)
+						.get() as { metadata: string }
+				).metadata,
+			) as Record<string, unknown>;
+
+		it("stores an ordinary runner throw as a finished error report", async () => {
+			const exec = getExecute(
+				createAuxTool({
+					...ctx,
+					auxLoopRunner: async () => {
+						throw new Error("boom");
+					},
+				}),
+			);
+			await exec({ action: "define", name: "tama", persona: "test" });
+			await exec({ action: "invoke", name: "tama", instructions: "go" }, "call-t");
+			const meta = seedOf();
+			expect(meta.foreground_parent).toMatchObject({ call_id: "call-t" });
+			expect(meta.foreground_report).toEqual({
+				content: "Error: auxiliary agent 'tama' failed: boom",
+				is_error: true,
+			});
+			expect(meta.foreground_settled).toBeUndefined();
+		});
+
+		it("leaves a throw during shutdown recoverable", async () => {
+			const stop = new AbortController();
+			const exec = getExecute(
+				createAuxTool({
+					...ctx,
+					abortSignal: stop.signal,
+					auxLoopRunner: async () => {
+						stop.abort(new Error("shutdown"));
+						throw new Error("stream closed");
+					},
+				}),
+			);
+			await exec({ action: "define", name: "tama", persona: "test" });
+			await exec({ action: "invoke", name: "tama", instructions: "go" }, "call-s");
+			const meta = seedOf();
+			expect(meta.foreground_parent).toMatchObject({ call_id: "call-s" });
+			expect(meta.foreground_report).toBeUndefined();
+			expect(meta.foreground_settled).toBeUndefined();
+		});
+
+		it("does not stamp an errand invoked from an aux thread", async () => {
+			const exec = getExecute(
+				createAuxTool({
+					...ctx,
+					agentId: "outer-agent",
+					auxLoopRunner: async () => ({ summary: "done" }),
+				}),
+			);
+			await exec({ action: "define", name: "tama", persona: "test" });
+			await exec({ action: "invoke", name: "tama", instructions: "go" }, "call-n");
+			const meta = seedOf();
+			expect(meta.foreground_parent).toBeUndefined();
+			expect(meta.foreground_report).toBeUndefined();
+		});
+	});
 });

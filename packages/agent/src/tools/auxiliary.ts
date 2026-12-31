@@ -10,6 +10,7 @@ import {
 	insertRow,
 	listAgentsForToolView,
 	updateRow,
+	writeMessageMetadata,
 } from "@bound/core";
 import { type Agent, REASONING_EFFORT_LEVELS } from "@bound/shared";
 import { z } from "zod";
@@ -26,7 +27,11 @@ import {
 	AUX_DISPATCH_REJECTED_KEY,
 	AUX_LOOP_ABORTED_KEY,
 } from "./aux-dispatch-rejection";
-import { currentAuxDispatchSignal, notifyAuxThreadCreated } from "./aux-thread-hook";
+import {
+	currentAuxDispatchSignal,
+	inAuxThreadHookScope,
+	notifyAuxThreadCreated,
+} from "./aux-thread-hook";
 import { defineToolSchema } from "./tool-schema";
 
 /**
@@ -402,6 +407,25 @@ async function handleInvoke(
 			agent_name: input.name,
 		};
 	}
+	// #1082: a foreground errand runs nested in the parent's turn, which stores its result only
+	// after the whole batch. The correlation lets boot recovery rerun the errand, or deliver its
+	// stored report, when a restart ends that turn first. A Yard program that awaits the errand
+	// dies with the restart too, so its errands are never recovered.
+	// An errand's parent must be a main thread: an aux thread's own loop never takes the held
+	// notification recovery would leave there.
+	const recoverable =
+		!input.background &&
+		callId !== undefined &&
+		!!ctx.auxLoopRunner &&
+		!ctx.agentId &&
+		!inAuxThreadHookScope();
+	if (recoverable) {
+		seedMetadata.foreground_parent = {
+			thread_id: parentThreadId,
+			call_id: callId,
+			agent_name: input.name,
+		};
+	}
 	// The child now exists durably. Surface this before the synchronous nested
 	// loop blocks the parent so subscribed UIs can render a live invocation card.
 	ctx.eventBus.emit("aux:started", {
@@ -462,19 +486,39 @@ async function handleInvoke(
 		// #558: a Yard caller's tree signal (root deadline, parent abort, run
 		// teardown) rides into the nested loop alongside the parent's own.
 		const dispatchSignal = currentAuxDispatchSignal();
+		let outcome: ToolResultWithMetadata;
 		try {
-			const result = await ctx.auxLoopRunner({
-				threadId,
-				agentId: agent.id,
-				persona: agent.persona,
-				modelHint: input.model ?? agent.model_hint ?? null,
-				...(input.effort !== undefined && { effort: input.effort }),
-				allowlistedTools,
-				instructions: input.instructions,
-				userId: parentInfo.user_id,
-				parentThreadId: ctx.threadId,
-				...(dispatchSignal ? { abortSignal: dispatchSignal } : {}),
-			});
+			let result: Awaited<ReturnType<NonNullable<ToolContext["auxLoopRunner"]>>>;
+			try {
+				result = await ctx.auxLoopRunner({
+					threadId,
+					agentId: agent.id,
+					persona: agent.persona,
+					modelHint: input.model ?? agent.model_hint ?? null,
+					...(input.effort !== undefined && { effort: input.effort }),
+					allowlistedTools,
+					instructions: input.instructions,
+					userId: parentInfo.user_id,
+					parentThreadId: ctx.threadId,
+					...(dispatchSignal ? { abortSignal: dispatchSignal } : {}),
+				});
+			} catch (error) {
+				// A throw while the turn is being stopped (shutdown, cancel) leaves the seed open:
+				// recovery reruns the errand, or drops it when a cancel notice names the parent.
+				// Any other throw is a finished errand. The parent stores it as an error, and if a
+				// restart ends the turn first, recovery delivers this report once instead of a rerun.
+				const stopping = ctx.abortSignal?.aborted === true || dispatchSignal?.aborted === true;
+				if (recoverable && !stopping) {
+					const text = error instanceof Error ? error.message : String(error);
+					settleForegroundSeed(ctx, messageId, {
+						foreground_report: {
+							content: `Error: auxiliary agent '${input.name}' failed: ${text}`,
+							is_error: true,
+						},
+					});
+				}
+				throw error;
+			}
 			// aux_thread rides the persisted tool_result row's metadata bag — the
 			// web chat view reads it to render the inline card linking to the aux
 			// thread (which is excluded from the thread directory, so that card is
@@ -485,7 +529,7 @@ async function handleInvoke(
 				// The typed metadata marker tells Yard the rejection is fatal for
 				// the whole run, so it never keys on the message text (#316).
 				const reason = result.error ?? result.summary.replace(/^Error:\s*/, "");
-				return {
+				outcome = {
 					content: `Error: auxiliary agent '${input.name}' was not started: ${reason}`,
 					metadata: {
 						aux_thread: threadId,
@@ -493,11 +537,11 @@ async function handleInvoke(
 						[AUX_DISPATCH_REASON_KEY]: reason,
 					},
 				};
-			}
-			if (result.aborted) {
+			} else if (result.aborted) {
 				// The parent loop was cancelled mid-errand. Every later aux in the
 				// same Yard tree would abort the same way, so the typed marker tells
 				// Yard to end the run instead of settling it as a catchable error.
+				// No report is stored: an abort at shutdown is what recovery reruns (#1082).
 				const reason = result.error ?? "parent loop was aborted";
 				return {
 					content: `Error: auxiliary agent '${input.name}' was aborted: ${reason}`,
@@ -507,17 +551,32 @@ async function handleInvoke(
 						[AUX_DISPATCH_REASON_KEY]: reason,
 					},
 				};
-			}
-			if (result.error !== undefined) {
+			} else if (result.error !== undefined) {
 				// "Error:" gives the result a failing exit code, and makes Yard reject
 				// the effect as a catchable error (#973).
 				const ending = result.notStarted ? "did not start" : "completed with error";
-				return {
+				outcome = {
 					content: `Error: auxiliary agent '${input.name}' ${ending}: ${failureText(result.error)}`,
 					metadata: { aux_thread: threadId },
 				};
+			} else {
+				outcome = {
+					content: extractAssistantText(result.summary),
+					metadata: { aux_thread: threadId },
+				};
 			}
-			return { content: extractAssistantText(result.summary), metadata: { aux_thread: threadId } };
+			// #1082: the errand is finished. If a restart ends the parent's turn before it stores
+			// the batch, recovery delivers this report instead of running the errand again.
+			if (recoverable) {
+				const content =
+					typeof outcome.content === "string"
+						? outcome.content
+						: extractAssistantText(JSON.stringify(outcome.content));
+				settleForegroundSeed(ctx, messageId, {
+					foreground_report: { content, is_error: content.startsWith("Error:") },
+				});
+			}
+			return outcome;
 		} finally {
 			ctx.eventBus.emit("aux:completed", {
 				thread_id: threadId,
@@ -528,4 +587,20 @@ async function handleInvoke(
 	}
 
 	return `Invoked auxiliary agent '${input.name}' — thread ${threadId} created and seeded with instructions. Agent ID: ${agent.id}. Parent: ${ctx.threadId}. Loop runner not available — thread is ready for manual execution.`;
+}
+
+/** Record how a foreground errand ended on its seed (#1082). A failed write only loses recovery. */
+function settleForegroundSeed(
+	ctx: ToolContext,
+	seedMessageId: string,
+	entries: Record<string, unknown>,
+): void {
+	try {
+		writeMessageMetadata(ctx.db, seedMessageId, entries, ctx.siteId);
+	} catch (error) {
+		ctx.logger.warn("[aux] Could not record a foreground errand's outcome on its seed", {
+			seedMessageId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
 }

@@ -1250,6 +1250,140 @@ export function findBackgroundAuxSeed(
 	};
 }
 
+/** #1082: a foreground aux errand this host started whose parent never stored its result. */
+export interface UnsettledForegroundAuxSeed {
+	seedMessageId: string;
+	auxThreadId: string;
+	parentThreadId: string;
+	parentCallId: string;
+	agentName: string;
+	seededAt: string;
+	/** The report the errand finished with, when it finished before the restart. */
+	report?: { content: string; isError: boolean };
+}
+
+/**
+ * #1082: foreground aux errands this site started that a restart may have cut off.
+ *
+ * `aux` stamps `foreground_parent` on the seed of a foreground errand it may recover. Boot
+ * recovery settles each one it handles: it gives the seed `background_parent` when it hands
+ * the errand to the background path, or `foreground_settled` when the parent already stored
+ * a result or nothing may run. Every other seed is listed, oldest first; the caller checks
+ * the parent with {@link hasForegroundAuxParentResult}.
+ *
+ * Runs at every start, so it reads from `threads`: one scan of the aux threads and, for each,
+ * a correlated lookup of its first live user message through a `messages(thread_id, ...)`
+ * index. A correlated subquery always runs inside the outer loop, so the planner cannot
+ * turn the read into a scan of `messages`. The cost follows the number of aux threads.
+ */
+export function listUnsettledForegroundAuxSeeds(
+	db: Database,
+	siteId: string,
+): UnsettledForegroundAuxSeed[] {
+	const rows = getAll(
+		db,
+		queryBuilder
+			.selectFrom("threads as t")
+			.select([
+				"t.id as thread_id",
+				sql<string | null>`(SELECT json_array(m.id, m.created_at, m.host_origin, m.metadata)
+					FROM messages m
+					WHERE m.thread_id = t.id AND m.deleted = 0 AND m.role = 'user'
+					ORDER BY m.created_at LIMIT 1)`.as("seed"),
+			])
+			.where("t.agent_id", "is not", null)
+			.where("t.deleted", "=", 0),
+	);
+	const seeds: UnsettledForegroundAuxSeed[] = [];
+	for (const row of rows) {
+		if (!row.seed || !row.seed.includes('"foreground_parent')) continue;
+		const seed = parseForegroundSeed(row.thread_id, row.seed, siteId);
+		if (seed) seeds.push(seed);
+	}
+	return seeds.sort((a, b) => (a.seededAt < b.seededAt ? -1 : a.seededAt > b.seededAt ? 1 : 0));
+}
+
+function parseForegroundSeed(
+	auxThreadId: string,
+	seedJson: string,
+	siteId: string,
+): UnsettledForegroundAuxSeed | null {
+	let meta: Record<string, unknown>;
+	let id: unknown;
+	let createdAt: unknown;
+	try {
+		const [seedId, seededAt, hostOrigin, metadata] = JSON.parse(seedJson) as unknown[];
+		if (hostOrigin !== siteId || typeof metadata !== "string") return null;
+		const parsed = JSON.parse(metadata) as unknown;
+		if (!parsed || typeof parsed !== "object") return null;
+		meta = parsed as Record<string, unknown>;
+		id = seedId;
+		createdAt = seededAt;
+	} catch {
+		// Unreadable metadata names no errand.
+		return null;
+	}
+	const parent = meta.foreground_parent as
+		{ thread_id?: unknown; call_id?: unknown; agent_name?: unknown } | undefined;
+	if (
+		typeof id !== "string" ||
+		typeof createdAt !== "string" ||
+		!parent ||
+		typeof parent.thread_id !== "string" ||
+		typeof parent.call_id !== "string" ||
+		meta.foreground_settled !== undefined ||
+		(meta.background_parent as { call_id?: unknown } | undefined)?.call_id != null
+	)
+		return null;
+	const stored = meta.foreground_report as { content?: unknown; is_error?: unknown } | undefined;
+	return {
+		seedMessageId: id,
+		auxThreadId,
+		parentThreadId: parent.thread_id,
+		parentCallId: parent.call_id,
+		agentName: typeof parent.agent_name === "string" ? parent.agent_name : "auxiliary agent",
+		seededAt: createdAt,
+		...(stored &&
+			typeof stored.content === "string" && {
+				report: { content: stored.content, isError: stored.is_error === true },
+			}),
+	};
+}
+
+/**
+ * #1082: whether a foreground errand's parent stored a result for it: a `tool_result` on the
+ * parent, stored no earlier than the seed, that answers the invoking call ID or names the aux
+ * thread. Deleted rows count, so a purged call is never run again, and so does a row without
+ * `aux_thread` (a thrown runner error is stored without it). A later call that reused the ID
+ * also counts: that only errs toward not running the errand twice. Reads the parent's rows
+ * after the seed through `idx_messages_thread`.
+ */
+export function hasForegroundAuxParentResult(
+	db: Database,
+	seed: Pick<
+		UnsettledForegroundAuxSeed,
+		"parentThreadId" | "parentCallId" | "auxThreadId" | "seededAt"
+	>,
+): boolean {
+	const auxThread = sql<
+		string | null
+	>`CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.aux_thread') END`;
+	const row = getOne(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select("id")
+			.where("thread_id", "=", seed.parentThreadId)
+			.where("created_at", ">=", seed.seededAt)
+			.where("role", "=", "tool_result")
+			.where((eb) =>
+				eb.or([eb("tool_name", "=", seed.parentCallId), eb(auxThread, "=", seed.auxThreadId)]),
+			)
+			.limit(1),
+	);
+	return row !== null;
+}
+
 /**
  * Whose placeholder a deferred result belongs to (#950). A parent may reuse a
  * call ID, so `(thread, call_id)` alone can name another errand's row.

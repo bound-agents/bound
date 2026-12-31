@@ -34,6 +34,11 @@ export function currentAuxDispatchSignal(): AbortSignal | undefined {
 	return auxThreadHookStorage.getStore()?.signal;
 }
 
+/** Whether an awaiting caller (a Yard program) dispatches this invocation (#1082). */
+export function inAuxThreadHookScope(): boolean {
+	return auxThreadHookStorage.getStore() !== undefined;
+}
+
 /** Announce a freshly created aux child thread to the enclosing hook, if any. */
 export function notifyAuxThreadCreated(threadId: string): void {
 	const scope = auxThreadHookStorage.getStore();

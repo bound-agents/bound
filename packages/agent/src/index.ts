@@ -56,6 +56,7 @@ export { reconcileDeferredIndexAdvisory } from "./deferred-index-advisory";
 export { getClientSessions, resolveClientSessionHost } from "./delegation";
 export { createCallerDocumentSource, createCallerFs } from "./file-access";
 export { trackFilePath } from "./file-thread-tracker";
+export { type ForegroundAuxRecovery, recoverForegroundAuxErrands } from "./foreground-aux-recovery";
 export { alertForeignAux, ownsBackgroundAux, settleForeignAuxClaims } from "./foreign-aux";
 export { createGuestLayerRelayReader } from "./guest-layer-relay";
 export { extractInboundTurnContext, HandleMessageTracker } from "./handle-message-tracker";

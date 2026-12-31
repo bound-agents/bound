@@ -1043,13 +1043,21 @@ describe("background work that finishes before its placeholder is stored (#955)"
 		]);
 		second.bgGate = () => waitFor(() => resultOf(db, "call_1").length === 1, "foreground result");
 		const node = await startNode(db, second);
-		await waitFor(() => node.reports() === 1, "errand reported");
+		// #1082: the foreground SLOW errand the crash cut off is recovered too: it reruns once and
+		// reports once, after a notice that it is running again.
+		const expectReports = () => {
+			expect(parentRows(db).filter((r) => r.content.includes(REPORT))).toHaveLength(1);
+			expect(parentRows(db).filter((r) => r.content.includes("slow done"))).toHaveLength(1);
+			expect(parentRows(db).filter((r) => r.content.includes("running again"))).toHaveLength(1);
+			expect(parentWakes(db)).toHaveLength(3);
+		};
+		await waitFor(() => node.reports() === 2, "both errands reported");
 		await node.quiet();
 		expect(second.bgRuns).toBe(1);
 		expect(resultOf(db, "call_1")).toHaveLength(1);
 		expect(resultOf(db, "call_1")[0]?.content).not.toContain(REPORT);
-		expectOneReport(db, REPORT);
-		expect(second.parentTurns.at(-1)).toContain(REPORT);
+		expectReports();
+		expect(second.parentTurns.join("\n")).toContain(REPORT);
 
 		// The finished errand stays finished: a leftover wake neither reruns nor reports it.
 		const aux = auxThreadOf(db, BG) as string;
@@ -1058,8 +1066,8 @@ describe("background work that finishes before its placeholder is stored (#955)"
 		await waitFor(() => !hasPending(db, aux), "leftover claimed");
 		await node.quiet();
 		expect(second.bgRuns).toBe(1);
-		expect(node.reports()).toBe(1);
-		expectOneReport(db, REPORT);
+		expect(node.reports()).toBe(2);
+		expectReports();
 	}, 20_000);
 
 	it("delivers a background command that outlasts the placeholder wait", async () => {
