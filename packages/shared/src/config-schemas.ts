@@ -846,11 +846,12 @@ const rawKeyringHostSchema = z
 	.object({
 		/** Base64 SPKI public keys by signature algorithm. */
 		public_keys: z.record(z.string(), z.string()).optional(),
-		url: z.string().url(),
+		/** Sync endpoint. Needed only on the entry a spoke dials (`sync.hub`); omit it for inbound-only peers. */
+		url: z.string().url().optional(),
 	})
 	.catchall(z.unknown());
 
-type KeyringHost = { public_keys: Partial<Record<SignatureAlgorithm, string>>; url: string };
+type KeyringHost = { public_keys: Partial<Record<SignatureAlgorithm, string>>; url?: string };
 
 export const keyringSchema = z
 	.object({
@@ -906,7 +907,7 @@ export const keyringSchema = z
 					`keyring host '${hostName}' needs public_keys with an ML-DSA-87 ("ml-dsa-87") key`,
 				);
 			}
-			hosts[hostName] = { public_keys: publicKeys, url };
+			hosts[hostName] = { public_keys: publicKeys, ...(url !== undefined && { url }) };
 		}
 		if (failed) return z.NEVER;
 		return { hosts };
