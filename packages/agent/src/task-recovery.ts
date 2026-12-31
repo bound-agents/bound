@@ -13,14 +13,15 @@ import {
 } from "@bound/core";
 import type { Logger, Task } from "@bound/shared";
 import { formatError } from "@bound/shared";
-import { createAdvisory } from "./advisories";
 import {
 	DEFERRED_MAX_RETRIES,
 	getCronNextRunAt,
 	getHeartbeatNextRunAt,
+	isConnectivityFailure,
 	MAX_EVENT_TASK_FAILURE_BACKOFFS,
 	taskFireIdempotencyKey,
 } from "./scheduler";
+import { closeTaskFailureAdvisory, raiseTaskFailureAdvisory } from "./task-failure-advisory";
 import { computeFiringKey, deriveFiringWakeupIds } from "./task-resolution";
 import { RESTART_ERROR } from "./task-wakeup";
 
@@ -200,13 +201,20 @@ export function recoverInterruptedTasks(db: Database, siteId: string, logger: Lo
 				nextRunAt: updates.next_run_at,
 			});
 			const alert = recoveryAlert(task, updates);
+			if (updates.consecutive_failures === 0 && (task.consecutive_failures ?? 0) > 0) {
+				closeTaskFailureAdvisory(db, siteId, task.id, {
+					mayExist:
+						(task.consecutive_failures ?? 0) >= (task.alert_threshold ?? 1) &&
+						!isConnectivityFailure(task.error ?? ""),
+				});
+			}
 			if (updates.status === "failed" || alert) {
-				createAdvisory(
+				raiseTaskFailureAdvisory(
 					db,
+					siteId,
+					{ id: task.id, thread_id: task.thread_id ?? null },
 					alert
 						? {
-								type: "general",
-								status: "proposed",
 								title: `Task has failed ${updates.consecutive_failures} times consecutively`,
 								detail: alert,
 								action: "Check why the host keeps restarting during this task's runs.",
@@ -217,8 +225,6 @@ export function recoverInterruptedTasks(db: Database, siteId: string, logger: Lo
 								}),
 							}
 						: {
-								type: "general",
-								status: "proposed",
 								title: "Task stopped after repeated interruptions",
 								detail: `Deferred task ${task.id} was ${RESTART_ERROR} with no retries left. It will not run again.`,
 								action:
@@ -229,8 +235,6 @@ export function recoverInterruptedTasks(db: Database, siteId: string, logger: Lo
 									consecutiveFailures: updates.consecutive_failures,
 								}),
 							},
-					siteId,
-					task.thread_id ?? null,
 				);
 			}
 		} catch (error) {

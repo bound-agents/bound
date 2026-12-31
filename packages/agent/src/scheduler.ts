@@ -74,6 +74,7 @@ import {
 	registerTaskRunAborter,
 	settleDeferredCancel,
 } from "./task-cancel";
+import { closeTaskFailureAdvisory, raiseTaskFailureAdvisory } from "./task-failure-advisory";
 import { resolveTaskExecutionOwnership, TASK_OWNERSHIP_PARK_REASON } from "./task-ownership";
 import {
 	computeFiringKey,
@@ -285,7 +286,28 @@ const CONNECTIVITY_ERROR_SIGNATURES = [
  */
 export function isConnectivityFailure(error: string): boolean {
 	const lowered = error.toLowerCase();
+	const noRoute = lowered.indexOf(NO_ROUTE_MARKER);
+	if (noRoute !== -1) return allRoutesOffline(error.slice(noRoute + NO_ROUTE_MARKER.length));
 	return CONNECTIVITY_ERROR_SIGNATURES.some((sig) => lowered.includes(sig));
+}
+
+/** Model resolution's error when every known route is ineligible; the route states follow. */
+const NO_ROUTE_MARKER = "no route can serve it right now";
+const OFFLINE_ROUTE_STATE = /^\S+: host "[^"]*" offline \(last heartbeat [^)]*\)$/;
+
+/**
+ * Whether a no-route error names only routes on offline hosts (#1078). A route
+ * in backoff, drained, or at a usage limit, or no named route at all, is a
+ * condition the operator may need to see.
+ */
+function allRoutesOffline(rest: string): boolean {
+	if (!rest.startsWith(": ")) return false;
+	const bracket = rest.indexOf(" [");
+	const states = (bracket === -1 ? rest.slice(2) : rest.slice(2, bracket))
+		.trim()
+		.replace(/\.$/, "");
+	const parts = states.split("; ");
+	return parts.length > 0 && parts.every((part) => OFFLINE_ROUTE_STATE.test(part.trim()));
 }
 
 export function getCronNextRunAt(
@@ -3152,6 +3174,21 @@ export class Scheduler {
 							rootSpan.addEvent("bound.scheduler.outcome", { "scheduler.outcome": "completed" });
 							rootSpan.setStatus({ code: SpanStatusCode.OK });
 							schedulerOutcome = "completed";
+							// #1078: the run of failures is over, on whichever host it ends.
+							try {
+								closeTaskFailureAdvisory(db, siteId, task.id, {
+									// Connectivity failures file no advisory, so there is none to close elsewhere.
+									mayExist:
+										(task.consecutive_failures ?? 0) >= (task.alert_threshold ?? 1) &&
+										!isConnectivityFailure(task.error ?? ""),
+									eventBus: this.ctx.eventBus,
+								});
+							} catch (advisoryError) {
+								this.ctx.logger.warn("[scheduler] Failed to close task failure advisory", {
+									taskId: task.id,
+									error: formatError(advisoryError),
+								});
+							}
 							this.ctx.logger.info("[scheduler] Task completed", {
 								taskId: task.id,
 								triggerSpec: task.trigger_spec,
@@ -3404,11 +3441,11 @@ export class Scheduler {
 			return;
 		}
 		try {
-			createAdvisory(
+			raiseTaskFailureAdvisory(
 				this.ctx.db,
+				this.ctx.siteId,
+				{ id: task.id, thread_id: task.thread_id ?? null },
 				{
-					type: "general",
-					status: "proposed",
 					title: `Task has failed ${consecutiveFailures} times consecutively`,
 					detail: `Task ${task.id} has failed ${consecutiveFailures} consecutive times. Latest error: ${error.slice(0, 500)}`,
 					action: "Review the task configuration, model availability, and error details.",
@@ -3420,8 +3457,6 @@ export class Scheduler {
 						error: error.slice(0, 500),
 					}),
 				},
-				this.ctx.siteId,
-				task.thread_id ?? null,
 				this.ctx.eventBus,
 			);
 		} catch (advisoryError) {

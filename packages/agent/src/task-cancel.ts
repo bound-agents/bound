@@ -8,6 +8,7 @@ import {
 	withTx,
 } from "@bound/core";
 import { isUncancellableTaskType } from "@bound/shared";
+import { closeTaskFailureAdvisory } from "./task-failure-advisory";
 
 /**
  * How long a host that cancelled a task keeps restoring the cancel if a write
@@ -147,6 +148,7 @@ export function cancelTask(
 			deleted: deleteTask,
 		});
 	});
+	closeFailureAdvisoryOnCancel(db, siteId, taskId, before);
 	const stopped = aborters.get(siteId)?.(taskId, `Task ${taskId} was cancelled`) ?? false;
 	return { wasRunning, stopped };
 }
@@ -210,6 +212,20 @@ function writeDeferredCancel(
 	withTx(db, () => {
 		writeCancel(db, taskId, siteId, deleted);
 		keepCancel(db, siteId, taskId, { until: now + CANCEL_REASSERT_WINDOW_MS, deleted });
+	});
+	closeFailureAdvisoryOnCancel(db, siteId, taskId, findTaskById(db, taskId));
+}
+
+/** A cancelled task's failures need no attention (#1078). Runs after the cancel commits. */
+function closeFailureAdvisoryOnCancel(
+	db: Database,
+	siteId: string,
+	taskId: string,
+	task: { consecutive_failures: number | null; alert_threshold: number | null } | null,
+): void {
+	closeTaskFailureAdvisory(db, siteId, taskId, {
+		mayExist: (task?.consecutive_failures ?? 0) >= (task?.alert_threshold ?? 1) && task !== null,
+		note: "The task was cancelled.",
 	});
 }
 

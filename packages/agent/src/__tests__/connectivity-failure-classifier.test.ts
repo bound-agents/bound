@@ -53,6 +53,31 @@ describe("isConnectivityFailure (#67)", () => {
 		}
 	});
 
+	// #1078: the resolver names each route it could not use.
+	it("treats a no-route error whose routes are all on offline hosts as connectivity", () => {
+		const error =
+			'Model "claude-opus-5-6" is known in the cluster, but no route can serve it right now: site-1:bedrock-main:opus: host "MSI" offline (last heartbeat 2026-12-29T10:00:00.123Z); MSI:opus: host "hub" offline (last heartbeat never). [all 2 routes failed]';
+		expect(isConnectivityFailure(error)).toBe(true);
+	});
+
+	it("keeps a no-route error with any other route condition actionable", () => {
+		const offline =
+			'site-1:bedrock-main:opus: host "MSI" offline (last heartbeat 2026-12-29T10:00:00.123Z)';
+		for (const other of [
+			"site-2:bedrock-share:opus: backoff until 2026-12-31T02:00:00.000Z",
+			"site-2:copilot:opus: usage limit resets at 2026-12-31T02:00:00.000Z",
+			"site-2:copilot:opus: drained",
+		]) {
+			const error = `Model "opus" is known in the cluster, but no route can serve it right now: ${offline}; ${other}.`;
+			expect(isConnectivityFailure(error)).toBe(false);
+		}
+		expect(
+			isConnectivityFailure(
+				'Model "opus" is known in the cluster, but no route can serve it right now. Model not available on this host',
+			),
+		).toBe(false);
+	});
+
 	it("is case-insensitive", () => {
 		expect(isConnectivityFailure('MODEL "opus" NOT AVAILABLE ON ANY REMOTE HOST')).toBe(true);
 		expect(isConnectivityFailure("Fetch Failed")).toBe(true);
