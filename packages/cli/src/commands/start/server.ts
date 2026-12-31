@@ -112,6 +112,8 @@ import {
 	PlatformMcpRegistry as PlatformMcpRegistryClass,
 	planPlatformsConfigReload,
 	RssPoller,
+	reconcileElections,
+	releaseLeaderSeat,
 } from "@bound/platforms";
 import { type ClusterFsResult, loopContextStorage, type UnkernelExecutor } from "@bound/sandbox";
 import type {
@@ -506,6 +508,13 @@ export interface ServerResult {
 	 */
 	stopLeaderElections: () => void;
 	/**
+	 * Re-reads candidacy on every election initServer started and applies a
+	 * change (antigravity spec R-ET59): a leader that is no longer a candidate
+	 * lets its open work finish, stops the service and clears its seat. Call
+	 * after a configuration reload.
+	 */
+	reconcileLeaderCandidacy: () => Promise<void>;
+	/**
 	 * Applies a reloaded `platforms` config to the running connectors (#900):
 	 * `allowed_users` takes effect on live connectors at once and on any later
 	 * leadership gain. Returns the changes that only apply on restart.
@@ -651,6 +660,11 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 	const stopLeaderElections = (): void => {
 		for (const stop of leaderElectionStops.splice(0)) stop();
 	};
+	const candidacyElections: PlatformLeaderElection[] = [];
+	// Every election reconciles at once, so one drain never delays another;
+	// failures are logged per election.
+	const reconcileLeaderCandidacy = (): Promise<void> =>
+		reconcileElections(candidacyElections, appContext.logger);
 	const scanIntervalStops: Array<() => void> = [];
 	const stopScanIntervals = (): void => {
 		for (const stop of scanIntervalStops.splice(0)) stop();
@@ -2469,8 +2483,14 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			);
 			await leaderElection.start();
 			leaderElectionStops.push(() => leaderElection.stop());
+			candidacyElections.push(leaderElection);
 			appContext.logger.info("[platforms-mcp] Leader election started");
 		} else {
+			// No connectors: this host is not a candidate (R-ET59). A seat that
+			// still names it, from a run that had connectors, is cleared.
+			if (releaseLeaderSeat(appContext.db, appContext.siteId, mcpLeaderAdapter.platform)) {
+				appContext.logger.info("[platforms-mcp] Cleared leader seat: no connectors configured");
+			}
 			appContext.logger.info("[platforms-mcp] No connectors configured, skipping leader election");
 		}
 
@@ -2594,6 +2614,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		appContext.logger.info("[rss] Poller leader election started");
 		const stopRss = () => rssLeaderElection.stop();
 		leaderElectionStops.push(stopRss);
+		candidacyElections.push(rssLeaderElection);
 		process.on("exit", stopRss);
 		process.on("SIGINT", stopRss);
 		process.on("SIGTERM", stopRss);
@@ -2626,6 +2647,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		appContext.logger.info("[check] Runner leader election started");
 		const stopChecks = () => checkLeaderElection.stop();
 		leaderElectionStops.push(stopChecks);
+		candidacyElections.push(checkLeaderElection);
 		process.on("exit", stopChecks);
 		process.on("SIGINT", stopChecks);
 		process.on("SIGTERM", stopChecks);
@@ -2639,6 +2661,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		platformMcpRegistry,
 		handleMessageTracker,
 		stopLeaderElections,
+		reconcileLeaderCandidacy,
 		applyPlatformsConfig: (next) => applyPlatformsConfig(next),
 		stopScanIntervals,
 		syncMcpEventServers: () =>

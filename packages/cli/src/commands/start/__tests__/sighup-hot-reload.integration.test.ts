@@ -30,6 +30,7 @@ import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { PlatformLeaderElection } from "@bound/platforms";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { encodeKeyringPublicKey, ensureKeypair } from "@bound/sync";
 import { writeConfigSection } from "../../../__tests__/helpers/unified-config.js";
@@ -256,6 +257,25 @@ describe("startNode — SIGHUP config hot-reload callbacks", () => {
 			expect(attempts).toBe(2);
 			expect(client).toBeDefined();
 			expect(node.__test?.mcpClients.get("retry-srv")).toBe(client);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("R-ET59: a reload reconciles leadership candidacy on the node's elections", async () => {
+		// The RSS and check elections always run, so a reload that reaches
+		// onReloadComplete -> serverResult.reconcileLeaderCandidacy() calls
+		// reconcileCandidacy on them.
+		const spy = spyOn(PlatformLeaderElection.prototype, "reconcileCandidacy");
+		try {
+			await bootSighupListener()();
+			// The hook is started without being awaited.
+			await Bun.sleep(20);
+			const platforms = spy.mock.contexts.map(
+				(e) => (e as unknown as PlatformLeaderElection).connector.platform,
+			);
+			expect(platforms).toContain("rss");
+			expect(platforms).toContain("check");
 		} finally {
 			spy.mockRestore();
 		}

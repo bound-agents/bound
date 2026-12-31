@@ -1,6 +1,10 @@
 import type { Database } from "bun:sqlite";
 import type { MCPClient } from "@bound/agent";
-import { PlatformLeaderElection, type PlatformMcpRegistry } from "@bound/platforms";
+import {
+	PlatformLeaderElection,
+	type PlatformMcpRegistry,
+	releaseLeaderSeat,
+} from "@bound/platforms";
 import type { Logger } from "@bound/shared";
 import { DEFAULT_FAILOVER_THRESHOLD_MS } from "@bound/shared";
 
@@ -81,7 +85,14 @@ export class McpEventServerSync {
 	private async reconcile(clients: Map<string, MCPClient>): Promise<void> {
 		for (const [name, tracked] of this.tracked) {
 			const current = clients.get(name);
-			if (current !== tracked.client || !current.supportsEvents()) this.drop(name);
+			if (current === undefined) {
+				// The server left this host's configuration: it is no longer a
+				// candidate, so a seat that still names this host is cleared (R-ET59).
+				this.drop(name);
+				releaseLeaderSeat(this.deps.db, this.deps.siteId, mcpEventsLeaderPlatform(name));
+			} else if (current !== tracked.client || !current.supportsEvents()) {
+				this.drop(name);
+			}
 		}
 		for (const [name, client] of clients) {
 			if (this.tracked.has(name) || !client.supportsEvents()) continue;

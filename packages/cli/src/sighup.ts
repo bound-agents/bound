@@ -86,6 +86,12 @@ interface SighupHandlerConfig {
 	 * generic here so the reload mechanism stays free of provider specifics.
 	 */
 	onReloadStart?: () => void;
+	/**
+	 * Started once after every reload has applied its sections, and not
+	 * awaited. The composition root re-reads leadership candidacy here
+	 * (antigravity spec R-ET59). A rejection is logged.
+	 */
+	onReloadComplete?: () => Promise<void>;
 }
 
 // optionalConfig.mcp is the desired config: merge and OAuth routing read it
@@ -116,6 +122,7 @@ export async function reloadConfigs(
 		loadPsks,
 		onPeerCredentialsChanged,
 		onReloadStart,
+		onReloadComplete,
 		logger,
 	} = config;
 
@@ -375,6 +382,17 @@ export async function reloadConfigs(
 				(k) => !changes.includes(k) && !errors.includes(k) && !deferred.includes(k),
 			),
 		});
+		// Not awaited: a reconcile may wait on a service drain, and the next
+		// reload must not queue behind it.
+		if (onReloadComplete) {
+			void Promise.resolve()
+				.then(onReloadComplete)
+				.catch((err) => {
+					logger.warn("onReloadComplete hook failed", {
+						error: err instanceof Error ? err.message : String(err),
+					});
+				});
+		}
 	} catch (err) {
 		logger.error("Unexpected error during config reload", {
 			error: err instanceof Error ? err.message : String(err),

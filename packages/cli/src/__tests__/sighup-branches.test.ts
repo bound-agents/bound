@@ -75,6 +75,30 @@ describe("sighup reloadConfigs — error and callback arms", () => {
 		expect(logger.getMessages("info")).toContain("Config reload complete");
 	});
 
+	it("starts onReloadComplete after the sections apply without waiting for it, and logs its rejection", async () => {
+		const { reloadConfigs } = await import("../sighup.js");
+		const appContext: TestAppContext = { logger, optionalConfig: {} };
+		const order: string[] = [];
+		const hook = Promise.withResolvers<void>();
+		await reloadConfigs({
+			appContext: appContext as never,
+			configDir: tempDir,
+			logger,
+			onReloadStart: () => order.push("start"),
+			onReloadComplete: () => {
+				order.push("complete");
+				return hook.promise;
+			},
+		});
+		// The reload returned while the hook (a drain) is still pending.
+		expect(order).toEqual(["start", "complete"]);
+		expect(logger.getMessages("warn")).not.toContain("onReloadComplete hook failed");
+		hook.reject(new Error("reconcile boom"));
+		await Bun.sleep(1);
+		expect(logger.getMessages("warn")).toContain("onReloadComplete hook failed");
+		expect(logger.getMessages("error")).not.toContain("Unexpected error during config reload");
+	});
+
 	it("logs 'MCP reload failed' when onMcpConfigChanged throws", async () => {
 		const { reloadConfigs } = await import("../sighup.js");
 		const appContext: TestAppContext = {

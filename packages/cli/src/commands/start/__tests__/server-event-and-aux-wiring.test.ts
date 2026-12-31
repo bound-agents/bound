@@ -1584,6 +1584,48 @@ describe("initServer — platform leader-election adapter", () => {
 		expect(leaderRow).toBeNull();
 	});
 
+	it("clears an mcp-platforms seat this host still holds when no connectors are configured (R-ET59)", async () => {
+		db.run(
+			"INSERT INTO cluster_config (key, value, modified_at, deleted) VALUES ('platform_leader:mcp-platforms', ?, ?, 0)",
+			[siteId, new Date().toISOString()],
+		);
+		const appContext = makeAppContext(db, siteId, {
+			platforms: { ok: true, value: { connectors: [] } },
+		});
+		const agentLoopFactory = { createAuxLoopRunner: () => undefined };
+		result = await initServer(makeDeps(appContext, agentLoopFactory, makeRelayProcessor()));
+		const row = db
+			.query(
+				"SELECT value, deleted FROM cluster_config WHERE key = 'platform_leader:mcp-platforms'",
+			)
+			.get() as { value: string; deleted: number } | null;
+		expect(row).toEqual({ value: siteId, deleted: 1 });
+		// Reconcile returns without waiting on any drain and leaves the RSS seat alone.
+		await result.reconcileLeaderCandidacy();
+		const rss = db
+			.query("SELECT value, deleted FROM cluster_config WHERE key = 'platform_leader:rss'")
+			.get() as { value: string; deleted: number } | null;
+		expect(rss).toEqual({ value: siteId, deleted: 0 });
+	});
+
+	it("leaves another host's mcp-platforms seat when no connectors are configured", async () => {
+		db.run(
+			"INSERT INTO cluster_config (key, value, modified_at, deleted) VALUES ('platform_leader:mcp-platforms', 'other-host', ?, 0)",
+			[new Date().toISOString()],
+		);
+		const appContext = makeAppContext(db, siteId, {
+			platforms: { ok: true, value: { connectors: [] } },
+		});
+		const agentLoopFactory = { createAuxLoopRunner: () => undefined };
+		result = await initServer(makeDeps(appContext, agentLoopFactory, makeRelayProcessor()));
+		const row = db
+			.query(
+				"SELECT value, deleted FROM cluster_config WHERE key = 'platform_leader:mcp-platforms'",
+			)
+			.get() as { value: string; deleted: number } | null;
+		expect(row).toEqual({ value: "other-host", deleted: 0 });
+	});
+
 	it("starts the RSS poller leader election regardless of platforms config", async () => {
 		// No platforms.json at all — the RSS block still runs its own leader
 		// election (platform_leader:rss), proving the RSS poller wiring is reached.

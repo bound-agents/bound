@@ -144,4 +144,37 @@ describe("McpEventServerSync (#517)", () => {
 		} as unknown as MCPClient;
 		await failingSync.sync(new Map([["bad", throwingClient]]));
 	});
+
+	it("clears this host's seat when an events server disappears, but not on stop() or a replaced client (R-ET59)", async () => {
+		const { sync } = setup();
+		const seat = (name: string) =>
+			dbs[0]
+				?.query("SELECT value, deleted FROM cluster_config WHERE key = ?")
+				.get(`platform_leader:${mcpEventsLeaderPlatform(name)}`);
+		const put = (name: string, owner: string) =>
+			dbs[0]?.run(
+				"INSERT INTO cluster_config (key, value, modified_at, deleted) VALUES (?, ?, ?, 0) ON CONFLICT(key) DO UPDATE SET value = excluded.value, deleted = 0",
+				[`platform_leader:${mcpEventsLeaderPlatform(name)}`, owner, new Date().toISOString()],
+			);
+		await sync.sync(
+			new Map([
+				["gone", fakeClient(true)],
+				["rivals", fakeClient(true)],
+				["swapped", fakeClient(true)],
+				["kept", fakeClient(true)],
+			]),
+		);
+		put("gone", "s1");
+		put("rivals", "other");
+		put("swapped", "s1");
+		put("kept", "s1");
+		await sync.sync(new Map([["swapped", fakeClient(true)]]));
+		expect(seat("gone")).toEqual({ value: "s1", deleted: 1 });
+		expect(seat("kept")).toEqual({ value: "s1", deleted: 1 });
+		expect(seat("rivals")).toEqual({ value: "other", deleted: 0 });
+		expect(seat("swapped")).toEqual({ value: "s1", deleted: 0 });
+		// Shutdown keeps the seat so a restart reclaims it.
+		sync.stop();
+		expect(seat("swapped")).toEqual({ value: "s1", deleted: 0 });
+	});
 });

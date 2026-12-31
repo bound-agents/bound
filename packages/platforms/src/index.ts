@@ -35,7 +35,11 @@ export {
 	eventsClientExtension,
 	serverAdvertisesEvents,
 } from "./events-protocol.js";
-export { PlatformLeaderElection } from "./leader-election.js";
+export {
+	PlatformLeaderElection,
+	reconcileElections,
+	releaseLeaderSeat,
+} from "./leader-election.js";
 export type { PlatformsReloadPlan } from "./live-config.js";
 export { planPlatformsConfigReload } from "./live-config.js";
 export type {

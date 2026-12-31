@@ -903,6 +903,7 @@ async function bootNode(
 					platformMcpRegistry: null,
 					handleMessageTracker: new HandleMessageTracker({ watchdogIntervalMs: 0 }),
 					stopLeaderElections: () => {},
+					reconcileLeaderCandidacy: () => Promise.resolve(),
 					applyPlatformsConfig: () => ({ restartRequired: [] }),
 					stopScanIntervals: () => {},
 					syncMcpEventServers: () => Promise.resolve(),
@@ -989,6 +990,9 @@ async function bootNode(
 		// edited ~/.aws profile (or a newly-added one) is picked up on SIGHUP
 		// instead of staying invisible until a full process restart.
 		onReloadStart: () => markAwsCredentialCacheStale(),
+		// R-ET59: a host that stopped being a candidate for an elected service
+		// drains it, stops it and clears its seat.
+		onReloadComplete: () => serverResult.reconcileLeaderCandidacy(),
 		// #492: a local `mcp.json` change re-runs the merged effective config through
 		// the same serialized queue the cluster_config / credentials triggers use.
 		onMcpConfigChanged: async () => {
