@@ -93,7 +93,6 @@ describe("an ACP prompt and the turn that took it (#986)", () => {
 			bus,
 			appContext as never,
 			undefined,
-			new Map(),
 			factory as never,
 		);
 		return initServer({

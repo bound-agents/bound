@@ -307,35 +307,10 @@ describe("RelayProcessor - selectIntakeHost tiers", () => {
 		expect(selected).toBe("aaa-first");
 	});
 
-	it("Tier 1: honors a live thread-affinity host over later tiers", () => {
-		insertThread(db, "thread-a");
-		insertHost(db, "affinity-host");
-		insertHost(db, "aaa-other");
-
-		const affinity = new Map<string, string>([["thread-a", "affinity-host"]]);
-		const processor = new RelayProcessor(
-			db,
-			SITE,
-			new Map<string, MCPClient>(),
-			makeRouter(),
-			createMockLogger(),
-			createMockEventBus(),
-			null,
-			undefined,
-			affinity,
-		);
-		const selected = (
-			processor as unknown as {
-				selectIntakeHost: (t: string, p?: string) => string | null;
-			}
-		).selectIntakeHost("thread-a");
-		expect(selected).toBe("affinity-host");
-	});
-
 	describe("liveness (#1001)", () => {
 		const stale = new Date(Date.now() - 10 * 60_000).toISOString();
 		const offline = { online_at: stale, modified_at: stale };
-		const select = (threadId: string, platform?: string, affinity?: Map<string, string>) =>
+		const select = (threadId: string, platform?: string) =>
 			(
 				new RelayProcessor(
 					db,
@@ -345,8 +320,6 @@ describe("RelayProcessor - selectIntakeHost tiers", () => {
 					createMockLogger(),
 					createMockEventBus(),
 					null,
-					undefined,
-					affinity,
 				) as unknown as { selectIntakeHost: (t: string, p?: string) => string | null }
 			).selectIntakeHost(threadId, platform);
 
@@ -374,9 +347,7 @@ describe("RelayProcessor - selectIntakeHost tiers", () => {
 				mcp_tools: '["github_list"]',
 			});
 			insertHost(db, "zzz-live");
-			const affinity = new Map([["thread-x", "aaa-offline"]]);
-			expect(select("thread-x", "discord", affinity)).toBe("zzz-live");
-			expect(select("thread-x", undefined, affinity)).toBe("zzz-live");
+			expect(select("thread-x", "discord")).toBe("zzz-live");
 			expect(select("thread-x")).toBe("zzz-live");
 			db.run("UPDATE threads SET model_hint = NULL");
 			expect(select("thread-x")).toBe("zzz-live");
@@ -959,7 +930,6 @@ describe("RelayProcessor - runLocalThreadLoop", () => {
 			createMockEventBus(),
 			(opts.appCtx as never) ?? null,
 			undefined,
-			new Map(),
 			opts.factory as never,
 		);
 	}

@@ -103,7 +103,6 @@ describe("platform intake delivers queued notifications (#957)", () => {
 			eventBus,
 			{ siteId: SITE, hostName: HOST, config: { modelBackends: { backends: [] } } } as never,
 			undefined,
-			new Map(),
 			((config: LoopConfig) => ({
 				run: () => {
 					seen.push(developerRows());

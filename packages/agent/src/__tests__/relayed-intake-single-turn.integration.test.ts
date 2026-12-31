@@ -178,7 +178,6 @@ function makeHost(
 		eventBus,
 		ctx,
 		undefined,
-		new Map(),
 		loop("intake") as never,
 		() => Date.now() + skew,
 	);

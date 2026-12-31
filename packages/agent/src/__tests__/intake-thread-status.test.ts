@@ -106,7 +106,6 @@ describe("platform intake thread status (#985)", () => {
 			bus,
 			{ siteId: SITE, hostName: "h", config: { modelBackends: { backends: [] } } } as never,
 			undefined,
-			new Map(),
 			((config: LoopConfig) => ({ run: () => onRun(config, ++runs) })) as never,
 		);
 		useExecutor();

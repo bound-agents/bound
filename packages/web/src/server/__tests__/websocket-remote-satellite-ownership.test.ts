@@ -213,7 +213,6 @@ describe("remote satellite results never start a loop on the session host (#783)
 			session.bus,
 			null,
 			undefined,
-			new Map(),
 			(config) => {
 				sessionLoops.push(config);
 				throw new Error("the session host must not run a loop for this thread");
@@ -474,7 +473,6 @@ function twoHostCluster(sessionBackend: LLMBackend) {
 		session.bus,
 		null,
 		undefined,
-		new Map(),
 		(config) => {
 			sessionLoops.push(config);
 			throw new Error("the session host must not run a loop for this thread");

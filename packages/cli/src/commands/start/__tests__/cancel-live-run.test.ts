@@ -178,7 +178,6 @@ describe("cancelling a thread stops its live run (#987)", () => {
 			bus,
 			appContext as never,
 			undefined,
-			new Map(),
 			factory as never,
 		);
 		server = await initServer({

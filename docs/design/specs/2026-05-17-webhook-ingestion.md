@@ -241,12 +241,11 @@ Rotation generates a new secret and immediately invalidates the old one. No grac
 
 ### 4.6 Relay Intake Routing
 
-Webhook intake entries have `platform: "webhook"`, no host affinity (unlike `platform: "discord"` which has Tier 0 connector affinity in `selectIntakeHost()`). Hub applies standard four-tier routing:
+Webhook intake entries have `platform: "webhook"`, no host affinity (unlike `platform: "discord"` which has Tier 0 connector affinity in `selectIntakeHost()`). Hub applies standard three-tier routing:
 
-1. **Thread affinity:** If an agent loop is currently active for the webhook's thread (tracked via `status_forward` messages), route to that host.
-2. **Model match:** Route to a host that has the thread's selected model locally (from `threads.model_hint` × `hosts.models`). Avoids inference relay latency.
-3. **Tool match:** If the thread's last 10 tool calls referenced specific MCP tools (from `messages.tool_name`), route to the host with the majority of those tools (from `hosts.mcp_tools`). Avoids tool relay latency.
-4. **Fallback:** Among all hosts synced within `2 × sync_interval`, pick the one with fewest pending relay messages in hub's outbox (load balancing).
+1. **Model match:** Route to a host that has the thread's selected model locally (from `threads.model_hint` × `hosts.models`). Avoids inference relay latency.
+2. **Tool match:** If the thread's last 10 tool calls referenced specific MCP tools (from `messages.tool_name`), route to the host with the majority of those tools (from `hosts.mcp_tools`). Avoids tool relay latency.
+3. **Fallback:** Among all hosts synced within `2 × sync_interval`, pick the one with fewest pending relay messages in hub's outbox (load balancing).
 
 This is identical to Discord intake routing except for the absence of Tier 0 (no connector affinity for webhooks; any host can process).
 

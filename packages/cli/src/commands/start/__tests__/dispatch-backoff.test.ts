@@ -465,3 +465,69 @@ describe("a notification whose stored row cannot be looked up (#963)", () => {
 		expect(states(db, MAIN)).toEqual(["consumed"]);
 	});
 });
+
+describe("a stored user message whose queue write fails (#975, #1005)", () => {
+	const refuseQueue = (db: Database) =>
+		db.run(
+			`CREATE TRIGGER refuse BEFORE INSERT ON durable_work
+			 WHEN NEW.kind = 'dispatch_message' BEGIN SELECT RAISE(ABORT, 'disk full'); END`,
+		);
+	const trySay = async (host: Awaited<ReturnType<typeof start>>, id: string) => {
+		try {
+			await host.say(id);
+		} catch {}
+	};
+
+	it("is queued and answered once when writes work again, in order, with a backoff", async () => {
+		const db = makeDb();
+		refuseQueue(db);
+		const host = await start(db);
+		await trySay(host, "one");
+		await trySay(host, "two");
+		expect(host.runs()).toBe(0);
+		// 250 ms, then 500 ms: the waits double while the write fails.
+		await host.timers.advance(FIRST_DELAY);
+		await host.timers.advance(FIRST_DELAY * 2 - 1);
+		expect(host.timers.pending()).toBe(1);
+		heal(db);
+		await host.timers.advance(1);
+		expect(host.runs()).toBe(1);
+		const order = db
+			.query(
+				"SELECT json_extract(payload, '$.message_id') AS m FROM durable_work WHERE kind = 'dispatch_message' ORDER BY created_at, rowid",
+			)
+			.all() as Array<{ m: string }>;
+		expect(order.map((row) => row.m)).toEqual(["one", "two"]);
+		expect(states(db, MAIN)).toEqual(["consumed", "consumed"]);
+		await host.timers.advance(MAX_DELAY);
+		expect(host.runs()).toBe(1);
+		expect(host.timers.pending()).toBe(0);
+	});
+
+	it("drops the retry at shutdown", async () => {
+		const db = makeDb();
+		refuseQueue(db);
+		const host = await start(db);
+		await trySay(host, "one");
+		expect(host.timers.pending()).toBe(1);
+		host.server.stopScanIntervals();
+		expect(host.timers.pending()).toBe(0);
+		heal(db);
+		await host.timers.advance(MAX_DELAY);
+		expect(host.runs()).toBe(0);
+	});
+
+	it("does not answer a message redacted or deleted before the retry", async () => {
+		const db = makeDb();
+		refuseQueue(db);
+		const host = await start(db);
+		await trySay(host, "one");
+		await trySay(host, "two");
+		db.run("UPDATE messages SET content = '[redacted]' WHERE id = 'one'");
+		db.run("UPDATE messages SET deleted = 1 WHERE id = 'two'");
+		heal(db);
+		await host.timers.advance(MAX_DELAY);
+		expect(host.runs()).toBe(0);
+		expect(states(db, MAIN)).toEqual([]);
+	});
+});

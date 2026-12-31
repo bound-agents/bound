@@ -54,6 +54,7 @@ import {
 	findFreshMcpEventHost,
 	findFreshPlatformHost,
 	findLatestTaskSettingsForThread,
+	findMessageById,
 	findNewestMessageToCancel,
 	findThreadAgentIdById,
 	findThreadModelHintById,
@@ -66,6 +67,7 @@ import {
 	isBackgroundToolWake,
 	listThreadsWithPendingDispatch,
 	parkClaimsAwaitingThread,
+	REDACTED_CONTENT,
 	readMessageMetadata,
 	reopenMessagesAwaitingSync,
 	resolveDeferredToolResult,
@@ -1638,12 +1640,88 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			);
 		};
 
+		// #975: a stored user message whose queue write fails is kept here and queued again,
+		// with a backoff, until the write works. A later message of its thread waits behind
+		// it, so the thread's order holds. The queue write is idempotent on the message id,
+		// so the message is answered once. A restart forgets the list.
+		const UNQUEUED_RETRY_BASE_MS = 250;
+		const UNQUEUED_RETRY_MAX_MS = 30_000;
+		const queueTimers = deps.executorTimers ?? {
+			setTimeout: (callback: () => void, delayMs: number) => setTimeout(callback, delayMs),
+			clearTimeout: (handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+		};
+		const unqueued = new Map<
+			string,
+			{
+				messages: Array<{ id: string; order?: Parameters<typeof enqueueMessage>[3] }>;
+				failures: number;
+				timer?: unknown;
+			}
+		>();
+		let queueRetriesStopped = false;
+		/** Queue the thread's waiting messages in order. False while a write still fails. */
+		const queueWaitingMessages = (threadId: string): boolean => {
+			const waiting = unqueued.get(threadId);
+			if (!waiting) return true;
+			try {
+				for (let next = waiting.messages[0]; next; next = waiting.messages[0]) {
+					// A message deleted or redacted meanwhile gets no turn.
+					const stored = findMessageById(appContext.db, next.id);
+					if (stored && stored.deleted === 0 && stored.content !== REDACTED_CONTENT) {
+						// A message its client cancelled meanwhile is not queued (#993).
+						enqueueMessage(appContext.db, next.id, threadId, next.order);
+					}
+					waiting.messages.shift();
+				}
+			} catch (error) {
+				waiting.failures++;
+				if (Number.isInteger(Math.log2(waiting.failures))) {
+					appContext.logger.error("[agent] A user message could not be queued, trying again", {
+						threadId,
+						failures: waiting.failures,
+						error: formatError(error),
+					});
+				}
+				if (waiting.timer === undefined && !queueRetriesStopped) {
+					const delayMs = Math.min(
+						UNQUEUED_RETRY_BASE_MS * 2 ** (waiting.failures - 1),
+						UNQUEUED_RETRY_MAX_MS,
+					);
+					waiting.timer = queueTimers.setTimeout(() => {
+						waiting.timer = undefined;
+						if (queueRetriesStopped || !queueWaitingMessages(threadId)) return;
+						handleThread(threadId).catch((err) =>
+							appContext.logger.error("[agent] Unhandled dispatch error", {
+								error: formatError(err),
+							}),
+						);
+					}, delayMs);
+				}
+				return false;
+			}
+			if (waiting.timer !== undefined) queueTimers.clearTimeout(waiting.timer);
+			unqueued.delete(threadId);
+			return true;
+		};
+		const stopQueueRetries = (): void => {
+			queueRetriesStopped = true;
+			for (const waiting of unqueued.values()) {
+				if (waiting.timer !== undefined) queueTimers.clearTimeout(waiting.timer);
+				waiting.timer = undefined;
+			}
+		};
+
 		// message:created handler — enqueue and dispatch
 		appContext.eventBus.on("message:created", ({ message, thread_id, trace_context, order }) => {
 			// Only enqueue user messages (tool_result dispatch entries are
 			// created by handleToolResult in the WS handler via enqueueToolResult)
 			if (message.role === "user") {
-				enqueueMessage(appContext.db, message.id, thread_id, order);
+				const waiting = unqueued.get(thread_id) ?? { messages: [], failures: 0 };
+				waiting.messages.push({ id: message.id, order });
+				unqueued.set(thread_id, waiting);
+				// A pending retry covers this message too: it neither shortens the wait nor adds
+				// an attempt. The retry dispatches the thread once the message is queued.
+				if (waiting.timer !== undefined || !queueWaitingMessages(thread_id)) return;
 			}
 
 			// Trigger handleThread for user messages AND tool_result messages.
@@ -1943,6 +2021,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		const cleanup = () => {
 			clearInterval(expiryScanInterval);
 			clearTimeout(messageWakeTimer);
+			stopQueueRetries();
 			if (warmPokeInterval) clearInterval(warmPokeInterval);
 			threadExecutor.stop();
 			process.off("exit", cleanup);

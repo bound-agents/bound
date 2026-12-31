@@ -82,7 +82,6 @@ describe("how a platform intake turn ends (#1002)", () => {
 			eventBus,
 			{ siteId: SITE, hostName: "h", config: { modelBackends: { backends: [] } } } as never,
 			undefined,
-			new Map(),
 			(() => ({ run: () => onRun(++runs) })) as never,
 		);
 		executor = new ThreadExecutor(db, logger, { eventBus });

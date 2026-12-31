@@ -221,7 +221,6 @@ describe("RelayProcessor", () => {
 				null,
 				undefined,
 				undefined,
-				undefined,
 				() => now,
 			);
 
@@ -319,7 +318,6 @@ describe("RelayProcessor", () => {
 				null,
 				undefined,
 				undefined,
-				undefined,
 				() => now,
 			);
 
@@ -398,7 +396,6 @@ describe("RelayProcessor", () => {
 				createMockLogger(),
 				new TypedEventEmitter(),
 				null,
-				undefined,
 				undefined,
 				undefined,
 				() => now,

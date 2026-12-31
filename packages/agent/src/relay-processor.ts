@@ -39,6 +39,7 @@ import {
 	listPendingDurableWorkForTarget,
 	listProcessingDurableWorkByKinds,
 	parkIntakeAwaitingSync,
+	REDACTED_CONTENT,
 	readDurablePartsByStreamId,
 	recordRelayCycle,
 	releaseDurableWorkClaim,
@@ -553,7 +554,6 @@ export class RelayProcessor {
 	// consume-ack — the current part must stay recoverable, not be consumed while the
 	// part set is short. Cleared by the lane after it inspects it.
 	private readonly releasedPartIds = new Set<string>();
-	private readonly threadAffinityMap: Map<string, string>;
 	private platformMcpRegistry: PlatformMcpRegistry | null = null;
 	private wsRegistry: ClientToolResolver | null = null;
 	private threadExecutor: ThreadExecutor | null = null;
@@ -661,11 +661,9 @@ export class RelayProcessor {
 		private eventBus: TypedEventEmitter,
 		private appCtx: AppContext | null = null,
 		_relayConfig?: RelayConfig,
-		threadAffinityMap: Map<string, string> = new Map(),
 		private agentLoopFactory?: (config: AgentLoopConfig) => MainAgentLoop,
 		now: () => number = Date.now,
 	) {
-		this.threadAffinityMap = threadAffinityMap;
 		this.now = now;
 		this.intakeReconciliationNotBeforeMs = now() + INTAKE_RECONCILIATION_STARTUP_GRACE_MS;
 	}
@@ -3528,7 +3526,7 @@ export class RelayProcessor {
 
 	/**
 	 * Select the best host to process an intake message.
-	 * Tiers (in order): platform affinity → thread affinity → model match → tool match → first live host.
+	 * Tiers (in order): platform affinity → model match → tool match → first live host.
 	 *
 	 * Every tier picks from the same live hosts: this one, the sender of a row that just
 	 * arrived ({@link justConnectedSender}), and peers whose heartbeat is fresh
@@ -3555,10 +3553,6 @@ export class RelayProcessor {
 				}
 			}
 		}
-
-		// Tier 1: Thread affinity — use host that most recently processed this thread
-		const affinityHost = this.threadAffinityMap.get(threadId);
-		if (affinityHost && hosts.some((host) => host.site_id === affinityHost)) return affinityHost;
 
 		// Tier 2: Model match — use threads.model_hint (authoritative model preference)
 		try {
@@ -4325,25 +4319,6 @@ export class RelayProcessor {
 			return;
 		}
 
-		const thread = this.db
-			.query("SELECT id, agent_id FROM threads WHERE id = ? AND deleted = 0")
-			.get(req.threadId) as { id: string; agent_id: string | null } | null;
-		if (!thread) {
-			this.logger.error("[relay] Local intake loop: thread not found", {
-				threadId: req.threadId,
-			});
-			return;
-		}
-		// This path builds a main loop, which must never run on an aux thread (#968). No
-		// platform binds intake to one. The message is already stored; nothing is claimed.
-		if (thread.agent_id !== null) {
-			this.logger.error("[relay] Local intake loop: refusing an aux thread", {
-				threadId: req.threadId,
-				messageId: req.messageId,
-			});
-			return;
-		}
-
 		if (!this.appCtx) {
 			this.logger.error("[relay] Local intake loop: AppContext not available", {
 				threadId: req.threadId,
@@ -4352,12 +4327,51 @@ export class RelayProcessor {
 		}
 		const localCtx = this.appCtx;
 
+		/** Find the thread and queue the message. False when no turn may run; throws on a read error. */
+		const prepare = (): boolean => {
+			const thread = this.db
+				.query("SELECT id, agent_id FROM threads WHERE id = ? AND deleted = 0")
+				.get(req.threadId) as { id: string; agent_id: string | null } | null;
+			if (!thread) {
+				this.logger.error("[relay] Local intake loop: thread not found", {
+					threadId: req.threadId,
+				});
+				return false;
+			}
+			// This path builds a main loop, which must never run on an aux thread (#968). No
+			// platform binds intake to one. The message is already stored; nothing is claimed.
+			if (thread.agent_id !== null) {
+				this.logger.error("[relay] Local intake loop: refusing an aux thread", {
+					threadId: req.threadId,
+					messageId: req.messageId,
+				});
+				return false;
+			}
+			// A message deleted or redacted while a failed lookup waited gets no turn.
+			const stored = findMessageById(this.db, req.messageId);
+			if (stored && (stored.deleted !== 0 || stored.content === REDACTED_CONTENT)) return false;
+			if (this.threadExecutor) enqueueMessage(this.db, req.messageId, req.threadId);
+			return true;
+		};
+
 		// Thread executor serializes concurrent intakes for the same thread
 		// (prevents N concurrent inferences when N rapid platform messages
 		// arrive). Mirrors the prior executeProcess concurrency control.
 		const executor = this.threadExecutor;
 		if (executor) {
-			enqueueMessage(this.db, req.messageId, req.threadId);
+			// A failed thread lookup or queue write is retried with the executor's backoff,
+			// so the message is answered once reads work again (#975, #1005). The first try
+			// runs here: a thread with a live run does not call drive's attempt.
+			let prepared: boolean | undefined;
+			try {
+				prepared = prepare();
+			} catch (error) {
+				this.logger.warn("[relay] Local intake loop: thread lookup failed, trying again", {
+					threadId: req.threadId,
+					error: formatError(error),
+				});
+			}
+			if (prepared === false) return;
 			// The turn shows the thread as busy from its first loop until it ends, also
 			// across a yield (#985).
 			let run: ThreadRun | undefined;
@@ -4447,11 +4461,19 @@ export class RelayProcessor {
 					this.intakeRunPolicy,
 				);
 			// Every other exit: timeout, abort, drain, stop, or nothing left after a yield.
-			await executor.drive(req.threadId, () => executeOnce().finally(endRun));
+			// A throw from prepare() is a failure the executor backs off from and retries.
+			await executor.drive(req.threadId, async () => {
+				if (!prepared) {
+					if (!prepare()) return false;
+					prepared = true;
+				}
+				return executeOnce().finally(endRun);
+			});
 			return;
 		}
 
 		// Fallback: no executor (tests / standalone relay).
+		if (!prepare()) return;
 		const run = startThreadRun(this.db, this.eventBus, req.threadId);
 		try {
 			run.thinking();
