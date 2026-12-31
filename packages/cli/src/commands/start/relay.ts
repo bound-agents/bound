@@ -16,7 +16,8 @@ export type Keypair = Pick<HostKeypair, "publicKey" | "privateKey" | "siteId"> &
 /**
  * The keyring site id whose URL is the configured hub. Read from the keyring,
  * not `sync_state`: a spoke needs the hub's id to open its first connection,
- * before any sync_state row exists.
+ * before any sync_state row exists. Entries without a URL are inbound-only and
+ * never match.
  */
 export function findKeyringHubSiteId(keyring: KeyringConfig, hub: string): string | undefined {
 	const normalize = (url: string): string | undefined => {
@@ -29,7 +30,7 @@ export function findKeyringHubSiteId(keyring: KeyringConfig, hub: string): strin
 	const hubUrl = normalize(hub);
 	if (!hubUrl) return undefined;
 	for (const [siteId, entry] of Object.entries(keyring.hosts ?? {})) {
-		if (normalize(entry.url) === hubUrl) return siteId;
+		if (entry.url !== undefined && normalize(entry.url) === hubUrl) return siteId;
 	}
 	return undefined;
 }
