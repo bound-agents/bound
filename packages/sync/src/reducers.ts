@@ -735,6 +735,9 @@ export function applySnapshotRowsWithCounts(
 	tableName: string,
 	rows: Array<Record<string, unknown>>,
 	logger?: Logger,
+	/** Receives the pk of each row written as the peer sent it (#1083): not failed,
+	 * version-skipped, redaction-merged or rewritten by a summary fix-up. */
+	appliedPks?: Set<string>,
 ): RowApplyCounts {
 	const counts = { applied: 0, skipped: 0, failed: 0 };
 	if (rows.length === 0) return counts;
@@ -885,6 +888,7 @@ export function applySnapshotRowsWithCounts(
 	const own: Array<{ hlc: string; tableName: SyncedTableName }> = [];
 	const logOwn = (id: string, row: Record<string, unknown>) =>
 		own.push({ hlc: createChangeLogEntry(db, tableName, id, getSiteId(db), row), tableName });
+	const plainPks = new Set<string>();
 	const applyRow = (row: Record<string, unknown>, upsert: () => number): boolean => {
 		const id = String(row[pkColumn]);
 		const merged = applyRedactionMerge(db, tableName, row);
@@ -897,13 +901,18 @@ export function applySnapshotRowsWithCounts(
 		}
 		if (merged?.row) logOwn(id, merged.row);
 		else if (upsert() === 0) return false;
+		let rewritten = merged?.row !== undefined;
 		if (tableName === "threads") {
 			const cleared = replaceOutdatedSummary(db, id, row);
-			if (cleared) logOwn(id, cleared);
+			if (cleared) {
+				logOwn(id, cleared);
+				rewritten = true;
+			}
 		} else if (tableName === "messages") {
 			const dropped = dropOutdatedSummary(db, merged?.row ?? row);
 			if (dropped) own.push(dropped);
 		}
+		if (!rewritten) plainPks.add(id);
 		return true;
 	};
 	const announceMerged = () => {
@@ -952,6 +961,7 @@ export function applySnapshotRowsWithCounts(
 		counts.applied = 0;
 		counts.skipped = 0;
 		let failed = 0;
+		plainPks.clear();
 		let skipReason: "constraint" | "database" = "database";
 		for (const row of knownRows) {
 			try {
@@ -980,10 +990,12 @@ export function applySnapshotRowsWithCounts(
 			});
 		}
 		announceMerged();
+		for (const pk of plainPks) appliedPks?.add(pk);
 		return counts;
 	}
 
 	announceMerged();
+	for (const pk of plainPks) appliedPks?.add(pk);
 	logger?.debug("[snapshot] Applied snapshot chunk", { tableName, ...counts });
 	return counts;
 }

@@ -253,9 +253,157 @@ export interface ConsistencyDiff {
 	matching: number;
 }
 
+/**
+ * Recorded `(local hash, peer hash)` pairs for one peer and table (#1083),
+ * keyed by pk. A pair counts as matching only while both hashes still equal
+ * the recorded ones.
+ */
+export type RowEquivalences = ReadonlyMap<string, { local: string; remote: string }>;
+
+const NO_EQUIVALENCES: RowEquivalences = new Map();
+
+function equivalenceTableExists(db: Database): boolean {
+	return (
+		db
+			.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'row_hash_equivalences'")
+			.get() !== null
+	);
+}
+
+/** One indexed range read per (peer, table); empty when nothing is recorded. */
+export function loadRowEquivalences(db: Database, peer: string, table: string): RowEquivalences {
+	if (!equivalenceTableExists(db)) return NO_EQUIVALENCES;
+	const rows = db
+		.query<{ pk: string; local_hash: string; remote_hash: string }, [string, string]>(
+			"SELECT pk, local_hash, remote_hash FROM row_hash_equivalences WHERE table_name = ? AND peer_site_id = ?",
+		)
+		.all(table, peer);
+	if (rows.length === 0) return NO_EQUIVALENCES;
+	return new Map(rows.map((row) => [row.pk, { local: row.local_hash, remote: row.remote_hash }]));
+}
+
+export interface NoOpPullEvidence {
+	/** PKs the apply itself reports as written (not failed, skipped or merged). */
+	applied?: ReadonlySet<string>;
+	/** `computeRowStateHash` of each full row image received from the peer, by pk. */
+	receivedHashes?: ReadonlyMap<string, string>;
+	/** PKs that arrived in column chunks; never recorded. */
+	chunked?: ReadonlySet<string>;
+	/** Records loaded for this pass; a pulled pk among them that is not
+	 * recorded again is deleted. */
+	existing?: RowEquivalences;
+	/** Checked before each transaction; when false, recording stops without writing. */
+	isOpen?: () => boolean;
+}
+
+/** Rows per recording transaction; the caller yields to the event loop between them. */
+const NO_OP_PULL_RECORD_CHUNK = 2_000;
+
+/**
+ * After a row pull, remember rows whose local hash did not move (#1083): the
+ * peer's row differs from ours only in columns one side does not have. With
+ * `evidence`, a row is recorded only if the apply reports it written, it did not
+ * arrive in column chunks, and the received image hashes to the advertised hash
+ * (the peer's row did not change between advertising and answering). A new
+ * record replaces the row's old one and removes that row's records for any
+ * other peer, so the table holds at most one record per row.
+ *
+ * Work per call depends only on `remote` (the transport passes one page): every
+ * delete and lookup is by (table_name, pk), and `existing` is probed per pulled
+ * pk, never walked. A former peer's records for rows that are never pulled
+ * again stay until the row is deleted or the table's column set changes; they
+ * are never loaded, since loads are per peer.
+ *
+ * Work is split into transactions of `chunkSize` rows with an event-loop yield
+ * between them (a cold `turns` is ~324,000 rows). Each chunk reads the current
+ * local hash and writes its records in the same transaction, so a local write
+ * landing between two chunks moves that row's hash and the row is not recorded.
+ * Returns the number of rows recorded.
+ */
+export async function recordNoOpPulls(
+	db: Database,
+	peer: string,
+	table: string,
+	before: ReadonlyMap<string, string>,
+	remote: readonly ConsistencyEntry[],
+	evidence?: NoOpPullEvidence,
+	chunkSize = NO_OP_PULL_RECORD_CHUNK,
+): Promise<number> {
+	if (before.size === 0 || remote.length === 0 || !equivalenceTableExists(db)) return 0;
+	const syncedTable = table as SyncedTableName;
+	const candidates = remote.filter((entry) => {
+		const local = before.get(entry.pk);
+		if (local === undefined || local === entry.hash) return false;
+		if (evidence?.applied && !evidence.applied.has(entry.pk)) return false;
+		if (evidence?.chunked?.has(entry.pk)) return false;
+		if (evidence?.receivedHashes && evidence.receivedHashes.get(entry.pk) !== entry.hash) {
+			return false;
+		}
+		return true;
+	});
+	const candidatePks = new Set(candidates.map((entry) => entry.pk));
+	// Records of pulled rows that cannot be re-recorded are stale.
+	const existing = evidence?.existing;
+	const stale = existing
+		? [...before.keys()].filter((pk) => existing.has(pk) && !candidatePks.has(pk))
+		: [];
+	if (candidates.length === 0 && stale.length === 0) return 0;
+	const yieldTurn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+	for (let start = 0; start < stale.length; start += chunkSize) {
+		if (evidence?.isOpen && !evidence.isOpen()) return 0;
+		const batch = stale.slice(start, start + chunkSize);
+		db.transaction(() => {
+			for (const pk of batch) {
+				db.run(
+					"DELETE FROM row_hash_equivalences WHERE table_name = ? AND peer_site_id = ? AND pk = ?",
+					[table, peer, pk],
+				);
+			}
+		})();
+		await yieldTurn();
+	}
+	let recorded = 0;
+	for (let start = 0; start < candidates.length; start += chunkSize) {
+		if (evidence?.isOpen && !evidence.isOpen()) return recorded;
+		const batch = candidates.slice(start, start + chunkSize);
+		recorded += db.transaction(() => {
+			const after = getCachedRowStateHashes(
+				db,
+				syncedTable,
+				batch.map((entry) => entry.pk),
+			).hashes;
+			const now = new Date().toISOString();
+			let written = 0;
+			for (const entry of batch) {
+				const local = before.get(entry.pk) as string;
+				if (after.get(entry.pk) !== local) {
+					db.run(
+						"DELETE FROM row_hash_equivalences WHERE table_name = ? AND peer_site_id = ? AND pk = ?",
+						[table, peer, entry.pk],
+					);
+					continue;
+				}
+				db.run(
+					"DELETE FROM row_hash_equivalences WHERE table_name = ? AND pk = ? AND peer_site_id != ?",
+					[table, entry.pk, peer],
+				);
+				db.run(
+					"INSERT INTO row_hash_equivalences (peer_site_id, table_name, pk, local_hash, remote_hash, recorded_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(table_name, pk, peer_site_id) DO UPDATE SET local_hash = excluded.local_hash, remote_hash = excluded.remote_hash, recorded_at = excluded.recorded_at",
+					[peer, table, entry.pk, local, entry.hash, now],
+				);
+				written++;
+			}
+			return written;
+		})();
+		if (start + chunkSize < candidates.length) await yieldTurn();
+	}
+	return recorded;
+}
+
 export function mergeDiffEntries(
 	local: ConsistencyEntry[],
 	remote: ConsistencyEntry[],
+	equivalences: RowEquivalences = NO_EQUIVALENCES,
 ): ConsistencyDiff {
 	local = inMergeOrder(local, (entry) => entry.pk);
 	remote = inMergeOrder(remote, (entry) => entry.pk);
@@ -276,7 +424,13 @@ export function mergeDiffEntries(
 			remoteOnly.push(remote[ri].pk);
 			ri++;
 		} else {
-			if (local[li].hash === remote[ri].hash) {
+			const recorded = equivalences.size > 0 ? equivalences.get(local[li].pk) : undefined;
+			if (
+				local[li].hash === remote[ri].hash ||
+				(recorded !== undefined &&
+					recorded.local === local[li].hash &&
+					recorded.remote === remote[ri].hash)
+			) {
 				matching++;
 			} else {
 				const localMa = local[li].modified_at;

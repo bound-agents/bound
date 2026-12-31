@@ -331,6 +331,7 @@ describe("scoped query isolation (#843)", () => {
 		"table_bucket_digests",
 		"daily_summary",
 		"snapshot_applied_rows",
+		"row_hash_equivalences",
 		"file_arrivals",
 		"message_edits",
 	])("refuses %s, which is derived from every user's rows", (table) => {

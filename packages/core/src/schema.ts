@@ -411,6 +411,18 @@ export function installRowHashInvalidationTriggers(db: Database): void {
 			table_name TEXT PRIMARY KEY, columns TEXT NOT NULL, recorded_at TEXT NOT NULL
 		) STRICT, WITHOUT ROWID
 	`);
+	// Host-local record of row pulls that changed nothing here (#1083): while a
+	// peer's table has a column this host lacks (or the reverse), every row hashes
+	// differently on the two sides. A pair recorded here lets the next backfill
+	// pass treat exactly that (local hash, peer hash) pair as matching; any change
+	// on either side moves a hash and the row is diffed normally again.
+	db.run(`
+		CREATE TABLE IF NOT EXISTS row_hash_equivalences (
+			peer_site_id TEXT NOT NULL, table_name TEXT NOT NULL, pk TEXT NOT NULL,
+			local_hash TEXT NOT NULL, remote_hash TEXT NOT NULL, recorded_at TEXT NOT NULL,
+			PRIMARY KEY (table_name, pk, peer_site_id)
+		) STRICT, WITHOUT ROWID
+	`);
 	const consistencyTables = new Set<string>(CONSISTENCY_TABLES);
 	for (const table of SYNCED_TABLE_NAMES) {
 		const exists = db
@@ -451,6 +463,12 @@ export function installRowHashInvalidationTriggers(db: Database): void {
 			db.run(
 				`CREATE TRIGGER IF NOT EXISTS ${name} AFTER ${operation.toUpperCase()} ON ${table} BEGIN DELETE FROM row_state_hashes WHERE table_name = '${table}' AND pk IN (${keys.join(", ")}); END`,
 			);
+			if (operation === "delete") {
+				// A deleted row's equivalence records can never match again (#1083).
+				db.run(
+					`CREATE TRIGGER IF NOT EXISTS rhe_inv_${table}_delete AFTER DELETE ON ${table} BEGIN DELETE FROM row_hash_equivalences WHERE table_name = '${table}' AND pk = OLD.${pk}; END`,
+				);
+			}
 		}
 		if (!consistencyTables.has(table)) continue;
 		// Bucket-scoped reads (`WHERE <bucket expr> = ? ORDER BY pk`) walk this
@@ -511,6 +529,8 @@ function discardCachesOnColumnSetChange(
 	db.transaction(() => {
 		db.run("DELETE FROM row_state_hashes WHERE table_name = ?", [table]);
 		db.run("DELETE FROM table_bucket_digests WHERE table_name = ?", [table]);
+		// Every local hash of this table changed, so no record can match (#1083).
+		db.run("DELETE FROM row_hash_equivalences WHERE table_name = ?", [table]);
 		db.run(
 			"INSERT INTO row_state_hash_schemas (table_name, columns, recorded_at) VALUES (?, ?, ?) ON CONFLICT(table_name) DO UPDATE SET columns = excluded.columns, recorded_at = excluded.recorded_at",
 			[table, columns, new Date().toISOString()],

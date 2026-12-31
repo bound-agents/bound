@@ -55,6 +55,7 @@ function migrateAndCheck(db: Database) {
 		.all();
 	expect(objects.map(({ name }) => name)).toEqual([
 		"idx_turns_digest_bucket",
+		"rhe_inv_turns_delete",
 		"rsh_inv_turns_delete",
 		"rsh_inv_turns_insert",
 		"rsh_inv_turns_update",

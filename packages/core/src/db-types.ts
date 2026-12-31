@@ -283,6 +283,14 @@ export const BOUND_TABLE_COLUMNS = {
 		hashed_at: "text",
 		bucket: "integer",
 	},
+	row_hash_equivalences: {
+		peer_site_id: "text",
+		table_name: "text",
+		pk: "text",
+		local_hash: "text",
+		remote_hash: "text",
+		recorded_at: "text",
+	},
 	row_state_hash_schemas: {
 		table_name: "text",
 		columns: "text",

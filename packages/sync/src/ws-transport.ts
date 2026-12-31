@@ -6,6 +6,7 @@ import {
 	CONSISTENCY_TABLES,
 	type ConsistencyEntry,
 	clearSyncRecoverySourceSizeFailure,
+	computeRowStateHash,
 	computeTableBucketDigests,
 	computeTableStateDigest,
 	consistencyOrderingSelect,
@@ -40,13 +41,17 @@ import {
 	LOCAL_WORK_TARGET,
 	listChangeLogEntriesAfterHlcForPeer,
 	listSpokeChangeLogEntriesAfterHlc,
+	loadRowEquivalences,
 	mergeDiffEntries,
 	mergeDiffPks,
 	mismatchedBuckets,
+	type NoOpPullEvidence,
+	type RowEquivalences,
 	readPendingPeerTargetedDurableWork,
 	readTransferringDurableWork,
 	reclassifyTransferExhaustedDeadLetters,
 	recordChangeLogSupplier,
+	recordNoOpPulls,
 	recordSyncRecoveryConflict,
 	refreshTableBucketDigests,
 	restartIntakeTransferWait,
@@ -690,10 +695,19 @@ type RowPullStream = {
 // predecessor must be tombstoned before its replacement can take the name.
 const ROW_PULL_UNIQUE_NAME_TABLES = new Set(["webhooks", "rss_feeds", "checks"]);
 
+/** #1083: per table, the pre-pull local hash and advertised entry of each row pulled on a hash mismatch. */
+type NoOpCandidate = {
+	before: Map<string, string>;
+	remote: Map<string, ConsistencyEntry>;
+	existing: RowEquivalences | undefined;
+};
+
 type IncomingRowPullTable = {
 	remaining: Set<string>;
 	counts: RowApplyCounts;
 	livePages: Array<Array<Record<string, unknown>>>;
+	/** #1083: recorded page by page as each page is applied; `chunked` pks are never recorded. */
+	noOp?: { peer: string; candidate: NoOpCandidate; chunked: Set<string> };
 };
 
 type IncomingRowPull = {
@@ -707,6 +721,8 @@ type IncomingRowPull = {
 	onFrame?: () => void;
 	finished: boolean;
 	applyReport: boolean;
+	/** #1083: page recordings, in arrival order; the request settles only after them. */
+	recording: Promise<void>;
 };
 
 /** A consistency stream parked on a refused send, waiting for the socket to drain. */
@@ -5481,6 +5497,11 @@ export class WsTransport {
 		let backfilled = 0;
 		let tablesWithDrift = 0;
 		const remoteOnlyByTable: Array<{ table: string; pks: string[] }> = [];
+		// #1083: the peer this pass diffs against, and per table the pre-pull
+		// local hashes and advertised entries of rows pulled on a hash mismatch.
+		const backfillPeer = (this.peerConnections.values().next().value as PeerConnection | undefined)
+			?.peerSiteId;
+		const noOpCandidates = new Map<string, NoOpCandidate>();
 
 		for (const table of CONSISTENCY_TABLES) {
 			// A narrowed exchange acts only on what it asked for.
@@ -5516,7 +5537,23 @@ export class WsTransport {
 				const remoteEntriesSorted = remote.entries
 					.slice()
 					.sort((a, b) => (a.pk < b.pk ? -1 : a.pk > b.pk ? 1 : 0));
-				const diff = mergeDiffEntries(localEntries, remoteEntriesSorted);
+				// #1083: pairs recorded after an earlier pull that changed nothing.
+				const equivalences = backfillPeer
+					? this.loadEquivalencesSafely(backfillPeer, table)
+					: undefined;
+				const diff = mergeDiffEntries(localEntries, remoteEntriesSorted, equivalences);
+				const pulling = new Set(diff.remoteNewerMismatch);
+				if (backfillPeer && pulling.size > 0) {
+					noOpCandidates.set(table, {
+						before: new Map(
+							localEntries.filter((e) => pulling.has(e.pk)).map((e) => [e.pk, e.hash]),
+						),
+						remote: new Map(
+							remoteEntriesSorted.filter((e) => pulling.has(e.pk)).map((e) => [e.pk, e]),
+						),
+						existing: equivalences,
+					});
+				}
 				pushPks = diff.localOnly.concat(diff.localNewerMismatch);
 				pullPks = diff.remoteOnly.concat(diff.remoteNewerMismatch);
 				localOnlyCount = diff.localOnly.length;
@@ -5609,7 +5646,13 @@ export class WsTransport {
 			const rowPull = operation?.rowPull();
 			let frameCount = 0;
 			try {
-				pullResult = await this.requestRowPull(remoteOnlyByTable, () => frameCount++);
+				// #1083: each page's no-op rows are recorded as it is applied, and the
+				// request settles only after those recordings.
+				pullResult = await this.requestRowPull(
+					remoteOnlyByTable,
+					() => frameCount++,
+					backfillPeer ? { peer: backfillPeer, candidates: noOpCandidates } : undefined,
+				);
 				pulled = pullResult.applied;
 				const counts = {
 					"row_pull.requested_count": requested,
@@ -5888,13 +5931,14 @@ export class WsTransport {
 			if (request.peer !== peer) continue;
 			clearTimeout(request.timer);
 			this.pendingRowPullRequests.delete(id);
-			request.reject(new Error("Row pull connection closed"));
+			void request.recording.then(() => request.reject(new Error("Row pull connection closed")));
 		}
 	}
 
 	requestRowPull(
 		tables: Array<{ table: string; pks: string[] }>,
 		onFrame?: () => void,
+		noOp?: { peer: string; candidates: ReadonlyMap<string, NoOpCandidate> },
 	): Promise<RowPullResult> {
 		const hubPeer = this.peerConnections.values().next().value as PeerConnection | undefined;
 		if (!hubPeer) return Promise.reject(new Error("Not connected to hub"));
@@ -5908,11 +5952,15 @@ export class WsTransport {
 		const tableStates = new Map<string, IncomingRowPullTable>();
 		for (const { table, pks } of tables) {
 			if (!validateTableName(table)) return Promise.reject(new Error("Invalid row pull table"));
-			const state = tableStates.get(table) ?? {
+			const state: IncomingRowPullTable = tableStates.get(table) ?? {
 				remaining: new Set<string>(),
 				counts: { applied: 0, skipped: 0, failed: 0 },
 				livePages: [],
 			};
+			const candidate = noOp?.candidates.get(table);
+			if (noOp && candidate && !state.noOp) {
+				state.noOp = { peer: noOp.peer, candidate, chunked: new Set<string>() };
+			}
 			for (const pk of pks) state.remaining.add(pk);
 			tableStates.set(table, state);
 		}
@@ -5921,8 +5969,11 @@ export class WsTransport {
 			// #1033: the deadline covers a lack of progress. A page that adds a
 			// requested row restarts it; repeats and unrequested rows do not.
 			const expire = () => {
+				const recording = this.pendingRowPullRequests.get(requestId)?.recording;
 				this.pendingRowPullRequests.delete(requestId);
-				reject(new Error(`Row pull request timed out (${idleSeconds}s without progress)`));
+				const error = new Error(`Row pull request timed out (${idleSeconds}s without progress)`);
+				// #1083: pages applied before the timeout keep their records.
+				void (recording ?? Promise.resolve()).then(() => reject(error));
 				this.sendSyncStreamCancel(hubPeer, { stream: "row_pull", request_id: requestId });
 				this.finishRowPullRequests();
 			};
@@ -5938,6 +5989,7 @@ export class WsTransport {
 				onFrame,
 				finished: false,
 				applyReport: false,
+				recording: Promise.resolve(),
 			});
 			if (!this.sendTracked(hubPeer, frame, "consistency")) {
 				clearTimeout(timer);
@@ -5951,22 +6003,81 @@ export class WsTransport {
 		table: string,
 		state: IncomingRowPullTable,
 		rows: Array<Record<string, unknown>>,
+		req?: IncomingRowPull,
 	): number {
 		if (rows.length === 0) return 0;
+		// #1083: hash each image as received, before the apply drops columns.
+		const received = state.noOp ? new Map<string, string>() : undefined;
+		const written = state.noOp ? new Set<string>() : undefined;
+		if (received) {
+			const pkColumn = getPkColumn(table);
+			for (const row of rows) {
+				received.set(String(row[pkColumn]), computeRowStateHash(row, table as SyncedTableName));
+			}
+		}
 		try {
-			const counts = applySnapshotRowsWithCounts(this.config.db, table, rows, this.config.logger);
+			const counts = applySnapshotRowsWithCounts(
+				this.config.db,
+				table,
+				rows,
+				this.config.logger,
+				written,
+			);
 			state.counts.applied += counts.applied;
 			state.counts.skipped += counts.skipped;
 			state.counts.failed += counts.failed;
 			return counts.applied;
 		} catch {
+			written?.clear();
 			state.counts.failed += rows.length;
 			this.config.logger?.warn("[row-pull] Could not apply row batch", {
 				table,
 				failed: rows.length,
 			});
 			return 0;
+		} finally {
+			if (req && state.noOp && received && written) {
+				this.queueNoOpRecording(req, table, state.noOp, received, written);
+			}
 		}
+	}
+
+	/**
+	 * #1083: record this page's rows that changed nothing, after the pages before
+	 * it. Only the page's own pks are passed, so stale-record cleanup cannot touch
+	 * rows on other pages, and the page's evidence is dropped from the candidate.
+	 */
+	private queueNoOpRecording(
+		req: IncomingRowPull,
+		table: string,
+		noOp: NonNullable<IncomingRowPullTable["noOp"]>,
+		received: Map<string, string>,
+		written: Set<string>,
+	): void {
+		const { candidate } = noOp;
+		const before = new Map<string, string>();
+		const remote: ConsistencyEntry[] = [];
+		for (const pk of received.keys()) {
+			const local = candidate.before.get(pk);
+			const entry = candidate.remote.get(pk);
+			candidate.before.delete(pk);
+			candidate.remote.delete(pk);
+			if (local === undefined || entry === undefined) continue;
+			before.set(pk, local);
+			remote.push(entry);
+		}
+		if (before.size === 0) return;
+		const evidence = {
+			applied: written,
+			receivedHashes: received,
+			chunked: noOp.chunked,
+			existing: candidate.existing,
+		};
+		// Captured now: stop() between queueing and starting must still mean no write.
+		const generation = this.backfillStopGeneration;
+		req.recording = req.recording.then(() =>
+			this.recordNoOpPullsSafely(noOp.peer, table, before, remote, evidence, generation),
+		);
 	}
 
 	handleRowPullResponse(payload: RowPullResponsePayload): number {
@@ -5990,15 +6101,21 @@ export class WsTransport {
 			if (ROW_PULL_UNIQUE_NAME_TABLES.has(table)) {
 				const tombstones = requestedRows.filter((row) => row.deleted === 1);
 				const live = requestedRows.filter((row) => row.deleted !== 1);
-				applied = this.applyPulledRows(table, state, tombstones);
+				applied = this.applyPulledRows(table, state, tombstones, req);
 				if (live.length > 0) state.livePages.push(live);
 			} else {
-				applied = this.applyPulledRows(table, state, requestedRows);
+				applied = this.applyPulledRows(table, state, requestedRows, req);
 			}
 			// Neither current nor v0.0.333 hubs emit column chunks for row pulls.
 			// Never treat a partial row image as a successful pull.
 			if (payload.col_chunk_row_id !== undefined || payload.col_chunk_data !== undefined) {
 				state.counts.failed++;
+				// #1083: a chunked row's image is not final; never record it. Its
+				// skeleton cannot have been recorded either: an oversized column
+				// arrives blank, so the skeleton never hashes to the advertised hash.
+				if (typeof payload.col_chunk_row_id === "string") {
+					state.noOp?.chunked.add(payload.col_chunk_row_id);
+				}
 			}
 		}
 		if (payload.last) {
@@ -6007,6 +6124,48 @@ export class WsTransport {
 			this.finishRowPullRequests();
 		}
 		return applied;
+	}
+
+	/** #1083: a failed read only costs the shortcut; the pass diffs as before. */
+	private loadEquivalencesSafely(peer: string, table: string): RowEquivalences | undefined {
+		try {
+			return loadRowEquivalences(this.config.db, peer, table);
+		} catch {
+			this.config.logger?.warn("[backfill] Could not read row hash equivalences", { table });
+			return undefined;
+		}
+	}
+
+	/**
+	 * #1083: recording is best effort; the pull already counts as applied. Nothing
+	 * is written once the transport stopped (its database may be closing).
+	 */
+	private async recordNoOpPullsSafely(
+		peer: string,
+		table: string,
+		before: Map<string, string>,
+		remote: ConsistencyEntry[],
+		evidence: NoOpPullEvidence,
+		/** `backfillStopGeneration` when the recording was queued. */
+		generation: number,
+	): Promise<void> {
+		// stop() bumps the generation, so a recording queued before it writes nothing.
+		const isOpen = () => generation === this.backfillStopGeneration;
+		if (!isOpen()) return;
+		try {
+			const recorded = await recordNoOpPulls(this.config.db, peer, table, before, remote, {
+				...evidence,
+				isOpen,
+			});
+			if (recorded > 0) {
+				this.config.logger?.debug("[backfill] Recorded pulls that changed nothing", {
+					table,
+					recorded,
+				});
+			}
+		} catch {
+			this.config.logger?.warn("[backfill] Could not record row hash equivalences", { table });
+		}
 	}
 
 	private retireHolesAfterPull(table: string): void {
@@ -6029,7 +6188,7 @@ export class WsTransport {
 			if (!req.finished) continue;
 			for (const [table, state] of req.tables) {
 				if (openTables.has(table)) continue;
-				for (const rows of state.livePages) this.applyPulledRows(table, state, rows);
+				for (const rows of state.livePages) this.applyPulledRows(table, state, rows, req);
 				state.livePages = [];
 			}
 			if ([...req.tables.values()].some((state) => state.livePages.length > 0)) continue;
@@ -6053,7 +6212,8 @@ export class WsTransport {
 			// A v0.0.333 hub treats every ACK as permission to advance cursors to
 			// wall-clock time. Its normal socket-open drain already runs without one.
 			if (req.applyReport) this.sendRowPullAck(id, result);
-			req.resolve(result);
+			// #1083: settle only once every page's recording is done.
+			void req.recording.then(() => req.resolve(result));
 		}
 	}
 
