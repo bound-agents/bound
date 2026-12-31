@@ -784,19 +784,29 @@ export function applySnapshotRowsWithCounts(
 		}
 	}
 
-	// Gather column names from the first row (all rows in a table share columns).
-	const firstRow = applicableRows[0];
-	const columns = Object.keys(firstRow);
-
-	// Validate all column names
-	for (const col of columns) {
-		if (!validateColumnName(col)) {
+	// Each row keeps its own columns: rows in one chunk can come from peers or
+	// versions with different schemas. A name that is not a valid identifier is a
+	// malformed chunk. A valid name this host's table lacks belongs to a newer
+	// peer's migration and is dropped, as the incremental reducers do (#1068).
+	for (const row of applicableRows) {
+		if (!Object.keys(row).every(validateColumnName)) {
 			logger?.warn("[snapshot] Invalid column name in snapshot row", { tableName });
 			return failAll();
 		}
 	}
+	const schemaColumns = new Set(getTableColumns(db, tableName));
+	let droppedColumns = false;
+	const knownRows = applicableRows.map((row) => {
+		const known = Object.fromEntries(
+			Object.entries(row).filter(([column]) => schemaColumns.has(column)),
+		);
+		if (Object.keys(known).length !== Object.keys(row).length) droppedColumns = true;
+		return known;
+	});
+	if (droppedColumns) {
+		logger?.debug("[snapshot] Dropped columns this host does not have", { tableName });
+	}
 
-	const placeholders = columns.map(() => "?").join(", ");
 	// Column-preserving upsert. INSERT OR REPLACE rebuilds the whole row, so any
 	// column NOT present in the incoming row_data reverts to its DEFAULT — which
 	// silently nulls a column a newer node knows about but the sending (older)
@@ -808,7 +818,6 @@ export function applySnapshotRowsWithCounts(
 	// purpose. On a fresh insert (no conflict) absent columns take DEFAULT, the
 	// same as before — correct for first-time seeding.
 	const pkColumn = getPkColumn(tableName);
-	const updateColumns = columns.filter((col) => col !== pkColumn);
 	// Snapshots carry a peer's current row image. If it is older than this
 	// node's copy, an unconditional upsert regresses fields such as message
 	// metadata. Apply the same modified_at ordering as `mergeDiffEntries`
@@ -825,23 +834,34 @@ export function applySnapshotRowsWithCounts(
 	const isCredentialGeneration = TABLE_REDUCER_MAP[tableName] === "credential-generation";
 	if (
 		isCredentialGeneration &&
-		!["generation", "modified_at", "updated_by"].every((col) => columns.includes(col))
+		!knownRows.every((row) =>
+			["generation", "modified_at", "updated_by"].every((col) => Object.hasOwn(row, col)),
+		)
 	) {
 		logger?.warn("[snapshot] credentials rows missing ordering columns", { tableName });
 		return failAll();
 	}
-	const lwwWhere = isCredentialGeneration
-		? ` WHERE (excluded.generation, excluded.modified_at, excluded.updated_by) > (${tableName}.generation, ${tableName}.modified_at, ${tableName}.updated_by)`
-		: columns.includes("modified_at")
-			? ` WHERE ${tableName}.modified_at IS NULL OR excluded.modified_at >= ${tableName}.modified_at`
-			: "";
-	const conflictClause =
-		updateColumns.length > 0
-			? `ON CONFLICT(${pkColumn}) DO UPDATE SET ${updateColumns
-					.map((col) => `${col} = excluded.${col}`)
-					.join(", ")}${lwwWhere}`
-			: `ON CONFLICT(${pkColumn}) DO NOTHING`;
-	const sql = `INSERT INTO ${tableName} (${columns.join(", ")}) VALUES (${placeholders}) ${conflictClause}`;
+	const sqlByColumns = new Map<string, string>();
+	const upsertSql = (columns: string[]): string => {
+		const key = columns.join(",");
+		const cached = sqlByColumns.get(key);
+		if (cached !== undefined) return cached;
+		const updateColumns = columns.filter((col) => col !== pkColumn);
+		const lwwWhere = isCredentialGeneration
+			? ` WHERE (excluded.generation, excluded.modified_at, excluded.updated_by) > (${tableName}.generation, ${tableName}.modified_at, ${tableName}.updated_by)`
+			: columns.includes("modified_at")
+				? ` WHERE ${tableName}.modified_at IS NULL OR excluded.modified_at >= ${tableName}.modified_at`
+				: "";
+		const conflictClause =
+			updateColumns.length > 0
+				? `ON CONFLICT(${pkColumn}) DO UPDATE SET ${updateColumns
+						.map((col) => `${col} = excluded.${col}`)
+						.join(", ")}${lwwWhere}`
+				: `ON CONFLICT(${pkColumn}) DO NOTHING`;
+		const sql = `INSERT INTO ${tableName} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")}) ${conflictClause}`;
+		sqlByColumns.set(key, sql);
+		return sql;
+	};
 
 	// Provenance marker for the outbox audit: a row that arrived through the
 	// snapshot / row-pull path legitimately has no local change_log entry.
@@ -898,26 +918,34 @@ export function applySnapshotRowsWithCounts(
 
 	db.exec("BEGIN IMMEDIATE");
 	try {
-		const stmt = db.prepare(sql);
+		const statements = new Map<string, ReturnType<Database["prepare"]>>();
 		const provenanceStmt = recordProvenance ? db.prepare(provenanceSql) : null;
-		for (const row of applicableRows) {
+		for (const row of knownRows) {
+			const columns = Object.keys(row);
+			const sql = upsertSql(columns);
+			let stmt = statements.get(sql);
+			if (!stmt) {
+				stmt = db.prepare(sql);
+				statements.set(sql, stmt);
+			}
+			const prepared = stmt;
 			// Count only rows the upsert actually wrote: an LWW-skipped conflict
 			// reports zero changes and must not inflate `applied`.
-			if (applyRow(row, () => stmt.run(...coerceRowValues(columns, row)).changes)) {
+			if (applyRow(row, () => prepared.run(...coerceRowValues(columns, row)).changes)) {
 				counts.applied++;
 				provenanceStmt?.run(...provenanceParams(row));
 			} else {
 				counts.skipped++;
 			}
 		}
-		stmt.finalize();
+		for (const stmt of statements.values()) stmt.finalize();
 		provenanceStmt?.finalize();
 		db.exec("COMMIT");
 	} catch (err) {
 		rollbackKeepingOriginalError(db);
 		logger?.warn("[snapshot] Batch apply failed, retrying per-row", {
 			tableName,
-			rowCount: applicableRows.length,
+			rowCount: knownRows.length,
 			reason: classifySqliteError(err),
 		});
 		own.length = 0;
@@ -925,10 +953,14 @@ export function applySnapshotRowsWithCounts(
 		counts.skipped = 0;
 		let failed = 0;
 		let skipReason: "constraint" | "database" = "database";
-		for (const row of applicableRows) {
+		for (const row of knownRows) {
 			try {
 				const wrote = db.transaction(() => {
-					const changed = applyRow(row, () => db.run(sql, coerceRowValues(columns, row)).changes);
+					const columns = Object.keys(row);
+					const changed = applyRow(
+						row,
+						() => db.run(upsertSql(columns), coerceRowValues(columns, row)).changes,
+					);
 					if (changed && recordProvenance) db.run(provenanceSql, provenanceParams(row));
 					return changed;
 				})();
@@ -971,6 +1003,14 @@ export function applyColumnChunk(
 	}
 	if (!validateColumnName(columnName)) {
 		logger?.warn("[snapshot] Invalid column name in column chunk", { tableName, columnName });
+		return;
+	}
+	// A newer peer may chunk a column this host does not have yet (#1068).
+	if (!getTableColumns(db, tableName).includes(columnName)) {
+		logger?.debug("[snapshot] Dropped column chunk for a column this host lacks", {
+			tableName,
+			columnName,
+		});
 		return;
 	}
 	const pkColumn = getPkColumn(tableName);
