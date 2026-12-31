@@ -398,9 +398,55 @@ describe("sanitizeToolPairs — property tests", () => {
 					if (s.kind === "developer") return developerMsg(s.id as string, s.text as string);
 					return userMsg(s.id as string, s.text as string);
 				});
+				// The reference predates reused-ID ownership (#896); compare where no ID is declared twice.
+				const declared = msgs.flatMap((m) =>
+					m.role === "tool_call" ? extractToolUseIds(m.content) : [],
+				);
+				fc.pre(new Set(declared).size === declared.length);
 				const expected = JSON.stringify(reorderPassReference(msgs));
 				const actual = JSON.stringify(reorderPass(msgs));
 				return actual === expected;
+			}),
+			{ numRuns: 2000 },
+		);
+	});
+
+	// P1b: calls that share one ID, with unnamed results in any order (#896). The rows start with a
+	// call: results before every call are orphans, which the repair pass handles on its own.
+	it("P1b: a reused ID keeps every result a call can take, one per call", () => {
+		fc.assert(
+			fc.property(fc.array(fc.boolean(), { maxLength: 14 }), (rest) => {
+				const steps = [true, ...rest];
+				const msgs = steps.map((isCall, i) =>
+					isCall ? toolCallMsg(`c${i}`, ["x"]) : toolResultMsg(`r${i}`, "x"),
+				);
+				let waiting = 0;
+				let takeable = 0;
+				for (const isCall of steps) {
+					if (isCall) waiting++;
+					else if (waiting > 0) {
+						waiting--;
+						takeable++;
+					}
+				}
+				const sanitize = (messages: Message[]) =>
+					sanitizeToolPairs({ messages, threadId: THREAD_ID, nowIso: FIXED_NOW_ISO });
+				const out = sanitize(msgs);
+				expect(sanitize(out)).toEqual(out);
+				const sent = new Map(msgs.map((m, i) => [m.id, i]));
+				let kept = 0;
+				for (let i = 0; i < out.length; i++) {
+					if (out[i].role !== "tool_call" || !sent.has(out[i].id)) continue;
+					expect(out[i + 1]?.role).toBe("tool_result");
+					expect(out[i + 2]?.role).not.toBe("tool_result");
+					const at = sent.get(out[i + 1].id);
+					if (at === undefined) continue;
+					expect(at).toBeGreaterThan(sent.get(out[i].id) ?? -1);
+					kept++;
+				}
+				expect(kept).toBe(takeable);
+				// With no call left unanswered, the plain order rule still applies.
+				if (waiting === 0) expect(reorderPass(msgs)).toEqual(reorderPassReference(msgs));
 			}),
 			{ numRuns: 2000 },
 		);

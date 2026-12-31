@@ -273,4 +273,78 @@ describe("sanitizeToolPairs with named results (#1016)", () => {
 		];
 		expect(ids(rows)).toEqual(["old", "r", "other", "rOther"]);
 	});
+
+	it("gives an unnamed result after a newer call with the same ID to the newer call (#896)", () => {
+		const out = run([row("old", "tool_call"), row("new", "tool_call"), row("r", "tool_result")]);
+		expect(out.map((m) => m.id)).toEqual(["old", "synthetic-old-0", "new", "r"]);
+		expect(out[1].content).toBe(MISSING_RESULT_TEXT);
+		expect(run(out)).toEqual(out);
+	});
+
+	it("gives an unnamed result to the latest of three calls that share its ID (#896)", () => {
+		const out = run([
+			row("a", "tool_call"),
+			row("b", "tool_call"),
+			row("c", "tool_call"),
+			row("r", "tool_result"),
+		]);
+		expect(out.map((m) => m.id)).toEqual(["a", "synthetic-a-0", "b", "synthetic-b-0", "c", "r"]);
+		expect(run(out)).toEqual(out);
+	});
+
+	it("pairs each of three uses of an ID with the result that follows it (#896)", () => {
+		const rows = [
+			row("a", "tool_call"),
+			row("ra", "tool_result"),
+			row("b", "tool_call"),
+			row("c", "tool_call"),
+			row("rc", "tool_result"),
+		];
+		expect(ids(rows)).toEqual(["a", "ra", "b", "synthetic-b-0", "c", "rc"]);
+	});
+
+	it("leaves an unnamed result to the older call when the newer one has a named result (#896)", () => {
+		const rows = [
+			row("old", "tool_call"),
+			row("new", "tool_call"),
+			row("rNew", "tool_result", "new"),
+			row("r", "tool_result"),
+		];
+		expect(ids(rows)).toEqual(["old", "r", "new", "rNew"]);
+	});
+
+	it.each([
+		["three calls", "c1 c2 r1 c3 r2 r3", "c1 r1 c2 r2 c3 r3"],
+		["four calls", "c1 c2 r1 c3 r2 c4 r3 r4", "c1 r1 c2 r2 c3 r3 c4 r4"],
+		[
+			"a later unanswered call",
+			"c1 c2 r1 c3 r2 r3 c4",
+			"c1 r1 c2 r2 c3 r3 c4 synthetic-close-c4-0",
+		],
+	])("loses no unnamed result that sorts late: %s (#896)", (_name, input, output) => {
+		const out = run(
+			input.split(" ").map((id) => row(id, id.startsWith("c") ? "tool_call" : "tool_result")),
+		);
+		expect(out.map((m) => m.id).join(" ")).toBe(output);
+		expect(run(out)).toEqual(out);
+	});
+
+	it("in a parallel batch, gives a reused ID's result to the newer call and keeps the rest (#896)", () => {
+		const batch: Message = {
+			...row("P", "tool_call"),
+			content: JSON.stringify([
+				{ type: "tool_use", id: CALL, name: "x", input: {} },
+				{ type: "tool_use", id: "other_id", name: "x", input: {} },
+			]),
+		};
+		const out = run([
+			batch,
+			row("Q", "tool_call"),
+			row("rQ", "tool_result"),
+			row("rOther", "tool_result", undefined, "other_id"),
+		]);
+		expect(out.map((m) => m.id)).toEqual(["P", "rOther", "synthetic-P-0", "Q", "rQ"]);
+		expect(out[2]).toMatchObject({ tool_name: CALL, content: MISSING_RESULT_TEXT });
+		expect(run(out)).toEqual(out);
+	});
 });

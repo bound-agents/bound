@@ -171,6 +171,65 @@ export function reorderPass(messages: ReadonlyArray<Message>): Message[] {
 			else index.set(key, [k]);
 		}
 	}
+	// Which call each unnamed result of a reused ID answers (#896). Per ID, walk its calls (those with
+	// no named result for it) and its unnamed results. A run of results answers the newest calls still
+	// open, and older ones are passed over, so a result after a newer call is not given to an older
+	// one. A later result with no open call answers the newest call passed over: rows from another
+	// host can sort late, and no result may be lost while a call has none. The answered calls then
+	// take the results in order. Only a result with no unanswered call before it has no owner; the
+	// repair pass drops it as a repeat.
+	const stepsById = new Map<string, Array<{ at: number; call: boolean }>>();
+	for (let k = 0; k < messages.length; k++) {
+		const m = messages[k];
+		const ids =
+			m.role === "tool_call"
+				? [...new Set(toolUseIdsAt.get(k))].filter((id) => !ownResults.has(resultKey(m.id, id)))
+				: m.role === "tool_result" && m.tool_name && namedCalls[k] === null
+					? [m.tool_name]
+					: [];
+		for (const id of ids) {
+			if (!reusedIds.has(id)) continue;
+			const steps = stepsById.get(id);
+			const step = { at: k, call: m.role === "tool_call" };
+			if (steps) steps.push(step);
+			else stepsById.set(id, [step]);
+		}
+	}
+	const ownerOf = new Map<number, number>();
+	const assigned = new Map<string, number>();
+	for (const [id, steps] of stepsById) {
+		let open: number[] = [];
+		const passedOver: number[] = [];
+		const answered: number[] = [];
+		const results: number[] = [];
+		for (let s = 0; s < steps.length; s++) {
+			if (steps[s].call) {
+				open.push(steps[s].at);
+				continue;
+			}
+			let run = 1;
+			while (s + run < steps.length && !steps[s + run].call) run++;
+			const split = Math.max(0, open.length - run);
+			for (const at of open.slice(0, split)) passedOver.push(at);
+			const taken = open.slice(split);
+			while (taken.length < run) {
+				const at = passedOver.pop();
+				if (at === undefined) break;
+				taken.push(at);
+			}
+			for (let r = 0; r < taken.length; r++) {
+				answered.push(taken[r]);
+				results.push(steps[s + r].at);
+			}
+			open = [];
+			s += run - 1;
+		}
+		answered.sort((a, b) => a - b);
+		for (let r = 0; r < results.length; r++) {
+			ownerOf.set(results[r], answered[r]);
+			assigned.set(resultKey(String(answered[r]), id), results[r]);
+		}
+	}
 	// Per-name cursor into the ascending index lists. Monotonic: the boundary
 	// threshold only increases across the outer loop and `consumed` only grows,
 	// so we never revisit an index we've advanced past. This keeps straggler
@@ -228,6 +287,8 @@ export function reorderPass(messages: ReadonlyArray<Message>): Message[] {
 					ownResult(jMsg.tool_name) !== undefined
 				)
 					continue;
+				const owner = ownerOf.get(j);
+				if (owner !== undefined && owner !== i) continue;
 				matchIndices.push(j);
 				if (jMsg.tool_name) pendingToolUseIds.delete(jMsg.tool_name);
 			} else {
@@ -252,8 +313,10 @@ export function reorderPass(messages: ReadonlyArray<Message>): Message[] {
 			const stragglers: number[] = [];
 			for (const id of pendingToolUseIds) {
 				const own = ownResult(id);
-				const unnamed =
-					own !== undefined && reusedIds.has(id) ? undefined : claimStraggler(id, boundaryIndex);
+				// A reused ID's unnamed result goes only to the call it was assigned to (#896).
+				let unnamed: number | undefined;
+				if (!reusedIds.has(id)) unnamed = claimStraggler(id, boundaryIndex);
+				else if (own === undefined) unnamed = assigned.get(resultKey(String(i), id));
 				const idx =
 					own !== undefined && unnamed !== undefined ? Math.min(own, unnamed) : (own ?? unnamed);
 				if (idx !== undefined) stragglers.push(idx);

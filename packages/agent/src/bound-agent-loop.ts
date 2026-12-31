@@ -828,8 +828,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			if (named !== before) {
 				result.arrivedAs = named;
 				const row = findToolResultByThreadAndCallId(db, threadId, callId, named);
+				// A named row moves an unnamed one with its ID to another call in cold assembly (#896).
+				const moves = typeof named === "string" && (counted.get(callId) ?? 0) > 0;
 				if (
 					before === null ||
+					moves ||
 					(named === null && (counted.get(callId) ?? 0) > 1) ||
 					!row ||
 					capToolResultContent(row.content) !== result.content

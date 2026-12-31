@@ -318,3 +318,34 @@ describe("a parallel batch with a repeated result (#896)", () => {
 		expect(JSON.stringify(warm)).toBe(JSON.stringify(cold(rows)));
 	});
 });
+
+describe("an unnamed result after a newer call that reused its ID (#896)", () => {
+	const cold = (rows: Message[]) =>
+		annotateMessages({
+			messages: sanitizeToolPairs({
+				messages: rows,
+				threadId: "t",
+				nowIso: "2026-01-01T00:00:00Z",
+			}),
+			nowMs,
+		});
+	test.each([
+		["two uses", ["old", "new"]],
+		["three uses", ["one", "two", "three"]],
+	])("%s: cold gives it to the newest call, and warm goes cold", (_name, ids) => {
+		const rows = [
+			row("u", "user", "go"),
+			...ids.map((id) => ({ ...call, id })),
+			row("r", "tool_result", "real result", "c"),
+		];
+		const out = cold(rows).filter((m) => m.role === "tool_call" || m.role === "tool_result");
+		const text = out.map((m) => (m.role === "tool_call" ? "call" : String(m.content)));
+		expect(text.at(-1)).toContain("real result");
+		expect(text.slice(0, -2).filter((t) => t !== "call")).toEqual(
+			ids.slice(0, -1).map(() => expect.stringContaining("not recorded")),
+		);
+		// The warm delta leaves the older calls open, so the turn must not stay warm.
+		const warm = convertDeltaMessages(rows, { nowMs });
+		expect(hasOrphanedToolCall(warm)).toBe(true);
+	});
+});
