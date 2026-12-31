@@ -1,0 +1,245 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`tool result persistence characterization (#1089 step 3) stores and sends each kind of result with the same bytes, metadata and order: rows 1`] = `
+[
+  {
+    "content": "[{"type":"tool_use","id":"t1","name":"text","input":{}},{"type":"tool_use","id":"o1","name":"big","input":{}},{"type":"tool_use","id":"s1","name":"bms_bash","input":{"command":"show"}},{"type":"tool_use","id":"i1","name":"shot","input":{}},{"type":"tool_use","id":"e1","name":"early","input":{}},{"type":"tool_use","id":"l1","name":"later","input":{}}]",
+    "exit_code": null,
+    "metadata": "{"agent_run":{"id":"<uuid>"}}",
+    "model_id": "m",
+    "role": "tool_call",
+    "tool_name": null,
+  },
+  {
+    "content": 
+"plain
+
+[duration: X]"
+,
+    "exit_code": 0,
+    "metadata": "{"call_message":"<uuid>"}",
+    "model_id": "m",
+    "role": "tool_result",
+    "tool_name": "t1",
+  },
+  {
+    "content": 
+"[Tool result offloaded: 60000 characters from "big"]
+The full output was too large for the context window and has been saved to: /home/user/.tool-results/thread-1089-step3/o1.txt
+Use bash to read or filter it, e.g.:
+  cat /home/user/.tool-results/thread-1089-step3/o1.txt | head -100
+  cat /home/user/.tool-results/thread-1089-step3/o1.txt | grep "pattern"
+  wc -l /home/user/.tool-results/thread-1089-step3/o1.txt
+
+[duration: X]"
+,
+    "exit_code": 0,
+    "metadata": "{"call_message":"<uuid>"}",
+    "model_id": "m",
+    "role": "tool_result",
+    "tool_name": "o1",
+  },
+  {
+    "content": 
+"app out
+
+[duration: X]"
+,
+    "exit_code": 0,
+    "metadata": "{"call_message":"<uuid>","mcp_app":{"server":"srv","tool":"show","uiResourceUri":"ui://srv/show"},"mcp_calls":[{"server":"srv","tool":"show"}]}",
+    "model_id": "m",
+    "role": "tool_result",
+    "tool_name": "s1",
+  },
+  {
+    "content": "[{"type":"text","text":"screenshot"},{"type":"image","source":{"type":"file_ref","file_id":"<uuid>","media_type":"image/png"}},{"type":"text","text":"[duration: X]"}]",
+    "exit_code": 0,
+    "metadata": "{"call_message":"<uuid>"}",
+    "model_id": "m",
+    "role": "tool_result",
+    "tool_name": "i1",
+  },
+  {
+    "content": "early result",
+    "exit_code": 0,
+    "metadata": "{"aux_thread":"aux-early","call_message":"<uuid>","background_delivered":true}",
+    "model_id": "m",
+    "role": "tool_result",
+    "tool_name": "e1",
+  },
+  {
+    "content": 
+"[Background: later running]
+
+[duration: X]"
+,
+    "exit_code": 0,
+    "metadata": "{"aux_thread":"aux-later","call_message":"<uuid>","background":true}",
+    "model_id": "m",
+    "role": "tool_result",
+    "tool_name": "l1",
+  },
+]
+`;
+
+exports[`tool result persistence characterization (#1089 step 3) stores and sends each kind of result with the same bytes, metadata and order: second request 1`] = `
+[
+  {
+    "content": [
+      {
+        "id": "t1",
+        "input": {},
+        "name": "text",
+        "type": "tool_use",
+      },
+      {
+        "id": "o1",
+        "input": {},
+        "name": "big",
+        "type": "tool_use",
+      },
+      {
+        "id": "s1",
+        "input": {
+          "command": "show",
+        },
+        "name": "bms_bash",
+        "type": "tool_use",
+      },
+      {
+        "id": "i1",
+        "input": {},
+        "name": "shot",
+        "type": "tool_use",
+      },
+      {
+        "id": "e1",
+        "input": {},
+        "name": "early",
+        "type": "tool_use",
+      },
+      {
+        "id": "l1",
+        "input": {},
+        "name": "later",
+        "type": "tool_use",
+      },
+    ],
+    "role": "tool_call",
+  },
+  {
+    "content": 
+"plain
+
+[duration: X]"
+,
+    "role": "tool_result",
+    "tool_use_id": "t1",
+  },
+  {
+    "content": 
+"[Tool result offload unavailable: 60000 characters from "big"]
+The full output was offloaded to /home/user/.tool-results/thread-1089-step3/o1.txt, but that file was never persisted, was removed before a restart, or is not readable from this conversation. The original output cannot be recovered from this conversation; re-run the tool if you still need it."
+,
+    "role": "tool_result",
+    "tool_use_id": "o1",
+  },
+  {
+    "content": 
+"app out
+
+[duration: X]"
+,
+    "role": "tool_result",
+    "tool_use_id": "s1",
+  },
+  {
+    "content": [
+      {
+        "text": "screenshot",
+        "type": "text",
+      },
+      {
+        "source": {
+          "file_id": "<uuid>",
+          "media_type": "image/png",
+          "type": "file_ref",
+        },
+        "type": "image",
+      },
+      {
+        "text": "[duration: X]",
+        "type": "text",
+      },
+    ],
+    "role": "tool_result",
+    "tool_use_id": "i1",
+  },
+  {
+    "content": "early result",
+    "role": "tool_result",
+    "tool_use_id": "e1",
+  },
+  {
+    "content": 
+"[Background: later running]
+
+[duration: X]"
+,
+    "role": "tool_result",
+    "tool_use_id": "l1",
+  },
+]
+`;
+
+exports[`tool result persistence characterization (#1089 step 3) stores and sends each kind of result with the same bytes, metadata and order: events 1`] = `
+[
+  {
+    "name": "message:broadcast",
+    "role": "tool_call",
+    "tool_name": null,
+  },
+  {
+    "name": "message:broadcast",
+    "role": "tool_result",
+    "tool_name": "t1",
+  },
+  {
+    "name": "message:broadcast",
+    "role": "tool_result",
+    "tool_name": "o1",
+  },
+  {
+    "name": "message:broadcast",
+    "role": "tool_result",
+    "tool_name": "s1",
+  },
+  {
+    "name": "message:broadcast",
+    "role": "tool_result",
+    "tool_name": "i1",
+  },
+  {
+    "name": "message:broadcast",
+    "role": "tool_result",
+    "tool_name": "e1",
+  },
+  {
+    "name": "message:broadcast",
+    "role": "tool_result",
+    "tool_name": "l1",
+  },
+  {
+    "name": "background:count",
+    "payload": {
+      "count": 1,
+      "thread_id": "thread-1089-step3",
+    },
+  },
+  {
+    "name": "message:broadcast",
+    "role": "assistant",
+    "tool_name": null,
+  },
+]
+`;

@@ -4,8 +4,8 @@
  * read through {@link ToolCallDispatcherSource} on every access, never copied.
  */
 import type { AppContext } from "@bound/core";
-import { findThreadOwnerId } from "@bound/core";
-import type { LoopWaitOutcome, ParsedToolCall } from "@bound/loop";
+import { findThreadOwnerId, takeEarlyBackgroundResult, withTx } from "@bound/core";
+import type { LoopWaitOutcome, ParsedToolCall, ToolExecutionResult } from "@bound/loop";
 import { shouldRetryRelayCall, traceLoopWait } from "@bound/loop";
 import type { McpAppBinding } from "@bound/sandbox";
 import type { McpCallRecord } from "@bound/shared";
@@ -19,7 +19,11 @@ import { createShellOutputBuffer } from "@bound/shared/shell-output";
 import type { Context } from "@opentelemetry/api";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 import { firstValueFrom, type Observable } from "rxjs";
-import { buildCommandOutput, liftMediaCommandOutput } from "./agent-loop-utils";
+import {
+	buildCommandOutput,
+	insertThreadMessage,
+	liftMediaCommandOutput,
+} from "./agent-loop-utils";
 import type { BashLike } from "./bound-agent-loop";
 import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
 import { isRelayRequest, type RelayToolCallRequest } from "./mcp-bridge";
@@ -463,6 +467,85 @@ export class ToolCallDispatcher {
 			metadata: toolMetadata,
 			deferred: deferredPlaceholder,
 		};
+	}
+
+	/**
+	 * Prepare a stored result: offload one over the threshold to the sandbox
+	 * (keeping it inline if the write fails), then append its duration. Error
+	 * signatures were recorded on the content before this runs.
+	 */
+	async finishResult(toolCall: ParsedToolCall, result: ToolExecutionResult): Promise<void> {
+		if (this.sandbox.writeFile && result.content.length > TOOL_RESULT_OFFLOAD_THRESHOLD) {
+			const filePath = offloadToolResultPath(this.config.threadId, toolCall.id);
+			try {
+				const originalLength = result.content.length;
+				await this.sandbox.writeFile(filePath, result.content);
+				result.content = buildOffloadMessage(filePath, originalLength, toolCall.name);
+			} catch (offloadError) {
+				this.ctx.logger.warn(
+					"[agent-loop] Failed to offload large tool result; retaining inline content",
+					{
+						error: offloadError instanceof Error ? offloadError.message : String(offloadError),
+						toolName: toolCall.name,
+						toolCallId: toolCall.id,
+						contentLength: result.content.length,
+					},
+				);
+			}
+		}
+		result.content = appendToolDuration(result.content, result.durationMs ?? 0);
+	}
+
+	/**
+	 * Store one call's `tool_result` row. A deferred result whose work already
+	 * finished stores that result instead (#955). Returns the row id and the
+	 * content and exit code stored; the caller broadcasts and updates its frame.
+	 */
+	persistToolResultRow(
+		toolCall: ParsedToolCall,
+		result: ToolExecutionResult,
+		opts: { modelId: string; callMessage: string | undefined },
+	): { messageId: string; content: string; exitCode: number } {
+		// Include tool-provided metadata in the insert event. A follow-up metadata
+		// update can share the insert's millisecond modified_at and be dropped by a
+		// peer's LWW replay before its aux/background stamp has replicated.
+		const metadata: Record<string, unknown> = { ...result.metadata };
+		if (opts.callMessage) metadata.call_message = opts.callMessage;
+		if (result.mcpApp) metadata.mcp_app = result.mcpApp;
+		if (result.mcpCalls && result.mcpCalls.length > 0) metadata.mcp_calls = result.mcpCalls;
+		let { content, exitCode } = result;
+		const toolResultMsgId = withTx(this.ctx.db, () => {
+			if (result.deferred) {
+				// The work may have finished while a slower call of this turn ran (#955).
+				const early = takeEarlyBackgroundResult(
+					this.ctx.db,
+					this.config.threadId,
+					toolCall.id,
+					result.metadata,
+				);
+				if (early) {
+					({ content, exitCode } = early);
+					Object.assign(metadata, early.metadata);
+				} else {
+					metadata.background = true;
+				}
+			}
+			return insertThreadMessage(
+				this.ctx.db,
+				{
+					threadId: this.config.threadId,
+					role: "tool_result",
+					content,
+					hostOrigin: this.ctx.siteId,
+					modelId: opts.modelId,
+					toolName: toolCall.id,
+					exitCode,
+					metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
+				},
+				this.ctx.siteId,
+			);
+		});
+		return { messageId: toolResultMsgId, content, exitCode };
 	}
 
 	/**

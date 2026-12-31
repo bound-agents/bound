@@ -17,9 +17,7 @@ import {
 	recordTurn,
 	recordTurnRelayMetrics,
 	resolveRelayConfig,
-	takeEarlyBackgroundResult,
 	updateRow,
-	withTx,
 } from "@bound/core";
 import type {
 	ChatParams,
@@ -59,7 +57,6 @@ import {
 } from "@bound/loop";
 import type { ClientToolPayload, ContextDebugInfo, EventMap, RelayConfig } from "@bound/shared";
 import {
-	appendToolDuration,
 	capToolResultContent,
 	clientResultPayloadSchema,
 	countTokens,
@@ -182,11 +179,6 @@ import {
 } from "./think-tool-force";
 import { threadReader } from "./thread-identity";
 import { ToolCallDispatcher, type ToolDispatchResult } from "./tool-call-dispatcher";
-import {
-	buildOffloadMessage,
-	offloadToolResultPath,
-	TOOL_RESULT_OFFLOAD_THRESHOLD,
-} from "./tool-result-offload";
 import { attachPricingSource, resolveTurnCost } from "./turn-pricing";
 import type { AgentLoopConfig, AgentLoopResult, AgentLoopState } from "./types";
 import { isClientToolCallRequest, isDeferredToolResult } from "./types";
@@ -3581,42 +3573,12 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		_frame: BoundPreparedFrame,
 		batch: LoopToolExecutionBatch,
 	): Promise<LoopTurnDecision> {
-		const toolResults = batch.results;
 		// Error/routing-error signature chains are recorded by the base loop's
 		// recordToolErrorSignatures before this hook runs (on pre-offload content,
 		// matching prior behavior). Here we only offload large results and append
 		// durations.
-		if (this.sandbox.writeFile) {
-			for (const result of toolResults) {
-				if (result.result.content.length > TOOL_RESULT_OFFLOAD_THRESHOLD) {
-					const filePath = offloadToolResultPath(this.config.threadId, result.toolCall.id);
-					try {
-						const originalLength = result.result.content.length;
-						await this.sandbox.writeFile(filePath, result.result.content);
-						result.result.content = buildOffloadMessage(
-							filePath,
-							originalLength,
-							result.toolCall.name,
-						);
-					} catch (offloadError) {
-						this.ctx.logger.warn(
-							"[agent-loop] Failed to offload large tool result; retaining inline content",
-							{
-								error: offloadError instanceof Error ? offloadError.message : String(offloadError),
-								toolName: result.toolCall.name,
-								toolCallId: result.toolCall.id,
-								contentLength: result.result.content.length,
-							},
-						);
-					}
-				}
-			}
-		}
-		for (const result of toolResults) {
-			result.result.content = appendToolDuration(
-				result.result.content,
-				result.result.durationMs ?? 0,
-			);
+		for (const result of batch.results) {
+			await this.toolDispatcher.finishResult(result.toolCall, result.result);
 		}
 
 		return { action: "continue" };
@@ -3679,46 +3641,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		results: LoopToolExecutionBatch["results"],
 	): void {
 		for (const { toolCall, result } of results) {
-			// Include tool-provided metadata in the insert event. A follow-up metadata
-			// update can share the insert's millisecond modified_at and be dropped by a
-			// peer's LWW replay before its aux/background stamp has replicated.
-			const metadata: Record<string, unknown> = { ...result.metadata };
-			if (this.toolCallMessageId) metadata.call_message = this.toolCallMessageId;
-			if (result.mcpApp) metadata.mcp_app = result.mcpApp;
-			if (result.mcpCalls && result.mcpCalls.length > 0) metadata.mcp_calls = result.mcpCalls;
-			let { content, exitCode } = result;
-			const toolResultMsgId = withTx(this.ctx.db, () => {
-				if (result.deferred) {
-					// The work may have finished while a slower call of this turn ran (#955).
-					const early = takeEarlyBackgroundResult(
-						this.ctx.db,
-						this.config.threadId,
-						toolCall.id,
-						result.metadata,
-					);
-					if (early) {
-						({ content, exitCode } = early);
-						Object.assign(metadata, early.metadata);
-					} else {
-						metadata.background = true;
-					}
-				}
-				return insertThreadMessage(
-					this.ctx.db,
-					{
-						threadId: this.config.threadId,
-						role: "tool_result",
-						content,
-						hostOrigin: this.ctx.siteId,
-						modelId: frame.resolution.modelId,
-						toolName: toolCall.id,
-						exitCode,
-						metadata: Object.keys(metadata).length > 0 ? metadata : undefined,
-					},
-					this.ctx.siteId,
-				);
+			const { messageId, content } = this.toolDispatcher.persistToolResultRow(toolCall, result, {
+				modelId: frame.resolution.modelId,
+				callMessage: this.toolCallMessageId,
 			});
-			this.broadcastMessage(toolResultMsgId);
+			this.broadcastMessage(messageId);
 			this.messagesCreated++;
 			// Render the pointer as later turns will, so the next rebuild keeps these bytes (#895).
 			frame.messages.push({
