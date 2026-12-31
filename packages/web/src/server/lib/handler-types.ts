@@ -1,4 +1,7 @@
+import type { HostCancelReport } from "@bound/client";
 import type { CancelBoundary } from "@bound/core";
+
+export type { HostCancelReport };
 
 type ToolCancelReason = "thread_canceled" | "dispatch_expired" | "session_reset";
 
@@ -10,9 +13,13 @@ export type EmitToolCancel = (
 
 /**
  * Stop the run live on a thread on this host, and say whether there was one (#987).
- * `backgroundTool` is true when the `agent:cancel` after it stops a background tool.
+ * `backgroundTool` is true when the `agent:cancel` after it stops a background tool. With
+ * `startedBefore` (epoch ms, #1077), only a tool started before it counts.
  */
-export type CancelLiveRun = (threadId: string) => { run: boolean; backgroundTool: boolean };
+export type CancelLiveRun = (
+	threadId: string,
+	startedBefore?: number,
+) => { run: boolean; backgroundTool: boolean };
 
 /**
  * Settle the turn that a later message has started before its client's cancel arrived (#998).
@@ -27,8 +34,22 @@ export type CancelBeforeTurn = (
 /**
  * Before a cancel drops what is queued on a background aux: tell its parent, unless it has the
  * result already (#993). On a host that does not run the aux, alert in the thread instead (#998).
+ * With `queuedBefore` (#1077), only an errand queued before it is reported.
  */
-export type ReportCancelledErrand = (threadId: string, boundary?: CancelBoundary) => void;
+export type ReportCancelledErrand = (
+	threadId: string,
+	boundary?: CancelBoundary,
+	queuedBefore?: string,
+) => void;
+
+/**
+ * Ask the other hosts that may run a thread's turn to stop it (#1077). Called after this host's
+ * own cancel. Never throws for one host: each answers on its own line.
+ */
+export type ForwardThreadCancel = (
+	threadId: string,
+	boundary?: CancelBoundary,
+) => Promise<HostCancelReport[]>;
 
 export type RequestConsistency = (
 	tables: string[],

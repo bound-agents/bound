@@ -6,6 +6,9 @@ import { CancelStateMachine, RETRY_CANCEL_HINT } from "../../session/cancel";
 /** A cancel notice takes longer to read than a key hint. */
 const CANCEL_NOTICE_MS = 10_000;
 
+/** Shown while the daemon asks the other hosts that may run the turn (#1077). */
+export const STOP_SENT_HINT = "Stop sent. Waiting for the hosts to answer…";
+
 export interface UseCancelHandlerOptions {
 	client: BoundClient | null;
 	threadId: string;
@@ -43,6 +46,8 @@ export function useCancelHandler({
 		smRef.current = new CancelStateMachine(threadId, {
 			cancelThread: async (tid: string) => {
 				if (!client) return true;
+				// The host may wait up to 15 s for other hosts to answer (#1077).
+				showHint(STOP_SENT_HINT, CANCEL_NOTICE_MS);
 				const result = await client.cancelThread(tid);
 				const notice = describeCancelResult(result, RETRY_CANCEL_HINT);
 				if (notice) showHint(notice, CANCEL_NOTICE_MS);

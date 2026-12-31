@@ -479,6 +479,34 @@ describe("LineView", () => {
 		expect(target.textContent).not.toContain("No run was stopped");
 	});
 
+	it("shows at once that the stop was sent, and takes no second press until it is answered (#1077)", async () => {
+		const { target } = await mountView({
+			thread: thread(),
+			status: status({ active: true, state: "thinking" }),
+		});
+		let hits = 0;
+		let answer: (value: unknown) => void = () => {};
+		dom?.route("POST", /\/api\/status\/cancel\//, () => {
+			hits++;
+			return new Promise((resolve) => {
+				answer = resolve;
+			});
+		});
+		const cancel = Array.from(target.querySelectorAll("button")).find(
+			(b) => b.textContent?.trim() === "Cancel",
+		) as HTMLButtonElement;
+		await dom?.fire(cancel, "click");
+		await dom?.settle();
+		expect(target.textContent).toContain("Stop sent. Waiting for the hosts to answer…");
+		expect(cancel.disabled).toBe(true);
+		await dom?.fire(cancel, "click");
+		expect(hits).toBe(1);
+		answer({ cancelled: true, run_stopped: true, stopped: ["run"] });
+		await dom?.settle();
+		expect(target.textContent).not.toContain("Stop sent");
+		expect(cancel.disabled).toBe(false);
+	});
+
 	it("jumps to a turn when a turn-stop is clicked", async () => {
 		const { target } = await mountView({
 			thread: thread(),

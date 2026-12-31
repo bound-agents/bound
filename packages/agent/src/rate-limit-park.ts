@@ -243,10 +243,18 @@ export function findResumeEnding(
  * supersedes the park (a user message, a model switch, or a thread cancel), so
  * a stale resume never fires later. A claimed or running copy may be live on
  * another host, so it is left alone; if it is stale, {@link findResumeEnding}
- * stops it when it is next due. Returns the cancelled task ids.
+ * stops it when it is next due. With `createdBefore` (ISO), a resume created at or after it
+ * is newer than the cancel and is kept (#1077). Returns the cancelled task ids.
  */
-export function cancelRateLimitParkTasks(db: Database, siteId: string, threadId: string): string[] {
-	const pending = listPendingRateLimitParkTasksForThread(db, threadId);
+export function cancelRateLimitParkTasks(
+	db: Database,
+	siteId: string,
+	threadId: string,
+	createdBefore?: string,
+): string[] {
+	const pending = listPendingRateLimitParkTasksForThread(db, threadId).filter(
+		(task) => createdBefore === undefined || task.created_at < createdBefore,
+	);
 	const now = new Date().toISOString();
 	for (const task of pending) {
 		updateRow(

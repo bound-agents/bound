@@ -234,7 +234,7 @@ async function startNode(db: Database, backend: LLMBackend) {
 		await waitFor(idle, "executor drained");
 		db.close();
 	});
-	return { db, eventBus, quiet };
+	return { db, eventBus, quiet, server };
 }
 
 /** Developer rows on the parent that carry an errand's report. */
@@ -362,6 +362,50 @@ describe("a foreground aux after a restart (#1082)", () => {
 		expect(backend.auxTurns).toEqual([]);
 		expect(parentReports(db, "ERRAND-A")).toBe(0);
 		auxThreadOf(db, "ERRAND-A");
+	}, 20_000);
+
+	it("resumes nothing after a stop forwarded from another host (#1077)", async () => {
+		const backend = new ScriptedBackend(["ERRAND-A"]);
+		backend.held.add("ERRAND-A");
+		const first = await startNode(makeDb(), backend);
+		const now = new Date().toISOString();
+		insertRow(
+			first.db,
+			"messages",
+			{
+				id: "go",
+				thread_id: PARENT,
+				role: "user",
+				content: "GO",
+				model_id: null,
+				tool_name: null,
+				created_at: now,
+				modified_at: now,
+				host_origin: "laptop",
+				deleted: 0,
+				exit_code: null,
+				metadata: null,
+			},
+			SITE,
+		);
+		enqueueMessage(first.db, "go", PARENT);
+		first.eventBus.emit("notify:enqueued", { thread_id: PARENT });
+		await waitFor(() => backend.auxTurns.length > 0, "errand is running");
+		const outcome = first.server.webServer?.cancelThread?.(PARENT, undefined, {
+			forwarded: true,
+			queuedBefore: new Date(Date.now() + 1).toISOString(),
+		});
+		expect(outcome).toMatchObject({ found: true, body: { run_stopped: true } });
+		const db = Database.deserialize(first.db.serialize());
+		backend.open();
+		await first.quiet();
+		resetProcessingClientToolCalls(db);
+		resetProcessingDurableWork(db, "local");
+		const after = new ScriptedBackend([]);
+		const node = await startNode(db, after);
+		await node.quiet();
+		expect(after.auxTurns).toEqual([]);
+		expect(parentReports(db, "ERRAND-A")).toBe(0);
 	}, 20_000);
 
 	it("runs nothing again after an errand the parent already stored", async () => {

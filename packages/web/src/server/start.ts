@@ -7,6 +7,7 @@ import { createWebApp } from "./index";
 import type { EmitToolCancel, HandleMessageTracker } from "./lib/handler-types";
 import { hasAllowedHostHeader, isLoopbackHost } from "./lib/loopback";
 import { CROSS_ORIGIN_REJECTED, checkBrowserOrigin } from "./lib/origin-guard";
+import { createThreadCanceller } from "./lib/thread-canceller";
 import { instrumentSyncWebSocketHandlers } from "./sync-websocket-lifecycle.js";
 import type { TerminalSessionManager } from "./terminal-sessions";
 import { handleWebhookRequest, MAX_WEBHOOK_BODY_BYTES } from "./webhook-handler.js";
@@ -52,6 +53,8 @@ export interface WebServer {
 	wsConnectionManager?: WsConnectionManager;
 	wsRegistry?: ConnectionRegistry;
 	emitToolCancel?: EmitToolCancel;
+	/** This host's own cancel of a thread, the one the cancel route runs (#1077). Web server only. */
+	cancelThread?: ReturnType<typeof createThreadCanceller>;
 }
 
 function assertSafeWebBindHost(host: string): void {
@@ -111,6 +114,16 @@ export async function createWebServer(
 		emitToolCancel: wsHandler.emitToolCancel,
 		onRequest: (method, path) => logger.debug("request", { method, path }),
 	});
+	const cancelThread = createThreadCanceller({
+		db,
+		eventBus,
+		siteId: config.siteId ?? "",
+		log: logger,
+		emitToolCancel: wsHandler.emitToolCancel,
+		cancelLiveRun: config.cancelLiveRun,
+		reportCancelledErrand: config.reportCancelledErrand,
+		cancelBeforeTurn: config.cancelBeforeTurn,
+	});
 
 	let server: ReturnType<typeof Bun.serve> | null = null;
 	let reapInterval: ReturnType<typeof setInterval> | null = null;
@@ -118,6 +131,7 @@ export async function createWebServer(
 	let workspaceInterval: ReturnType<typeof setInterval> | null = null;
 
 	return {
+		cancelThread,
 		async start(): Promise<void> {
 			server = Bun.serve({
 				port,

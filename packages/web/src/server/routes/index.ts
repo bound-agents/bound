@@ -78,6 +78,8 @@ export interface RoutesConfig {
 	cancelBeforeTurn?: import("../lib/handler-types").CancelBeforeTurn;
 	/** Called before a cancel retires queued work, so an errand is not dropped unreported (#993). */
 	reportCancelledErrand?: import("../lib/handler-types").ReportCancelledErrand;
+	/** Asks other hosts to stop the thread's turn after the local cancel (#1077). */
+	forwardThreadCancel?: import("../lib/handler-types").ForwardThreadCancel;
 	emitToolCancel?: EmitToolCancel;
 	requestConsistency?: RequestConsistency;
 	/**
@@ -267,6 +269,7 @@ export function registerRoutes(db: Database, eventBus: TypedEventEmitter, config
 			config.cancelLiveRun,
 			config.reportCancelledErrand,
 			config.cancelBeforeTurn,
+			config.forwardThreadCancel,
 		),
 		tasks: createTasksRoutes(db),
 		advisories: createAdvisoriesRoutes(db, eventBus, operatorUserId),

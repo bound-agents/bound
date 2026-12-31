@@ -7,7 +7,7 @@ import { installFatalProcessHandlers } from "../boundless";
 import type { McpServerManager } from "../mcp/manager";
 import { type CancelDeps, CancelStateMachine } from "../session/cancel";
 import { App } from "../tui/App";
-import { useCancelHandler } from "../tui/hooks/useCancelHandler";
+import { STOP_SENT_HINT, useCancelHandler } from "../tui/hooks/useCancelHandler";
 
 /** Counts ticks, because these tests hold `Date.now` still. */
 async function waitFor(ready: () => boolean, { message }: { message: string }) {
@@ -73,7 +73,10 @@ describe("Ctrl-C while a scheduled run is live", () => {
 				threadId: "t1",
 				abortAll: () => {},
 				dismissModal: () => false,
-				showHint: () => log.push("hint"),
+				// The "Stop sent" hint before each request (#1077) is not part of the press sequence.
+				showHint: (message: string) => {
+					if (message !== STOP_SENT_HINT) log.push("hint");
+				},
 				onGracefulExit: async () => {
 					log.push("exit");
 				},

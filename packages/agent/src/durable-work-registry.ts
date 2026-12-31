@@ -40,7 +40,10 @@ const relayRegistration = (kind: RelayKind): DurableWorkRegistration => ({
 			? STREAM_RESPONSE_TTL_MS
 			: PASSIVE_KIND_SET.has(kind)
 				? PASSIVE_INTAKE_TTL_MS
-				: RPC_REQUEST_TTL_MS,
+				: // A thread stop lives only until its own deadline (#1077).
+					kind === "thread_cancel"
+					? null
+					: RPC_REQUEST_TTL_MS,
 	deadLetterPolicy: "retain-7d",
 	idempotencyKey: (identity) => identity.idempotency_key ?? `${kind}:${identity.id}`,
 	consumer: RELAY_KIND_REGISTRY[kind].dispatch === "passive" ? "scheduler" : "relay",

@@ -50,7 +50,8 @@ export interface EventMap {
 	"task:status": { task_id: string; status: string; thread_id: string | null };
 	"file:changed": { path: string; operation: "created" | "modified" | "deleted" };
 	"alert:created": { message: Message; thread_id: string };
-	"agent:cancel": { thread_id: string };
+	/** `started_before` (epoch ms, #1077): background tools started at or after it are kept. */
+	"agent:cancel": { thread_id: string; started_before?: number };
 	"status:forward": StatusForwardPayload;
 	"context:debug": { thread_id: string; turn_id: string; debug: ContextDebugInfo };
 	"notify:enqueued": { thread_id: string };

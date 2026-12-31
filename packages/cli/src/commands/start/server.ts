@@ -34,6 +34,7 @@ import {
 	settleForeignAuxClaims,
 	WARM_POKE_MAX_OUTPUT_TOKENS,
 } from "@bound/agent";
+import type { HostCancelReport as ForwardedCancelReport } from "@bound/client";
 import {
 	type AppContext,
 	acknowledgeBatch,
@@ -54,7 +55,9 @@ import {
 	findCheckById,
 	findFreshMcpEventHost,
 	findFreshPlatformHost,
+	findHostRoutingRowById,
 	findLatestTaskSettingsForThread,
+	findLatestTurnHostForThread,
 	findMessageById,
 	findNewestMessageToCancel,
 	findThreadAgentIdById,
@@ -66,6 +69,9 @@ import {
 	hasPendingClientToolCalls,
 	insertMessageRow,
 	isBackgroundToolWake,
+	isHostReachable,
+	isMessageQueuedBefore,
+	listClientSessionSiteIdsByThreadId,
 	listThreadsWithPendingDispatch,
 	parkClaimsAwaitingThread,
 	REDACTED_CONTENT,
@@ -129,6 +135,7 @@ import {
 	MAX_TOOL_RESULT_BYTES,
 	parseDurationMs,
 	routeHealthSnapshotSchema,
+	threadCancelAnswerSchema,
 	WARM_POKE_SCAN_INTERVAL_MS,
 	wsSchema,
 } from "@bound/shared";
@@ -361,6 +368,130 @@ export function createRouteHealthRelay(
 	};
 }
 
+/** How long a forwarded thread stop waits for each host, and lives (#1077). */
+const THREAD_CANCEL_FORWARD_TIMEOUT_MS = 15_000;
+
+/**
+ * Ask every other host that may run a thread's turn to stop it with its own cancel (#1077).
+ * Candidates: the host of the thread's latest turn, the owner of a background aux, and the
+ * hosts holding a client session on the thread. A candidate that cannot be reached gets no row
+ * (one delivered late could stop a later turn) and is reported `unreachable`, except a
+ * session-only host, which is skipped: an old session row says nothing about a running turn.
+ * Only the cancel route calls this; a forwarded stop is applied locally and never forwarded.
+ */
+function createThreadCancelForwarder(
+	deps: Pick<AppContext, "db" | "siteId" | "optionalConfig" | "logger">,
+	options: { timeoutMs?: number } = {},
+): (
+	threadId: string,
+	boundary?: { client_id: string; last_seq: number },
+) => Promise<ForwardedCancelReport[]> {
+	const timeoutMs = options.timeoutMs ?? THREAD_CANCEL_FORWARD_TIMEOUT_MS;
+	return async (threadId, boundary) => {
+		const { db, siteId } = deps;
+		const strong = new Set<string>();
+		const latest = findLatestTurnHostForThread(db, threadId);
+		if (latest) strong.add(latest);
+		if (findThreadAgentIdById(db, threadId)?.agent_id) {
+			const seed = findBackgroundAuxSeed(db, threadId);
+			if (seed) strong.add(seed.hostOrigin);
+		}
+		const candidates = new Set(strong);
+		for (const { site_id } of listClientSessionSiteIdsByThreadId(db, threadId)) {
+			candidates.add(site_id);
+		}
+		candidates.delete(siteId);
+		if (candidates.size === 0) return [];
+
+		const cancelId = randomUUID();
+		const issuedAt = Date.now();
+		const deadline = issuedAt + timeoutMs;
+		const payload = JSON.stringify({
+			cancel_id: cancelId,
+			thread_id: threadId,
+			...(boundary && { boundary }),
+			issued_at: new Date(issuedAt).toISOString(),
+			deadline: new Date(deadline).toISOString(),
+		});
+		const topologyRole = resolveTopologyRole(deps.optionalConfig);
+
+		const ask = async (target: string): Promise<ForwardedCancelReport | null> => {
+			const host = findHostRoutingRowById(db, target)?.host_name ?? target;
+			const line = (
+				status: ForwardedCancelReport["status"],
+				extra: Partial<ForwardedCancelReport> = {},
+			): ForwardedCancelReport => ({ site_id: target, host, status, ...extra });
+			if (!isHostReachable(db, target)) return strong.has(target) ? line("unreachable") : null;
+			const routed = routeRelayRequest(db, {
+				targetSiteId: target,
+				sourceSiteId: siteId,
+				kind: "thread_cancel",
+				payload,
+				idempotencyKey: `thread-cancel:${cancelId}:${target}`,
+				// The row lives only until the stop's deadline (no registry floor for this kind).
+				timeoutMs: Math.max(1, deadline - Date.now()),
+				topologyRole,
+			});
+			// A peer without the durable spool is older than any host that knows this kind.
+			if (routed.path === "error") return line("unsupported");
+			let raw: unknown;
+			try {
+				raw = await awaitPlatformRequestResponse({ db, siteId }, routed.id, {
+					deadline,
+					targetSiteId: target,
+					pollIntervalMs: 50,
+				});
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				if (message.startsWith("Timeout waiting")) return line("no_answer");
+				// #745: what a host answers for a relay kind it does not know.
+				if (message.includes("does not support relay kind")) return line("unsupported");
+				deps.logger.warn("[cancel] A host failed the forwarded stop", {
+					threadId,
+					target,
+					message,
+				});
+				return line("failed");
+			}
+			const parsed = threadCancelAnswerSchema.safeParse(raw);
+			if (!parsed.success) return line("failed");
+			const answer = parsed.data;
+			if (answer.status === "expired") return line("expired");
+			if (answer.status === "failed") {
+				deps.logger.warn("[cancel] A host failed the forwarded stop", {
+					threadId,
+					target,
+					message: answer.error,
+				});
+				return line("failed");
+			}
+			return line("answered", {
+				run_stopped: answer.run_stopped,
+				...(answer.run_spared && { run_spared: true }),
+				stopped: answer.stopped,
+			});
+		};
+
+		const reports = await Promise.all(
+			[...candidates].sort().map((target) =>
+				ask(target).catch((error): ForwardedCancelReport => {
+					deps.logger.warn("[cancel] Forwarding the stop failed", {
+						threadId,
+						target,
+						error: error instanceof Error ? error.message : String(error),
+					});
+					return {
+						site_id: target,
+						host: findHostRoutingRowById(db, target)?.host_name ?? target,
+						status: "failed",
+					};
+				}),
+			),
+		);
+		return reports.filter((report): report is ForwardedCancelReport => report !== null);
+	};
+}
+
 export interface ServerResult {
 	webServer: Awaited<ReturnType<typeof createWebServer>> | null;
 	syncServer: Awaited<ReturnType<typeof createSyncServer>> | null;
@@ -415,6 +546,7 @@ export interface ServerDeps {
 		setAgentLoopFactory(factory: AgentLoopFactory): void;
 		setThreadExecutor(executor: ThreadExecutor): void;
 		setWsRegistry(registry: ClientToolResolver): void;
+		setThreadCancelConsumer?(consumer: import("@bound/agent").ThreadCancelConsumer): void;
 		satelliteTransfers?: import("@bound/agent").RelayProcessor["satelliteTransfers"];
 	};
 	/**
@@ -510,6 +642,8 @@ export interface ServerDeps {
 	};
 	/** Platform leader-election tunables; tests shorten the host heartbeat. */
 	platformLeaderElection?: { hostHeartbeatIntervalMs?: number };
+	/** How long a forwarded thread stop waits for each host (#1077); tests shorten it. */
+	threadCancelForwardTimeoutMs?: number;
 }
 
 export async function initServer(deps: ServerDeps): Promise<ServerResult> {
@@ -705,9 +839,11 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			},
 			statusForwardCache,
 			activeLoops: threadExecutor.activeThreads as Set<string>,
-			cancelLiveRun: (threadId) => ({
+			cancelLiveRun: (threadId, startedBefore) => ({
 				// `agent:cancel`, which follows, stops these.
-				backgroundTool: (agentLoopFactory.backgroundTools?.list(threadId) ?? []).length > 0,
+				backgroundTool: (agentLoopFactory.backgroundTools?.list(threadId) ?? []).some(
+					(tool) => startedBefore === undefined || tool.startedAt < startedBefore,
+				),
 				run: threadExecutor.cancel(threadId),
 			}),
 			cancelBeforeTurn: (threadId, boundary, executionIds) => {
@@ -718,16 +854,33 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				);
 				return stopped.length > 0;
 			},
-			reportCancelledErrand: (threadId, boundary) => {
+			// After the local cancel, the route asks the other hosts that may run the turn (#1077).
+			forwardThreadCancel: createThreadCancelForwarder(appContext, {
+				...(deps.threadCancelForwardTimeoutMs !== undefined && {
+					timeoutMs: deps.threadCancelForwardTimeoutMs,
+				}),
+			}),
+			reportCancelledErrand: (threadId, boundary, queuedBefore) => {
 				if (!findThreadAgentIdById(appContext.db, threadId)?.agent_id) return;
 				const seed = findBackgroundAuxSeed(appContext.db, threadId);
 				if (!seed) return;
 				if (!ownsBackgroundAux(appContext.db, appContext.siteId, seed)) {
-					const dropped = findNewestMessageToCancel(appContext.db, threadId, boundary);
+					const dropped = findNewestMessageToCancel(
+						appContext.db,
+						threadId,
+						boundary,
+						queuedBefore,
+					);
 					if (dropped)
 						alertForeignAux({ ...appContext, threadId, ownerSiteId: seed.hostOrigin }, dropped);
 					return;
 				}
+				// An errand queued after a forwarded stop's cutoff still runs and reports itself (#1077).
+				if (
+					queuedBefore !== undefined &&
+					!isMessageQueuedBefore(appContext.db, threadId, seed.seedMessageId, queuedBefore)
+				)
+					return;
 				const { hasReported, finishParent } = backgroundAuxReport(threadId, seed);
 				if (!hasReported()) finishParent(AUX_CANCELLED_REPORT, true);
 			},
@@ -781,6 +934,42 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			terminalSessions,
 		});
 		await webServer.start();
+		const cancelThread = webServer.cancelThread;
+		if (cancelThread) {
+			// A stop forwarded from another host runs this host's own cancel (#1077).
+			relayProcessor.setThreadCancelConsumer?.({
+				cancel: ({ threadId, boundary, cutoff }) => {
+					// A run that began before the cutoff (this host's clock) is one the stop meant. A run
+					// without a start time is outside the executor lock and is treated as old, as locally.
+					const startedAt = threadExecutor.runStartedAt(threadId);
+					const newer = startedAt !== undefined && startedAt >= cutoff;
+					// With a boundary, a run that took a covered message is stopped whatever the clocks say.
+					const tookCovered =
+						boundary !== undefined &&
+						(runningTurnMessages(appContext.db, threadId)?.some(
+							(m) => m.client_id === boundary.client_id && m.client_seq <= boundary.last_seq,
+						) ??
+							false);
+					const spareRun = newer && !tookCovered;
+					const outcome = cancelThread(threadId, boundary, {
+						spareRun,
+						forwarded: true,
+						// No message order bounds a boundaryless stop: only older queued work is its.
+						// A boundary orders only its own client's messages; time bounds the other clients'.
+						...(boundary
+							? { othersQueuedBefore: new Date(cutoff).toISOString() }
+							: { queuedBefore: new Date(cutoff).toISOString() }),
+					});
+					if (!outcome.found) return { found: false, run_stopped: false, stopped: [] };
+					return {
+						found: true,
+						run_stopped: outcome.body.run_stopped === true,
+						...(spareRun && { run_spared: true }),
+						stopped: outcome.body.stopped ?? [],
+					};
+				},
+			});
+		}
 
 		// Capture connection registry from web server for client tool lookup in handleThread
 		const wsRegistry = webServer?.wsRegistry;

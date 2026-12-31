@@ -120,6 +120,8 @@ export class ExecutorTimeoutError extends Error {
 interface LiveRun {
 	controller: AbortController;
 	onCancel?: () => void;
+	/** This host's clock when the run began (#1077). */
+	startedAt: number;
 }
 
 export class ThreadExecutor {
@@ -153,6 +155,11 @@ export class ThreadExecutor {
 
 	isActive(threadId: string): boolean {
 		return this.activeLocks.has(threadId);
+	}
+
+	/** When the run live on a thread began, by this host's clock; undefined when none is (#1077). */
+	runStartedAt(threadId: string): number | undefined {
+		return this.liveRuns.get(threadId)?.startedAt;
 	}
 
 	/** True once {@link beginDrain} has been called. */
@@ -389,12 +396,14 @@ export class ThreadExecutor {
 		}
 		this.activeLocks.add(threadId);
 		let failed = false;
+		// A run that yields and goes on is the same turn: it keeps the time it first began (#1077).
+		const startedAt = Date.now();
 
 		try {
 			while (true) {
 				const shouldYield = () => !this.draining && hasPending(this.db, threadId);
 				const abortController = new AbortController();
-				const live: LiveRun = { controller: abortController };
+				const live: LiveRun = { controller: abortController, startedAt };
 				this.liveRuns.set(threadId, live);
 				const runPromise = Promise.resolve().then(() =>
 					runFn(shouldYield, abortController.signal, (settle) => {

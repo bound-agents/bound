@@ -24,9 +24,27 @@ export function describeCancelResult(
 		);
 	}
 	if (noRun) {
-		parts.push(
-			"No run was stopped on this host. It may have ended already, or be a scheduled task, part of another thread's turn, or on another host.",
-		);
+		const hosts = result.hosts ?? [];
+		const spared = hosts.filter((h) => h.status === "answered" && h.run_spared).map((h) => h.host);
+		const unconfirmed = hosts.filter((h) => h.status !== "answered").map((h) => h.host);
+		if (spared.length > 0) {
+			parts.push(`A newer turn is still running on ${spared.join(", ")}.`);
+		} else if (unconfirmed.length > 0) {
+			parts.push(
+				`No run was stopped on the hosts that answered. Not confirmed on ${unconfirmed.join(", ")}: a turn there may still be running.`,
+			);
+		} else if (hosts.length > 0) {
+			parts.push(
+				"No run was stopped on any host. It may have ended already, or be a scheduled task or part of another thread's turn.",
+			);
+		} else {
+			parts.push(
+				"No run was stopped on this host. It may have ended already, or be a scheduled task, part of another thread's turn, or on another host.",
+			);
+		}
+		if (spared.length > 0 && unconfirmed.length > 0) {
+			parts.push(`Not confirmed on ${unconfirmed.join(", ")}.`);
+		}
 	}
 	if (cancelIncomplete(result)) {
 		parts.push(`Part of the cancel failed, so queued work may still run. ${retry}`);

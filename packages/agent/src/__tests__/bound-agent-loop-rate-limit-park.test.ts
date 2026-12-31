@@ -499,6 +499,23 @@ describe("single-route usage-limit parking (#387)", () => {
 		expect(findTaskById(db, theirs.taskId)?.status).toBe("pending");
 	});
 
+	it("cancelRateLimitParkTasks with createdBefore keeps a resume created at or after it (#1077)", () => {
+		const { taskId } = scheduleRateLimitResume(db, "test-site-id", {
+			threadId,
+			model: "m1",
+			modelHint: "m1",
+			routeId: "route-a",
+			resetsAt: Date.now() + 60_000,
+			attempt: 1,
+		});
+		const before = new Date(Date.now() - 60_000).toISOString();
+		expect(cancelRateLimitParkTasks(db, "test-site-id", threadId, before)).toEqual([]);
+		expect(findTaskById(db, taskId)?.status).toBe("pending");
+		const after = new Date(Date.now() + 60_000).toISOString();
+		expect(cancelRateLimitParkTasks(db, "test-site-id", threadId, after)).toEqual([taskId]);
+		expect(findTaskById(db, taskId)?.status).toBe("cancelled");
+	});
+
 	it("the resume run clears the parked state without cancelling itself", async () => {
 		const { taskId } = scheduleRateLimitResume(db, "test-site-id", {
 			threadId,

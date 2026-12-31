@@ -75,6 +75,29 @@ function drainOnce(threadId: string): string[] {
 }
 
 describe("ThreadExecutor", () => {
+	describe("runStartedAt (#1077)", () => {
+		it("keeps the turn's start across a yield, so a late stop still reaches it", async () => {
+			const threadId = randomUUID();
+			enqueueMessage(db, randomUUID(), threadId);
+			const seen: Array<number | undefined> = [];
+			let calls = 0;
+			await executor.execute(threadId, async () => {
+				seen.push(executor.runStartedAt(threadId));
+				calls++;
+				drainOnce(threadId);
+				if (calls === 1) {
+					await new Promise((r) => setTimeout(r, 20));
+					return { yielded: true };
+				}
+				return {};
+			});
+			expect(calls).toBe(2);
+			expect(seen[0]).toBeNumber();
+			expect(seen[1]).toBe(seen[0]);
+			expect(executor.runStartedAt(threadId)).toBeUndefined();
+		});
+	});
+
 	describe("lock prevents concurrent execution", () => {
 		it("returns immediately if thread is already locked", async () => {
 			const threadId = randomUUID();

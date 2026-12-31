@@ -25,6 +25,7 @@ import {
 	expireClientToolCalls,
 	expireClientToolCallsForConnection,
 	findClientToolCallEntry,
+	findWaitingTurnMessages,
 	getClientToolCallStatus,
 	getPendingClientToolCalls,
 	hasExpiredClientToolCall,
@@ -654,6 +655,48 @@ describe("cancelClientToolCalls", () => {
 		expect(getPendingClientToolCalls(db, thread1)).toEqual([]);
 		expect(getClientToolCallStatus(db, other)).toBe("pending");
 		expect(cancelClientToolCalls(db, randomUUID())).toBe(0);
+	});
+
+	it("with queuedBefore, expires only calls queued before it (#1077)", () => {
+		const thread = randomUUID();
+		const old = enqueueClientToolCall(db, thread, toolPayload, "conn");
+		db.run("UPDATE durable_work SET created_at = ? WHERE id = ?", [
+			"2026-01-01T00:00:00.000Z",
+			old,
+		]);
+		const fresh = enqueueClientToolCall(db, thread, { ...toolPayload, call_id: "c2" }, "conn");
+		expect(cancelClientToolCalls(db, thread, "2026-06-01T00:00:00.000Z")).toBe(1);
+		expect(getPendingClientToolCalls(db, thread)).toHaveLength(1);
+		expect(getClientToolCallStatus(db, fresh)).toBe("pending");
+	});
+});
+
+describe("a forwarded stop's cutoff (#1077)", () => {
+	const CUTOFF = "2026-06-01T00:00:00.000Z";
+	const callFor = (thread: string, callId: string, seq: number, at?: string) => {
+		const id = enqueueClientToolCall(db, thread, { ...toolPayload, call_id: callId }, "conn");
+		db.run(
+			"UPDATE durable_work SET payload = json_set(payload, '$.turn_messages', json(?)) WHERE id = ?",
+			[JSON.stringify([{ client_id: "c", client_seq: seq }]), id],
+		);
+		if (at) db.run("UPDATE durable_work SET created_at = ? WHERE id = ?", [at, id]);
+	};
+
+	it("a turn waits only on client calls queued before the cutoff", () => {
+		const thread = randomUUID();
+		callFor(thread, "new", 2);
+		expect(hasPendingClientToolCalls(db, thread)).toBe(true);
+		expect(hasPendingClientToolCalls(db, thread, CUTOFF)).toBe(false);
+	});
+
+	it("the waiting turn's messages come only from calls queued before the cutoff", () => {
+		const thread = randomUUID();
+		callFor(thread, "old", 1, "2026-01-01T00:00:00.000Z");
+		callFor(thread, "new", 2);
+		expect(findWaitingTurnMessages(db, thread, CUTOFF)).toEqual([
+			{ client_id: "c", client_seq: 1 },
+		]);
+		expect(findWaitingTurnMessages(db, thread)).toHaveLength(2);
 	});
 });
 

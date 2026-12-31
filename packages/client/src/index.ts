@@ -45,6 +45,7 @@ export type {
 	CrossThreadSource,
 	FallbackPolicyInfo,
 	FileListEntry,
+	HostCancelReport,
 	HostStatus,
 	LlmFallbackEvent,
 	LlmRateLimitParkClearedEvent,

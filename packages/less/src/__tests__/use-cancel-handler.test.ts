@@ -85,6 +85,7 @@ describe("useCancelHandler", () => {
 		stdin.write("\x03");
 		await tick();
 
+		expect(showHint).toHaveBeenCalledWith("Stop sent. Waiting for the hosts to answer…", 10_000);
 		expect(showHint).toHaveBeenCalledWith(
 			expect.stringContaining("No run was stopped on this host"),
 			10_000,

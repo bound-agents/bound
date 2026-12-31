@@ -105,6 +105,7 @@
 	let agentState = $state<string | null>(null);
 	let uploadStatus = $state<string | null>(null);
 	let cancelNotice = $state<string | null>(null);
+	let cancelling = $state(false);
 	let pendingFiles = $state<File[]>([]);
 	// Server `error` frame text (#402), shown in the composer until the next send.
 	let sendError = $state<string | null>(null);
@@ -745,11 +746,18 @@
 	}
 
 	async function handleCancel(): Promise<void> {
-		cancelNotice = null;
+		// The host may wait up to 15 s for other hosts to answer (#1077): say the stop was sent,
+		// and send no second one meanwhile.
+		if (cancelling) return;
+		cancelling = true;
+		cancelNotice = "Stop sent. Waiting for the hosts to answer…";
 		try {
 			cancelNotice = describeCancelResult(await client.cancelThread(threadId));
 		} catch (error) {
+			cancelNotice = null;
 			console.error("Failed to cancel agent:", error);
+		} finally {
+			cancelling = false;
 		}
 	}
 
@@ -1129,7 +1137,7 @@
 				<span class="agent-state">
 					{agentState === "tool_call" ? "Using tool…" : "Thinking…"}
 				</span>
-				<Btn variant="danger" size="sm" onclick={handleCancel}>
+				<Btn variant="danger" size="sm" disabled={cancelling} onclick={handleCancel}>
 					{#snippet children()}Cancel{/snippet}
 				</Btn>
 			{/if}

@@ -192,6 +192,38 @@ export const mcpAppProxyPayloadSchema = z.object({
 export const routeHealthRequestPayloadSchema = z.object({}).strict();
 
 /**
+ * `thread_cancel` request payload (#1077). `boundary` is the cancelling client's
+ * last numbered message (#993); without one, `issued_at` (the sender's clock)
+ * bounds what the stop covers. `deadline` is when the stop stops meaning
+ * anything: a receiver past it does nothing. Not strict: a newer sender may add
+ * fields an older receiver can ignore.
+ */
+export const threadCancelPayloadSchema = z.object({
+	cancel_id: z.string().min(1).max(200),
+	thread_id: z.string().min(1).max(200),
+	boundary: z
+		.object({ client_id: z.string().min(1).max(100), last_seq: z.number().int().nonnegative() })
+		.optional(),
+	issued_at: z.string().datetime().optional(),
+	deadline: z.string().datetime(),
+});
+export type ThreadCancelPayload = z.infer<typeof threadCancelPayloadSchema>;
+
+/** `thread_cancel` answer, carried as the JSON `stdout` of a `result` (#1077). */
+export const threadCancelAnswerSchema = z.discriminatedUnion("status", [
+	z.object({
+		status: z.literal("applied"),
+		run_stopped: z.boolean(),
+		/** A run that began after the stop was left running: a turn still runs there. */
+		run_spared: z.boolean().optional(),
+		stopped: z.array(z.string()),
+	}),
+	z.object({ status: z.literal("expired") }),
+	z.object({ status: z.literal("failed"), error: z.string() }),
+]);
+export type ThreadCancelAnswer = z.infer<typeof threadCancelAnswerSchema>;
+
+/**
  * `oauth_callback_listen` payload (#329). Asks a capture host — the machine the
  * operator's browser runs on — to bind (`start`) or release (`stop`) a temporary
  * `127.0.0.1:1455` ChatGPT OAuth callback listener for one web-UI login session

@@ -144,12 +144,12 @@ export function countRunningTasks(db: Database): { count: number } | null {
 export function listPendingRateLimitParkTasksForThread(
 	db: Database,
 	threadId: string,
-): Array<{ id: string; trigger_spec: string; model_hint: string | null }> {
+): Array<{ id: string; trigger_spec: string; model_hint: string | null; created_at: string }> {
 	return getAll(
 		db,
 		queryBuilder
 			.selectFrom("tasks")
-			.select(["id", "trigger_spec", "model_hint"])
+			.select(["id", "trigger_spec", "model_hint", "created_at"])
 			.where("thread_id", "=", threadId)
 			.where("type", "=", "deferred")
 			.where("status", "=", "pending")

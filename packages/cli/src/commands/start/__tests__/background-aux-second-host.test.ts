@@ -136,6 +136,8 @@ async function startHost(
 		return { summary: `report ${runs}` };
 	};
 	const server = await initServer({
+		// The owner host here runs no relay processor: a forwarded stop (#1077) would wait its full window.
+		threadCancelForwardTimeoutMs: 200,
 		appContext: {
 			db,
 			config: {
@@ -213,6 +215,9 @@ async function startHost(
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({ client_id: "canceller", last_seq: 0 }),
 			}),
+		/** A stop forwarded from another host without a boundary (#1077). */
+		forwardedStop: (queuedBefore: string) =>
+			web.cancelThread?.(AUX, undefined, { forwarded: true, queuedBefore }),
 		/** A user message through the real `message:send` handler. */
 		say: async (content: string, order: Record<string, unknown> = {}) => {
 			const before = rows("user").length;
@@ -367,6 +372,31 @@ describe("a background aux on a host that did not dispatch it (#967)", () => {
 		await other.idle();
 		expect(other.rows("alert")).toEqual([expect.stringContaining(`send it from ${OWNER}`)]);
 		expect(other.runs()).toBe(0);
+	});
+
+	it("a forwarded stop does not report an errand queued after its cutoff (#1077)", async () => {
+		let release = () => {};
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const db = ownerDb();
+		db.run(
+			"CREATE TRIGGER no_claim BEFORE UPDATE ON durable_work WHEN NEW.claim_state = 'processing' BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+		);
+		const owner = await startHost(db, OWNER, gate);
+		cleanups.push(() => release());
+		owner.forwardedStop(new Date(Date.now() - 60_000).toISOString());
+		expect(owner.reported()).toBe(false);
+		db.run("DROP TRIGGER no_claim");
+		release();
+		owner.wake();
+		await until(() => owner.runs() === 1, "errand ran");
+		await owner.idle();
+		await until(() => owner.reported(), "errand reported");
+		const results = db
+			.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'tool_result'")
+			.all(PARENT) as Array<{ content: string }>;
+		expect(results.some((row) => row.content.includes("report 1"))).toBe(true);
 	});
 });
 

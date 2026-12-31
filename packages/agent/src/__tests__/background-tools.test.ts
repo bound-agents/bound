@@ -236,6 +236,25 @@ describe("BackgroundToolManager", () => {
 		expect(pendingWakes()).toBe(0);
 	});
 
+	it("a stop with started_before spares an execution started at or after it (#1077)", async () => {
+		manager.attachThreadCancellation();
+		const never = (signal: AbortSignal) =>
+			new Promise<{ content: string; exitCode: number }>((resolve) => {
+				signal.addEventListener("abort", () => resolve({ content: "", exitCode: 130 }));
+			});
+		const old = manager.start({ threadId: THREAD, callId: "a", toolName: "bms_bash", run: never });
+		persistPlaceholder("a", old.metadata ?? {});
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		const cutoff = Date.now();
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		manager.start({ threadId: THREAD, callId: "b", toolName: "bms_bash", run: never });
+
+		eventBus.emit("agent:cancel", { thread_id: THREAD, started_before: cutoff });
+
+		expect(manager.list(THREAD).map((execution) => execution.callId)).toEqual(["b"]);
+		expect(readResult("a").content).toContain("thread cancelled");
+	});
+
 	it("reapOrphans resolves this host's placeholders with no live execution", () => {
 		persistPlaceholder("orphan", {
 			background_tool: { execution_id: "bg-dead", tool: "bms_bash" },

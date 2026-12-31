@@ -137,8 +137,8 @@ export class BackgroundToolManager {
 	 */
 	attachThreadCancellation(): () => void {
 		if (this.detachCancel) return this.detachCancel;
-		const onCancel = (event: { thread_id: string }): void => {
-			this.cancelThread(event.thread_id, "thread cancelled");
+		const onCancel = (event: { thread_id: string; started_before?: number }): void => {
+			this.cancelThread(event.thread_id, "thread cancelled", event.started_before);
 		};
 		this.deps.eventBus.on("agent:cancel", onCancel);
 		this.detachCancel = () => {
@@ -246,12 +246,16 @@ export class BackgroundToolManager {
 
 	/**
 	 * Cancel every in-flight execution on a thread the user cancelled; returns
-	 * how many. The thread must stay stopped, so nothing wakes it (#947).
+	 * how many. The thread must stay stopped, so nothing wakes it (#947). With
+	 * `startedBefore` (epoch ms, #1077), one started at or after it is newer than
+	 * the stop and is left running.
 	 */
-	cancelThread(threadId: string, reason = "thread cancelled"): number {
+	cancelThread(threadId: string, reason = "thread cancelled", startedBefore?: number): number {
 		let count = 0;
 		for (const job of [...this.jobs.values()]) {
-			if (job.threadId === threadId && this.cancel(job.id, reason, { wake: false })) count++;
+			if (job.threadId !== threadId) continue;
+			if (startedBefore !== undefined && job.startedAt >= startedBefore) continue;
+			if (this.cancel(job.id, reason, { wake: false })) count++;
 		}
 		return count;
 	}

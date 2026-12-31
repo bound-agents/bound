@@ -417,6 +417,24 @@ export interface CancelResult {
 	waiting_notifications?: number;
 	/** Steps that failed after the run was told to stop. Absent when none did. */
 	failed_steps?: string[];
+	/**
+	 * Other hosts asked to stop the turn (#1077), each with its own answer. Absent when no
+	 * other host may run it, and from older daemons. `run_stopped`/`stopped` above already
+	 * include what hosts that answered stopped.
+	 */
+	hosts?: HostCancelReport[];
+}
+
+/** One other host's answer to a forwarded stop (#1077). */
+export interface HostCancelReport {
+	site_id: string;
+	host: string;
+	/** Only `answered` confirms anything; every other status means not confirmed there. */
+	status: "answered" | "unreachable" | "no_answer" | "unsupported" | "failed" | "expired";
+	run_stopped?: boolean;
+	/** A turn newer than the stop was left running there. */
+	run_spared?: boolean;
+	stopped?: string[];
 }
 
 /** Launch defaults a BMS MCP bundle's `manifest.json` proposes (#589). */

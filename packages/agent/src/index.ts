@@ -176,6 +176,7 @@ export type {
 	ClientToolResolver,
 	OAuthCallbackConsumer,
 	OAuthProviderRequestConsumer,
+	ThreadCancelConsumer,
 } from "./relay-processor";
 export { RelayProcessor } from "./relay-processor";
 export { routeRelayRequest, serializeRelayTraceCarrier } from "./relay-router";

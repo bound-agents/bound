@@ -1010,6 +1010,13 @@ export const RELAY_KIND_REGISTRY = {
 	// awaiter like platform_request, and the requester bounds the wait.
 	route_health: { dispatch: "async" },
 
+	// `thread_cancel` asks the host that may run a thread's turn to stop it with
+	// its own local cancel (#1077). A new kind rather than `cancel`, which older
+	// hosts ack silently: an unknown kind gets the #745 unsupported error. The
+	// receiver answers `{status, run_stopped, stopped}` over the
+	// `response:<requestId>` awaiter and never forwards the stop again.
+	thread_cancel: { dispatch: "async" },
+
 	// `log_search` asks a peer to search ITS OWN `bound.log*` (current and
 	// rotated) for a pattern within an optional time window (#738). Read-only and
 	// bounded: the owner reads its own log dir (which can be private to a service

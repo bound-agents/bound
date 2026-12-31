@@ -135,6 +135,8 @@ import {
 	routeHealthRequestPayloadSchema,
 	satelliteTransferPayloadSchema,
 	searchLogDir,
+	type ThreadCancelAnswer,
+	threadCancelPayloadSchema,
 } from "@bound/shared";
 import type { Tool } from "@modelcontextprotocol/server";
 import { type Attributes, context, type Span, SpanStatusCode, trace } from "@opentelemetry/api";
@@ -285,6 +287,7 @@ const COMPLETED_INFERENCE_PARTS_CAP = 4096;
 const CONTROL_LANE_KINDS: ReadonlySet<string> = new Set([
 	"route_health",
 	"cancel",
+	"thread_cancel",
 	"oauth_callback_listen",
 	"oauth_provider_request",
 	"credential_refresh",
@@ -462,6 +465,22 @@ export interface OAuthCallbackConsumer {
 }
 
 /**
+ * Receiver of a forwarded thread stop (#1077), wired by the start path to this host's own
+ * cancel. `cutoff` is `min(issued_at, now)` on THIS host's clock. With a boundary, the live
+ * run is stopped if it took a message the boundary covers or began before `cutoff`; without
+ * one, if it began before `cutoff`, and only queued work that reached this host before it is
+ * retired. Never forwards. `run_spared` says a newer run was left running, which is not the
+ * same as no run at all.
+ */
+export interface ThreadCancelConsumer {
+	cancel(request: {
+		threadId: string;
+		boundary?: { client_id: string; last_seq: number };
+		cutoff: number;
+	}): { found: boolean; run_stopped: boolean; run_spared?: boolean; stopped: string[] };
+}
+
+/**
  * Model provider OAuth login consumer (#448), wired by the start path. Runs on
  * the host that declares the backend: it executes the relayed login action
  * against this host's own `/api/oauth/providers` sessions and answers the HTTP
@@ -606,6 +625,12 @@ export class RelayProcessor {
 	 * action against this host's declared backends. Unset hosts answer 503.
 	 */
 	private oauthProviderRequestConsumer: OAuthProviderRequestConsumer | null = null;
+	private threadCancelConsumer: ThreadCancelConsumer | null = null;
+	/** Answers of forwarded stops already applied, until their deadline (#1077). */
+	private readonly threadCancelAnswers = new Map<
+		string,
+		{ answer: ThreadCancelAnswer; until: number }
+	>();
 
 	/** Replicated credential store owner-side consumers (R-CS17, R-CS11). */
 	private credentialRefreshConsumer: CredentialRefreshConsumer | null = null;
@@ -642,6 +667,7 @@ export class RelayProcessor {
 		mcp_auth_handoff: (entry) => this.handleMcpAuthHandoff(entry),
 		mcp_app_proxy: (entry) => this.handleMcpAppProxy(entry),
 		route_health: (entry) => this.handleRouteHealth(entry),
+		thread_cancel: (entry) => this.handleThreadCancel(entry),
 		log_search: (entry) => this.handleLogSearch(entry),
 		oauth_callback_listen: (entry) => this.handleOAuthCallbackListen(entry),
 		oauth_callback_deliver: (entry) => this.handleOAuthCallbackDeliver(entry),
@@ -747,6 +773,11 @@ export class RelayProcessor {
 	/** Inject the ChatGPT OAuth callback capture consumer (#329). */
 	setOAuthCallbackConsumer(consumer: OAuthCallbackConsumer): void {
 		this.oauthCallbackConsumer = consumer;
+	}
+
+	/** Inject the receiver of forwarded thread stops (#1077). */
+	setThreadCancelConsumer(consumer: ThreadCancelConsumer): void {
+		this.threadCancelConsumer = consumer;
 	}
 
 	/** Inject the model provider OAuth login consumer (#448). */
@@ -970,7 +1001,11 @@ export class RelayProcessor {
 			// the respawned daemon; `cancel` still lands so a peer can stop a stream
 			// this host is serving, and loopback rows keep flowing because this host's
 			// own in-flight turns depend on them to finish.
-			const holdRemote = this.remoteClaimsPaused && registration.kind !== "cancel";
+			const holdRemote =
+				this.remoteClaimsPaused &&
+				registration.kind !== "cancel" &&
+				// A stop is about a turn running now; the respawned daemon has none (#1077).
+				registration.kind !== "thread_cancel";
 			// A caller new enough to wait for the restart is answered now instead (#1075):
 			// it tries another host, or resends until the new daemon is up.
 			const refusable =
@@ -2284,6 +2319,73 @@ export class RelayProcessor {
 		};
 		this.writeResponse(entry, "result", JSON.stringify(result));
 		return null;
+	}
+
+	/**
+	 * Apply a peer's forwarded thread stop with this host's own cancel (#1077). It never
+	 * forwards again. A second delivery of one `cancel_id` gets the first answer and does
+	 * nothing. `deadline` and `issued_at` are on the sender's clock (`received_at` is too: the
+	 * spool copies it from the source), so neither is trusted alone. Past `deadline` the stop
+	 * is `expired`; a fast sender clock only keeps it live longer, which the late-stop rules
+	 * below make harmless, and a slow one makes it expire early, which the sender reports as
+	 * not confirmed. The consumer gets `cutoff = min(issued_at, now)` on this host's clock and
+	 * decides from it which run and which queued work the stop covers.
+	 */
+	private async handleThreadCancel(entry: RelayInboxEntry): Promise<null> {
+		const started = Date.now();
+		const parsed = parseJsonSafe(threadCancelPayloadSchema, entry.payload, entry.kind);
+		if (!parsed.ok) {
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify({ error: `Invalid payload: ${parsed.error}`, retriable: false }),
+			);
+			throw new PayloadParseError();
+		}
+		const p = parsed.value;
+		const now = this.now();
+		for (const [id, kept] of this.threadCancelAnswers) {
+			if (kept.until < now) this.threadCancelAnswers.delete(id);
+		}
+		const localDeadline = Date.parse(p.deadline);
+		const issued = p.issued_at ? Date.parse(p.issued_at) : Number.NaN;
+		const respond = (answer: ThreadCancelAnswer): null => {
+			const result: ResultPayload = {
+				stdout: JSON.stringify(answer),
+				stderr: "",
+				exit_code: 0,
+				execution_ms: Date.now() - started,
+			};
+			this.writeResponse(entry, "result", JSON.stringify(result));
+			return null;
+		};
+		const kept = this.threadCancelAnswers.get(p.cancel_id);
+		if (kept) return respond(kept.answer);
+		if (!(now <= localDeadline)) return respond({ status: "expired" });
+		let answer: ThreadCancelAnswer;
+		if (!this.threadCancelConsumer) {
+			answer = { status: "failed", error: `thread stop is not wired on ${this.siteId}` };
+		} else {
+			try {
+				const outcome = this.threadCancelConsumer.cancel({
+					threadId: p.thread_id,
+					...(p.boundary && { boundary: p.boundary }),
+					cutoff: Number.isFinite(issued) ? Math.min(issued, now) : now,
+				});
+				answer = outcome.found
+					? {
+							status: "applied",
+							run_stopped: outcome.run_stopped,
+							...(outcome.run_spared && { run_spared: true }),
+							stopped: outcome.stopped,
+						}
+					: { status: "failed", error: `thread ${p.thread_id} not found on ${this.siteId}` };
+			} catch (err) {
+				answer = { status: "failed", error: err instanceof Error ? err.message : String(err) };
+			}
+		}
+		this.threadCancelAnswers.set(p.cancel_id, { answer, until: localDeadline });
+		return respond(answer);
 	}
 
 	/** Directory `log_search` reads; defaults to the daemon's own `<cwd>/logs`. */
