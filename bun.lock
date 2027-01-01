@@ -140,6 +140,7 @@
       "name": "@bound/llm",
       "version": "0.0.1",
       "dependencies": {
+        "@agentclientprotocol/sdk": "2.15.0",
         "@ai-sdk/amazon-bedrock": "^5.0.161",
         "@ai-sdk/anthropic": "^4.0.125",
         "@ai-sdk/openai": "^4.0.133",
