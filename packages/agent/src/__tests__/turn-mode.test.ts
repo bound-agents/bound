@@ -8,6 +8,7 @@ import {
 	type LLMBackend,
 	ModelRouter,
 	type StreamChunk,
+	turnModeExcludes,
 } from "@bound/llm";
 import { hostModelsSchema, type Logger, TypedEventEmitter } from "@bound/shared";
 import { resolveModel } from "../model-resolution";
@@ -467,5 +468,356 @@ describe("errors name an external-only model truthfully (R-ET20)", () => {
 		const res = resolveModel("m", router([]), db, "local-site", { tool_use: true });
 		expect(res.kind === "error" && res.reason).toBe("transient-unavailable");
 		if (res.kind === "error") expect(res.error).not.toContain("external harness");
+	});
+});
+
+// Step 9 S4 (D9-1): `whole_turn` admits an external route for a run's first
+// resolution (`firstResolution`). Nothing sets either yet; these pin every
+// exclusion site both ways.
+describe("whole_turn admission flag (D9-1, R-ET20)", () => {
+	const WT = { tool_use: true, whole_turn: true } as const;
+	const FIRST = { firstResolution: true } as const;
+
+	it("turnModeExcludes: the flag lifts tool_use only", () => {
+		expect(turnModeExcludes("external", WT)).toBe(false);
+		expect(turnModeExcludes("external", { whole_turn: true })).toBe(false);
+		expect(turnModeExcludes("external", { tool_use: true })).toBe(true);
+		expect(turnModeExcludes("external", { ...WT, caller_runs_tools: true })).toBe(true);
+		expect(turnModeExcludes("external", { caller_runs_tools: true, whole_turn: true })).toBe(true);
+		expect(turnModeExcludes("external", { modality: "decision", whole_turn: true })).toBe(true);
+		expect(turnModeExcludes("external", { whole_turn: false, tool_use: true })).toBe(true);
+		expect(turnModeExcludes("native", { caller_runs_tools: true, whole_turn: true })).toBe(false);
+	});
+
+	it("listEligible admits the external route with the flag, never for caller-run tools", () => {
+		const r = router([{ id: "native" }, { id: "ext", turnMode: "external" }]);
+		expect(r.listEligible(WT).map((b) => b.id)).toEqual(["native", "ext"]);
+		expect(r.listEligible({ caller_runs_tools: true, whole_turn: true }).map((b) => b.id)).toEqual([
+			"native",
+		]);
+	});
+
+	it("getEarliestCapableRecovery counts an external route in backoff only with the flag", () => {
+		const r = router([{ id: "ext", turnMode: "external" }]);
+		r.recordRouteFailure("ext", { errorKind: "server" });
+		expect(r.getEarliestCapableRecovery({ tool_use: true })).toBeNull();
+		expect(r.getEarliestCapableRecovery(WT)).not.toBeNull();
+	});
+
+	it("local resolution picks the external route with the flag", () => {
+		const r = router([{ id: "ext", turnMode: "external" }]);
+		const res = resolveModel("ext", r, db, "local-site", WT, FIRST);
+		expect(res.kind === "local" && res.turnMode).toBe("external");
+	});
+
+	it("a pin on a local or remote external route resolves with the flag", () => {
+		const r = router([{ id: "ext", turnMode: "external" }]);
+		const local = resolveModel("ext", r, db, "local-site", WT, {
+			...FIRST,
+			pin: { routeId: "local-site:test:ext" },
+		});
+		expect(local.kind === "local" && local.turnMode).toBe("external");
+		insertHost("new", [
+			{ id: "m", route_id: "new:test:m", turn_mode: "external", capabilities: CAPS },
+		]);
+		const remote = resolveModel("m", router([]), db, "local-site", WT, {
+			...FIRST,
+			pin: { routeId: "new:test:m" },
+		});
+		expect(remote.kind === "remote" && remote.turnMode).toBe("external");
+	});
+
+	it("a pin on an external route still fails caller-run tools with the flag set by mistake", () => {
+		const r = router([{ id: "ext", turnMode: "external" }]);
+		const res = resolveModel(
+			"ext",
+			r,
+			db,
+			"local-site",
+			{ caller_runs_tools: true, whole_turn: true },
+			{ ...FIRST, pin: { routeId: "local-site:test:ext" } },
+		);
+		expect(res.kind === "error" && res.reason).toBe("capability-mismatch");
+	});
+
+	it("remote lookups admit an external route with the flag, never for decisions", () => {
+		insertHost("new", [
+			{ id: "m", route_id: "new:test:m", turn_mode: "external", capabilities: CAPS },
+			{
+				id: "j",
+				route_id: "new:test:j",
+				turn_mode: "external",
+				capabilities: { ...CAPS, modality: "decision" },
+			},
+		]);
+		const found = findEligibleHostsByModel(db, "m", "local-site", WT);
+		expect(found.ok && found.hosts[0]?.turnMode).toBe("external");
+		const any = findAnyRemoteModel(db, "local-site", WT);
+		expect(any.ok && any.hosts[0]?.turnMode).toBe("external");
+		expect(
+			findEligibleHostsByModel(db, "j", "local-site", { modality: "decision", whole_turn: true })
+				.ok,
+		).toBe(false);
+		expect(
+			findAnyRemoteModel(db, "local-site", { caller_runs_tools: true, whole_turn: true }).ok,
+		).toBe(false);
+	});
+
+	it("stickiness reuses a local or remote external route with the flag", () => {
+		applyMetricsSchema(db);
+		const turn = (routeId: string, modelId: string) =>
+			recordTurn(
+				db,
+				{
+					thread_id: `t-${modelId}`,
+					model_id: modelId,
+					tokens_in: 1,
+					tokens_out: 1,
+					tokens_cache_write: null,
+					tokens_cache_read: null,
+					created_at: new Date().toISOString(),
+					route_id: routeId,
+				},
+				"local-site",
+			);
+		turn("local-site:test:ext", "ext");
+		const local = resolveModel(
+			"ext",
+			router([{ id: "ext", turnMode: "external" }]),
+			db,
+			"local-site",
+			WT,
+			{ ...FIRST, threadId: "t-ext" },
+		);
+		expect(local.kind === "local" && local.modelId).toBe("ext");
+		insertHost("new", [
+			{ id: "m", route_id: "new:test:m", turn_mode: "external", capabilities: CAPS },
+		]);
+		turn("new:test:m", "m");
+		const remote = resolveModel("m", router([]), db, "local-site", WT, {
+			...FIRST,
+			threadId: "t-m",
+		});
+		expect(remote.kind === "remote" && remote.turnMode).toBe("external");
+	});
+
+	it("a failover walk inside a running turn keeps excluding, even with the flag set by mistake", () => {
+		const r = router([
+			{ id: "a-ext", turnMode: "external", logicalModel: "shared" },
+			{ id: "b-native", logicalModel: "shared" },
+		]);
+		const first = resolveModel("shared", r, db, "local-site", WT, {
+			...FIRST,
+			excludeRouteIds: new Set(["local-site:test:b-native"]),
+		});
+		expect(first.kind === "local" && first.modelId).toBe("a-ext");
+		const walk = resolveModel("shared", r, db, "local-site", WT, {
+			...FIRST,
+			sameLogicalModelOnly: true,
+		});
+		expect(walk.kind === "local" && walk.modelId).toBe("b-native");
+		const onlyExt = resolveModel(
+			"a-ext",
+			router([{ id: "a-ext", turnMode: "external" }]),
+			db,
+			"local-site",
+			WT,
+			{
+				...FIRST,
+				sameLogicalModelOnly: true,
+			},
+		);
+		expect(onlyExt.kind === "error" && onlyExt.reason).toBe("capability-mismatch");
+	});
+
+	it("the sticky local check itself honours the flag", () => {
+		applyMetricsSchema(db);
+		recordTurn(
+			db,
+			{
+				thread_id: "t-s",
+				model_id: "b-ext",
+				tokens_in: 1,
+				tokens_out: 1,
+				tokens_cache_write: null,
+				tokens_cache_read: null,
+				created_at: new Date().toISOString(),
+				route_id: "local-site:test:b-ext",
+			},
+			"local-site",
+		);
+		const r = router([
+			{ id: "a-native", logicalModel: "shared" },
+			{ id: "b-ext", turnMode: "external", logicalModel: "shared" },
+		]);
+		const ranked = resolveModel("b-ext", r, db, "local-site", WT, FIRST);
+		expect(ranked.kind === "local" && ranked.modelId).toBe("b-ext");
+		const sticky = resolveModel("b-ext", r, db, "local-site", WT, { ...FIRST, threadId: "t-s" });
+		expect(sticky.kind === "local" && sticky.modelId).toBe("b-ext");
+		const without = resolveModel(
+			"b-ext",
+			r,
+			db,
+			"local-site",
+			{ tool_use: true },
+			{
+				...FIRST,
+				threadId: "t-s",
+			},
+		);
+		expect(without.kind === "local" && without.modelId).toBe("a-native");
+	});
+
+	it("an external-only model on an offline host waits instead of mismatching with the flag", () => {
+		const old = new Date(Date.now() - 24 * 3600_000).toISOString();
+		db.run(
+			"INSERT INTO hosts (site_id, host_name, models, online_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, 0)",
+			[
+				"gone",
+				"host-gone",
+				JSON.stringify([
+					{ id: "m", route_id: "gone:test:m", turn_mode: "external", capabilities: CAPS },
+				]),
+				old,
+				old,
+			],
+		);
+		const without = resolveModel("m", router([]), db, "local-site", { tool_use: true });
+		expect(without.kind === "error" && without.reason).toBe("capability-mismatch");
+		const res = resolveModel("m", router([]), db, "local-site", WT, FIRST);
+		expect(res.kind === "error" && res.reason).toBe("transient-unavailable");
+		if (res.kind === "error") expect(res.error).toContain('host "host-gone" offline');
+	});
+
+	it("a local external route in backoff is named with the flag", () => {
+		const r = router([{ id: "ext", turnMode: "external" }]);
+		r.recordRouteFailure("ext", { errorKind: "server" });
+		const res = resolveModel("ext", r, db, "local-site", WT, FIRST);
+		expect(res.kind === "error" && res.reason).toBe("transient-unavailable");
+		if (res.kind === "error") expect(res.error).toContain("local-site:test:ext: backoff until");
+	});
+
+	it("unavailable-route text never names an external route for caller-run tools", () => {
+		const old = new Date(Date.now() - 24 * 3600_000).toISOString();
+		db.run(
+			"INSERT INTO hosts (site_id, host_name, models, online_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, 0)",
+			[
+				"gone",
+				"host-gone",
+				JSON.stringify([{ id: "ext", route_id: "gone:test:ext", capabilities: CAPS }]),
+				old,
+				old,
+			],
+		);
+		const r = router([{ id: "ext", turnMode: "external" }]);
+		r.recordRouteFailure("ext", { errorKind: "server" });
+		const res = resolveModel(
+			"ext",
+			r,
+			db,
+			"local-site",
+			{
+				caller_runs_tools: true,
+				whole_turn: true,
+			},
+			FIRST,
+		);
+		expect(res.kind === "error" && res.reason).toBe("transient-unavailable");
+		if (res.kind === "error") {
+			expect(res.error).toContain("gone:test:ext");
+			expect(res.error).not.toContain("local-site:test:ext");
+		}
+	});
+
+	it("the flag is not a capability: a backend with no capability record still resolves", () => {
+		const solo = chatBackend();
+		const r = new ModelRouter(new Map([["solo", solo]]), "solo");
+		(r as unknown as { effectiveCaps: Map<string, unknown> }).effectiveCaps.delete("solo");
+		expect(r.getEffectiveCapabilities("solo")).toBeFalsy();
+		const plain = resolveModel("solo", r, db, "local-site", {});
+		const res = resolveModel("solo", r, db, "local-site", { whole_turn: true }, FIRST);
+		expect(res).toEqual(plain);
+	});
+
+	it("without the flag the error texts are exactly today's", () => {
+		const r = router([{ id: "ext", turnMode: "external" }]);
+		const only = resolveModel("ext", r, db, "local-site", { tool_use: true });
+		expect(only).toEqual({
+			kind: "error",
+			error:
+				'Model "ext" is served only by routes that run whole turns in an external harness; they serve neither requests whose caller runs the tools nor decision calls',
+			reason: "capability-mismatch",
+			unmetCapabilities: ["tool_use"],
+			alternatives: [],
+		});
+		const pinned = resolveModel(
+			"ext",
+			r,
+			db,
+			"local-site",
+			{ tool_use: true },
+			{ pin: { routeId: "local-site:test:ext" } },
+		);
+		expect(pinned).toEqual({
+			kind: "error",
+			error:
+				'Pinned route "local-site:test:ext" runs whole turns in an external harness; it serves neither requests whose caller runs the tools nor decision calls',
+			reason: "capability-mismatch",
+			unmetCapabilities: ["tool_use"],
+			alternatives: [],
+		});
+	});
+
+	it("the flag without firstResolution gives exactly today's result (inline substitute shape)", () => {
+		const only = router([{ id: "ext", turnMode: "external" }]);
+		expect(resolveModel("ext", only, db, "local-site", WT)).toEqual(
+			resolveModel("ext", only, db, "local-site", { tool_use: true }),
+		);
+		const shared = router([
+			{ id: "a-ext", turnMode: "external", logicalModel: "shared" },
+			{ id: "b-native", logicalModel: "shared" },
+		]);
+		const flagged = resolveModel("shared", shared, db, "local-site", WT);
+		expect(flagged).toEqual(resolveModel("shared", shared, db, "local-site", { tool_use: true }));
+		expect(flagged.kind === "local" && flagged.modelId).toBe("b-native");
+	});
+
+	it("firstResolution with sameLogicalModelOnly drops the flag", () => {
+		const only = router([{ id: "ext", turnMode: "external" }]);
+		const walk = resolveModel("ext", only, db, "local-site", WT, {
+			...FIRST,
+			sameLogicalModelOnly: true,
+		});
+		expect(walk).toEqual(
+			resolveModel(
+				"ext",
+				only,
+				db,
+				"local-site",
+				{ tool_use: true },
+				{ sameLogicalModelOnly: true },
+			),
+		);
+		expect(walk.kind === "error" && walk.reason).toBe("capability-mismatch");
+	});
+
+	it("an offline external-only model waits with firstResolution, mismatches with the flag alone", () => {
+		const old = new Date(Date.now() - 24 * 3600_000).toISOString();
+		db.run(
+			"INSERT INTO hosts (site_id, host_name, models, online_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, 0)",
+			[
+				"gone",
+				"host-gone",
+				JSON.stringify([
+					{ id: "m", route_id: "gone:test:m", turn_mode: "external", capabilities: CAPS },
+				]),
+				old,
+				old,
+			],
+		);
+		const first = resolveModel("m", router([]), db, "local-site", WT, FIRST);
+		expect(first.kind === "error" && first.reason).toBe("transient-unavailable");
+		const alone = resolveModel("m", router([]), db, "local-site", WT);
+		expect(alone.kind === "error" && alone.reason).toBe("capability-mismatch");
 	});
 });

@@ -460,6 +460,26 @@ export interface ResolveModelPrefs {
 	 * initial resolution leaves it unset and keeps capability substitution.
 	 */
 	sameLogicalModelOnly?: boolean;
+	/**
+	 * This call is a run's first model resolution (D9-1). Only then does the
+	 * `whole_turn` requirement admit an external route; every later resolution
+	 * of the run (inline substitute, changed hint, failover walk) drops it.
+	 */
+	firstResolution?: true;
+}
+
+/**
+ * `whole_turn` is kept only on a run's first resolution that is not a
+ * route-failure walk: a started run never moves to an external route (R-ET34).
+ */
+function normaliseWholeTurn(
+	requirements: CapabilityRequirements,
+	prefs: ResolveModelPrefs | undefined,
+): CapabilityRequirements {
+	if (requirements.whole_turn === undefined) return requirements;
+	if (prefs?.firstResolution === true && prefs.sameLogicalModelOnly !== true) return requirements;
+	const { whole_turn: _wholeTurn, ...rest } = requirements;
+	return rest;
 }
 
 /**
@@ -476,12 +496,14 @@ export function resolveModel(
 	requirements: CapabilityRequirements = {},
 	prefs?: ResolveModelPrefs,
 ): ModelResolution {
+	// The whole-turn admission applies to a run's first resolution only (D9-1).
+	const effective = normaliseWholeTurn(requirements, prefs);
 	const resolution = resolveWithCooldownDemotion(
 		modelId,
 		modelRouter,
 		db,
 		localSiteId,
-		requirements,
+		effective,
 		prefs,
 	);
 	if (resolution.kind === "local") {
@@ -833,7 +855,9 @@ function resolveModelRoute(
 			// `caller_runs_tools` is about turn mode, checked above, not a capability.
 			const unmet = caps
 				? getUnmetCapabilities(caps, requirements)
-				: Object.keys(requirements).filter((key) => key !== "caller_runs_tools");
+				: Object.keys(requirements).filter(
+						(key) => key !== "caller_runs_tools" && key !== "whole_turn",
+					);
 
 			if (unmet.length > 0) {
 				// A capable route for this model takes priority over general capability rerouting.
@@ -997,7 +1021,7 @@ function resolveModelRoute(
 			modelRouter,
 			operatorDrainedRouteIds,
 			requirements.modality,
-			requirements.tool_use || requirements.caller_runs_tools,
+			requirements,
 		);
 		const states = [
 			...routes.states,
@@ -1008,7 +1032,7 @@ function resolveModelRoute(
 				localSiteId,
 				operatorDrainedRouteIds,
 				requirements.modality,
-				requirements.tool_use || requirements.caller_runs_tools,
+				requirements,
 			),
 		].map(formatRouteState);
 		// Named route states say why; the generic remote error is the fallback only
@@ -1095,15 +1119,16 @@ function describeUnavailableLocalRoutes(
 	modelRouter: ModelRouter,
 	drainedRouteIds: Set<string>,
 	modality: CapabilityRequirements["modality"],
-	/** When set, external routes are skipped: they could not serve the request anyway (R-ET20). */
-	toolUse?: boolean,
+	/** The turn-mode requirements: external routes they exclude are skipped (R-ET20). */
+	turnRequirements?: TurnModeRequirements,
 ): { states: IneligibleRoute[]; earliestRecovery: number | null } {
 	const states: IneligibleRoute[] = [];
 	let earliestRecovery: number | null = null;
 	for (const id of modelRouter.listRegisteredBackendIdsForHint(modelId)) {
 		const caps = modelRouter.getEffectiveCapabilities(id);
 		if ((caps?.modality === "decision") !== (modality === "decision")) continue;
-		if (turnModeExcludes(modelRouter.getTurnMode(id), { modality, tool_use: toolUse })) continue;
+		if (turnModeExcludes(modelRouter.getTurnMode(id), turnModeFilter(modality, turnRequirements)))
+			continue;
 		const routeId = modelRouter.getRouteId(id);
 		const label = routeId ?? id;
 		if (routeId && drainedRouteIds.has(routeId)) {
@@ -1150,8 +1175,8 @@ function describeUnavailableRemoteRoutes(
 	localSiteId: string,
 	drainedRouteIds: Set<string>,
 	modality: CapabilityRequirements["modality"],
-	/** When set, external routes are skipped: they could not serve the request anyway (R-ET20). */
-	toolUse?: boolean,
+	/** The turn-mode requirements: external routes they exclude are skipped (R-ET20). */
+	turnRequirements?: TurnModeRequirements,
 ): IneligibleRoute[] {
 	const states: IneligibleRoute[] = [];
 	const reachable = hostReachability(db);
@@ -1173,7 +1198,8 @@ function describeUnavailableRemoteRoutes(
 						: null;
 			if (!hostEntry) continue;
 			if ((hostEntry.capabilities?.modality === "decision") !== (modality === "decision")) continue;
-			if (turnModeExcludes(hostEntry.turn_mode, { modality, tool_use: toolUse })) continue;
+			if (turnModeExcludes(hostEntry.turn_mode, turnModeFilter(modality, turnRequirements)))
+				continue;
 			const matches =
 				hostEntry.id === modelId ||
 				hintMatchesLogicalModel(
@@ -1210,6 +1236,24 @@ function describeUnavailableRemoteRoutes(
 		}
 	}
 	return states;
+}
+
+/** The requirement fields `turnModeExcludes` reads besides modality. */
+type TurnModeRequirements = Pick<
+	CapabilityRequirements,
+	"tool_use" | "caller_runs_tools" | "whole_turn"
+>;
+
+function turnModeFilter(
+	modality: CapabilityRequirements["modality"],
+	turn: TurnModeRequirements | undefined,
+): CapabilityRequirements {
+	return {
+		modality,
+		tool_use: turn?.tool_use,
+		caller_runs_tools: turn?.caller_runs_tools,
+		whole_turn: turn?.whole_turn,
+	};
 }
 
 /**

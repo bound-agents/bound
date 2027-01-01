@@ -502,6 +502,14 @@ export interface CapabilityRequirements {
 	 * serves a decision request (R-ET20).
 	 */
 	modality?: ModelModality;
+	/**
+	 * Lifts only the `tool_use` exclusion of `turnModeExcludes`, so an
+	 * `external` route may serve a loop turn as one whole turn (D9-1, R-ET70).
+	 * Caller-run tools and decision calls stay excluded (R-ET20). Not a
+	 * capability: no route is filtered on it. The agent's `resolveModel` honours
+	 * it only on a run's first resolution (`firstResolution`).
+	 */
+	whole_turn?: boolean;
 }
 
 /**
@@ -520,18 +528,18 @@ export function effectiveTurnMode(mode: string | null | undefined): TurnMode {
 /**
  * Whether a route of this turn mode cannot serve a request with these
  * requirements (R-ET20): an `external` route serves neither a request whose
- * caller runs the tool calls itself nor a decision call.
+ * caller runs the tool calls itself nor a decision call. A loop's tools
+ * (`tool_use`) exclude it too, unless the request asks for a whole turn.
  */
 export function turnModeExcludes(
 	mode: string | null | undefined,
 	requirements: CapabilityRequirements | undefined,
 ): boolean {
 	if (effectiveTurnMode(mode) !== "external") return false;
-	return (
-		requirements?.tool_use === true ||
-		requirements?.caller_runs_tools === true ||
-		requirements?.modality === "decision"
-	);
+	if (requirements?.caller_runs_tools === true || requirements?.modality === "decision") {
+		return true;
+	}
+	return requirements?.tool_use === true && requirements.whole_turn !== true;
 }
 
 /**
