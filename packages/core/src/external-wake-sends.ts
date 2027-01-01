@@ -82,7 +82,9 @@ const externalWakeSendsTable = (name: string) => `
 /**
  * Host-local, unsynced: only the starting host can act on it (R-DW19 style).
  * A table created by an earlier schema (b2303b22, six states) is rebuilt with
- * the wider state CHECK in one transaction, keeping every row.
+ * the wider state CHECK in one transaction, keeping every row. The rows are
+ * copied out and back instead of renaming a new table into place: SQLite rejects
+ * the rename while a trigger on another table names the dropped one.
  */
 export function applyExternalWakeSendsSchema(db: Database): void {
 	const existing = db
@@ -96,15 +98,16 @@ export function applyExternalWakeSendsSchema(db: Database): void {
 	}
 	if (existing.sql.includes("'erased'")) return;
 	db.transaction(() => {
-		db.run(externalWakeSendsTable("external_wake_sends_widened"));
+		db.run("CREATE TABLE external_wake_sends_previous AS SELECT * FROM external_wake_sends");
+		db.run("DROP TABLE external_wake_sends");
+		db.run(externalWakeSendsTable("external_wake_sends"));
 		db.run(
-			`INSERT INTO external_wake_sends_widened
+			`INSERT INTO external_wake_sends
 			 (wake_id, thread_id, turn_kind, owner_id, state, transfer_token, left_host, created_at, modified_at)
 			 SELECT wake_id, thread_id, turn_kind, owner_id, state, transfer_token, left_host, created_at, modified_at
-			 FROM external_wake_sends`,
+			 FROM external_wake_sends_previous`,
 		);
-		db.run("DROP TABLE external_wake_sends");
-		db.run("ALTER TABLE external_wake_sends_widened RENAME TO external_wake_sends");
+		db.run("DROP TABLE external_wake_sends_previous");
 	})();
 }
 

@@ -393,6 +393,9 @@ describe("step 4: key-based erasure", () => {
 
 describe("step 4: state constraint on an existing table", () => {
 	it("widens a table created by the step 2 schema and keeps its rows", () => {
+		// macOS's SQLite defaults this to ON, which hides a rename that other builds
+		// reject while a trigger names the dropped table.
+		db.run("PRAGMA legacy_alter_table = OFF");
 		db.run("DROP TABLE external_wake_sends");
 		db.run(`CREATE TABLE external_wake_sends (
 			wake_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
@@ -410,6 +413,12 @@ describe("step 4: state constraint on an existing table", () => {
 		for (const s of ["erased", "result_received", "stopped"])
 			db.run("UPDATE external_wake_sends SET state = ? WHERE wake_id = 'old'", [s]);
 		expect(() => db.run("UPDATE external_wake_sends SET state = 'bogus'")).toThrow();
+		// The triggers on threads that name the table survive the rebuild and still work.
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, color, created_at, last_message_at, modified_at, deleted) VALUES ('t', 'u', 'web', 'A', 0, 'x', 'x', 'x', 0)",
+		);
+		db.run("UPDATE threads SET deleted = 1 WHERE id = 't'");
+		expect(readExternalWakeSend(db, "old")).toBeNull();
 	});
 });
 
