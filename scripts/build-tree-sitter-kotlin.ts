@@ -40,15 +40,31 @@
  * Developer Command Prompt sets (`VCINSTALLDIR`, `VSCMD_VER`,
  * `WindowsSDKVersion`), so node-gyp takes its command-prompt path.
  *
+ * Bun's isolated linker can link `node_modules/.bun/<pkg>/node_modules/tree-sitter-kotlin`
+ * onward into its install cache (on Windows, `%TEMP%\bound-bun-install-cache\...`).
+ * Node resolution follows that link to the cache directory, which has no
+ * `node_modules` of its own, so `binding.gyp`'s `require('node-addon-api')`
+ * fails even though `node-addon-api` is linked beside the un-followed path. The
+ * build therefore walks the link chain, collects every `node_modules`
+ * directory it passes through, and puts them on `NODE_PATH`.
+ *
  * Idempotent: if a `build/Release/*.node` already exists for kotlin, skip the
  * build; the prebuild copy is refreshed only when missing.
  *
  * Run: bun run scripts/build-tree-sitter-kotlin.ts
  * Wired into: root `postinstall`.
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import {
+	copyFileSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	readlinkSync,
+} from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import { describeSkeletonPackage } from "./package-skeleton";
 
 const workspaceRoot = resolve(import.meta.dir, "..");
@@ -101,6 +117,57 @@ export function stageKotlinPrebuild(
 	mkdirSync(dirname(destination), { recursive: true });
 	copyFileSync(built, destination);
 	return destination;
+}
+
+const MAX_LINK_HOPS = 16;
+
+/**
+ * `node_modules` directories that hold tree-sitter-kotlin's linked siblings
+ * (`node-addon-api`, `node-gyp-build`). Walks each candidate path's symlink
+ * chain one hop at a time without taking the realpath, because the final
+ * target can be a Bun install-cache directory with no siblings at all.
+ */
+export function kotlinDependencyDirs(linkPaths: string[]): string[] {
+	const dirs: string[] = [];
+	for (const linkPath of linkPaths) {
+		let current = linkPath;
+		for (let hop = 0; hop < MAX_LINK_HOPS; hop++) {
+			const parent = dirname(current);
+			if (
+				basename(parent) === "node_modules" &&
+				existsSync(join(parent, "node-addon-api", "package.json")) &&
+				!dirs.includes(parent)
+			)
+				dirs.push(parent);
+			let isLink: boolean;
+			try {
+				isLink = lstatSync(current).isSymbolicLink();
+			} catch {
+				break;
+			}
+			if (!isLink) break;
+			current = resolve(parent, readlinkSync(current));
+		}
+	}
+	return dirs;
+}
+
+/** `NODE_PATH` with the kotlin dependency directories ahead of any inherited entries. */
+export function nodePathWithDependencies(
+	dependencyDirs: string[],
+	inherited: string | undefined,
+): string | undefined {
+	const entries = [...dependencyDirs, ...(inherited ? inherited.split(delimiter) : [])].filter(
+		(entry, index, all) => entry && all.indexOf(entry) === index,
+	);
+	return entries.length > 0 ? entries.join(delimiter) : undefined;
+}
+
+function kotlinLinkCandidates(): string[] {
+	return [
+		join(workspaceRoot, "packages/shared/node_modules/tree-sitter-kotlin"),
+		join(workspaceRoot, "node_modules/tree-sitter-kotlin"),
+	];
 }
 
 export interface VisualStudioEnvOptions {
@@ -229,10 +296,7 @@ async function main(): Promise<void> {
 			throw new Error("[build-tree-sitter-kotlin] Windows CI requires tree-sitter-kotlin");
 		// A linked-but-empty skeleton (#447) also fails resolution; name the
 		// poisoned cache entry instead of silently skipping the build.
-		const skeleton = describeSkeletonPackage("tree-sitter-kotlin", [
-			join(workspaceRoot, "packages/shared/node_modules/tree-sitter-kotlin"),
-			join(workspaceRoot, "node_modules/tree-sitter-kotlin"),
-		]);
+		const skeleton = describeSkeletonPackage("tree-sitter-kotlin", kotlinLinkCandidates());
 		if (skeleton) throw new Error(`[build-tree-sitter-kotlin] ${skeleton}`);
 		// Not installed (e.g. --omit=optional in some context): nothing to build.
 		console.log("[build-tree-sitter-kotlin] tree-sitter-kotlin not resolvable; skipping");
@@ -244,7 +308,8 @@ async function main(): Promise<void> {
 		copyFileSync(ciAddon, destination);
 		return;
 	}
-	if (!hasBuiltAddon(packageRoot)) await buildAddon(packageRoot);
+	if (!hasBuiltAddon(packageRoot))
+		await buildAddon(packageRoot, kotlinDependencyDirs(kotlinLinkCandidates()));
 	const prebuild = stageKotlinPrebuild(packageRoot);
 	if (!prebuild) throw new Error("[build-tree-sitter-kotlin] missing Kotlin prebuild");
 	if (ciMode === "build") {
@@ -254,13 +319,16 @@ async function main(): Promise<void> {
 	console.log(`[build-tree-sitter-kotlin] prebuild: ${prebuild}`);
 }
 
-async function buildAddon(packageRoot: string): Promise<void> {
+async function buildAddon(packageRoot: string, dependencyDirs: string[]): Promise<void> {
 	// node-gyp-build's bin builds from source when no prebuild/build is present.
-	// Resolve it from the kotlin package so we use kotlin's own node-gyp-build.
+	// Resolve it from the kotlin package so we use kotlin's own node-gyp-build;
+	// the linked dependency directories cover a package root in the install cache.
 	const requireFromKotlin = createRequire(join(packageRoot, "package.json"));
 	let nodeGypBuildBin: string;
 	try {
-		nodeGypBuildBin = requireFromKotlin.resolve("node-gyp-build/bin.js");
+		nodeGypBuildBin = requireFromKotlin.resolve("node-gyp-build/bin.js", {
+			paths: [packageRoot, ...dependencyDirs],
+		});
 	} catch {
 		throw new Error(
 			"[build-tree-sitter-kotlin] node-gyp-build not resolvable from tree-sitter-kotlin; linking incomplete?",
@@ -274,7 +342,8 @@ async function buildAddon(packageRoot: string): Promise<void> {
 		console.log(
 			`[build-tree-sitter-kotlin] using Visual Studio ${visualStudioEnv.VSCMD_VER} at ${visualStudioEnv.VCINSTALLDIR}`,
 		);
-	const env = { ...process.env, ...visualStudioEnv };
+	const nodePath = nodePathWithDependencies(dependencyDirs, process.env.NODE_PATH);
+	const env = { ...process.env, ...visualStudioEnv, ...(nodePath ? { NODE_PATH: nodePath } : {}) };
 	const code = await runBuildWithRetries(async () => {
 		const child = Bun.spawn([process.execPath, nodeGypBuildBin], {
 			cwd: packageRoot,

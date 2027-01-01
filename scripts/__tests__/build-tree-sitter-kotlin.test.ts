@@ -1,9 +1,85 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { delimiter, join, sep } from "node:path";
 import { cleanupTmpDirSync } from "../../packages/shared/src/test-utils";
-import { runBuildWithRetries, visualStudioEnvForNodeGyp } from "../build-tree-sitter-kotlin";
+import {
+	kotlinDependencyDirs,
+	nodePathWithDependencies,
+	runBuildWithRetries,
+	visualStudioEnvForNodeGyp,
+} from "../build-tree-sitter-kotlin";
+
+// #1113: Bun can link `.bun/tree-sitter-kotlin@.../node_modules/tree-sitter-kotlin`
+// into its install cache. Resolution follows the link to the cache directory,
+// where binding.gyp's `require('node-addon-api')` finds nothing.
+describe("kotlinDependencyDirs", () => {
+	const dirs: string[] = [];
+	afterEach(() => {
+		for (const dir of dirs.splice(0)) cleanupTmpDirSync(dir);
+	});
+
+	function writePackage(dir: string, name: string): void {
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "package.json"), JSON.stringify({ name, main: "index.js" }));
+		writeFileSync(join(dir, "index.js"), `module.exports = ${JSON.stringify(name)};`);
+	}
+
+	// workspace/packages/shared/node_modules/tree-sitter-kotlin
+	//   -> workspace/node_modules/.bun/tree-sitter-kotlin@0.3.8/node_modules/tree-sitter-kotlin
+	//   -> cache/tree-sitter-kotlin@0.3.8@@@1
+	function cacheLinkedLayout() {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "kotlin-link-")));
+		dirs.push(root);
+		const cachedKotlin = join(root, "cache", "tree-sitter-kotlin@0.3.8@@@1");
+		writePackage(cachedKotlin, "tree-sitter-kotlin");
+		const storeModules = join(
+			root,
+			"workspace",
+			"node_modules",
+			".bun",
+			"tree-sitter-kotlin@0.3.8",
+			"node_modules",
+		);
+		writePackage(join(storeModules, "node-addon-api"), "node-addon-api");
+		const storeKotlin = join(storeModules, "tree-sitter-kotlin");
+		symlinkSync(cachedKotlin, storeKotlin, "junction");
+		const sharedModules = join(root, "workspace", "packages", "shared", "node_modules");
+		mkdirSync(sharedModules, { recursive: true });
+		const sharedKotlin = join(sharedModules, "tree-sitter-kotlin");
+		symlinkSync(storeKotlin, sharedKotlin, "junction");
+		return { cachedKotlin, storeModules, sharedKotlin, missing: join(root, "missing") };
+	}
+
+	it("finds node-addon-api beside the link that resolution skips past", () => {
+		const layout = cacheLinkedLayout();
+		const fromCache = createRequire(join(realpathSync(layout.sharedKotlin), "package.json"));
+		expect(() => fromCache.resolve("node-addon-api")).toThrow();
+
+		const found = kotlinDependencyDirs([layout.sharedKotlin, layout.missing]);
+		expect(found).toEqual([layout.storeModules]);
+		expect(fromCache.resolve("node-addon-api", { paths: [layout.cachedKotlin, ...found] })).toBe(
+			join(layout.storeModules, "node-addon-api", "index.js"),
+		);
+	});
+
+	it("returns nothing for a plain directory without siblings", () => {
+		const layout = cacheLinkedLayout();
+		expect(kotlinDependencyDirs([layout.cachedKotlin])).toEqual([]);
+	});
+});
+
+describe("nodePathWithDependencies", () => {
+	it("puts dependency directories ahead of inherited entries without duplicates", () => {
+		const inherited = ["/b", "", "/a"].join(delimiter);
+		expect(nodePathWithDependencies(["/a"], inherited)).toBe(["/a", "/b"].join(delimiter));
+	});
+
+	it("leaves NODE_PATH unset when there is nothing to add", () => {
+		expect(nodePathWithDependencies([], undefined)).toBeUndefined();
+	});
+});
 
 // Inside the Windows AppContainer lowbox node-gyp's PowerShell lookups fail
 // ("could not use PowerShell to find Visual Studio 2017 or newer"), so the
