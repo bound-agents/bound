@@ -1573,6 +1573,68 @@ describe.skipIf(process.platform !== "win32")("Windows AppContainer lowbox oracl
 		}
 	});
 
+	it("runs git status with clean stderr while a host fsmonitor daemon is listening (#1107)", async () => {
+		const helper = lowboxHelperPath();
+		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();
+		const runId = newRunId();
+		const cwd = join(realpathSync.native(tmpdir()), `bound-lowbox-fsmon-${runId}`);
+		mkdirSync(cwd, { recursive: true });
+		// stdio is ignored for the daemon verbs: a background daemon that inherits a pipe keeps it open.
+		const daemon = (verb: string) =>
+			spawnSync("git", ["-C", cwd, "fsmonitor--daemon", verb], {
+				stdio: "ignore",
+				windowsHide: true,
+				timeout: 30_000,
+			}).status;
+		const git = (args: string[]) => {
+			const out = spawnSync("git", ["-c", "core.fsmonitor=false", ...args], {
+				cwd,
+				encoding: "utf8",
+				windowsHide: true,
+			});
+			expect(out.status, `git ${args.join(" ")}: ${out.stderr}`).toBe(0);
+		};
+		try {
+			git(["init", "-q"]);
+			git(["config", "core.autocrlf", "false"]);
+			writeFileSync(join(cwd, "tracked.txt"), "one\n");
+			git(["add", "tracked.txt"]);
+			git(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "seed"]);
+			git(["config", "core.fsmonitor", "true"]);
+			writeFileSync(join(cwd, "tracked.txt"), "one\ntwo\n");
+			expect(daemon("start"), "fsmonitor daemon did not start").toBe(0);
+			expect(daemon("status"), "fsmonitor daemon is not watching").toBe(0);
+
+			const sandbox = resolveSandboxConfig(
+				{ writablePaths: [], network: "blocked", onUnavailable: "error" },
+				cwd,
+			);
+			const result = await spawnLowbox(
+				'git status --porcelain; "STATUS_EXIT=$LASTEXITCODE"',
+				cwd,
+				cwd,
+				resolveShell(undefined),
+				sandbox,
+				runId,
+			);
+			const [stdout, stderr] = await Promise.all([
+				new Response(result.stdout).text(),
+				new Response(result.stderr).text(),
+			]);
+			await result.exited;
+			expect(stderr, stdout).toBe("");
+			const lines = stdout.split(/\r?\n/);
+			expect(lines, stdout).toContain(" M tracked.txt");
+			expect(lines, stdout).toContain("STATUS_EXIT=0");
+		} finally {
+			daemon("stop");
+			spawnSync(helper as string, ["revoke-grants", "--test-namespace", runId], {
+				windowsHide: true,
+			});
+			await removeFixtureAfterHandlesClose(cwd);
+		}
+	});
+
 	it("grants persistent read on an existing global git config without listing its folder, then revokes it (#355, #356)", async () => {
 		const helper = lowboxHelperPath() as string;
 		expect(helper, LOWBOX_HELPER_MISSING).toBeTruthy();

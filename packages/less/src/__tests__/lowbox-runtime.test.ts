@@ -503,6 +503,17 @@ it("strips the PowerShell 5.1 InitializeDefaultDrives startup line (#359)", asyn
 	);
 });
 
+it("strips the pwsh 7 startup line, plain or coloured, and keeps later errors (#1106)", async () => {
+	// PowerShell 7.6.11 writes exactly these 98 bytes when stderr is piped: ASCII, CRLF, no ANSI.
+	const captured = `${startupNoise}\r\n`;
+	expect(new TextEncoder().encode(captured)).toHaveLength(98);
+	const error = "\x1b[31;1mGet-Item: \x1b[0mCannot find path 'C:\\nope'.\r\n";
+	expect(await readAll(filterPowerShellStartupStderr(streamOf(captured + error)))).toBe(error);
+	const coloured = `\x1b[31;1m${startupNoise}\x1b[0m\r\n`;
+	expect(await readAll(filterPowerShellStartupStderr(streamOf(coloured, error)))).toBe(error);
+	expect(await readAll(filterPowerShellStartupStderr(streamOf(error)))).toBe(error);
+});
+
 it("strips the startup line when delivered in chunks split mid-line (#359)", async () => {
 	const parts = [
 		startupNoise.slice(0, 10),
@@ -525,7 +536,7 @@ it("keeps stderr verbatim when the first line is something else (#359)", async (
 });
 
 it.skipIf(process.platform !== "win32")(
-	"wraps stderr only for Windows PowerShell 5.1, not pwsh or cmd (#359)",
+	"wraps stderr for Windows PowerShell 5.1 and pwsh, not cmd (#359, #1106)",
 	async () => {
 		const { EventEmitter } = await import("node:events");
 		const { PassThrough } = await import("node:stream");
@@ -559,14 +570,13 @@ it.skipIf(process.platform !== "win32")(
 			);
 			return readAll(result.stderr);
 		};
-		expect(await run("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")).toBe(
-			"kept\r\n",
-		);
-		expect(await run("C:\\Program Files\\PowerShell\\7\\pwsh.exe")).toContain(
-			"InitializeDefaultDrives",
-		);
 		try {
-			expect(await run("C:\\Windows\\System32\\cmd.exe")).toContain("InitializeDefaultDrives");
+			expect(await run("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")).toBe(
+				"kept\r\n",
+			);
+			expect(await run("C:\\Program Files\\PowerShell\\7\\pwsh.exe")).toBe("kept\r\n");
+			expect(await run("pwsh")).toBe("kept\r\n");
+			expect(await run("C:\\Windows\\System32\\cmd.exe")).toBe(`${startupNoise}\r\nkept\r\n`);
 		} finally {
 			if (previousHelper === undefined) delete process.env.BOUND_LOWBOX_HELPER;
 			else process.env.BOUND_LOWBOX_HELPER = previousHelper;
@@ -642,8 +652,10 @@ it("buildLowboxEnv: operator sandbox.env overrides defaults but never the creden
 	expect(env.PATH).toBe("C:\\override");
 	expect(env.GIT_TERMINAL_PROMPT).toBe("0");
 	expect(env.BOUND_CREDENTIAL_PIPE).toBe("\\\\.\\pipe\\x");
-	expect(env.GIT_CONFIG_COUNT).toBe("2");
+	expect(env.GIT_CONFIG_COUNT).toBe("3");
 	expect(env.GIT_CONFIG_VALUE_1).toBe("!'C:/h/bound-lowbox.exe' credential-helper");
+	expect(env.GIT_CONFIG_KEY_2).toBe("core.fsmonitor");
+	expect(env.GIT_CONFIG_VALUE_2).toBe("false");
 });
 
 const STALE_LINE = JSON.stringify({

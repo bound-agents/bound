@@ -32,9 +32,13 @@ const CREDENTIAL_PIPE_ENV = "BOUND_CREDENTIAL_PIPE";
  * client, which talks to the host broker over the per-command pipe.
  *
  * The overrides ride on `GIT_CONFIG_COUNT` (command-scope config, highest
- * precedence). Existing `GIT_CONFIG_*` entries are kept; the two new entries
- * append at indices N and N+1. The empty value resets the helper list built
+ * precedence). Existing `GIT_CONFIG_*` entries are kept; the three new entries
+ * append at indices N to N+2. The empty value resets the helper list built
  * from system/global/repo config, so only the broker helper remains.
+ *
+ * `core.fsmonitor=false` stops sandboxed git from querying a host fsmonitor
+ * daemon: the AppContainer is denied its pipe, so each query only prints an
+ * error before git scans the tree itself (#1107).
  */
 export function buildLowboxEnv(
 	base: Record<string, string | undefined> = nonInteractiveEnv({ confineInstallCaches: true }),
@@ -55,7 +59,9 @@ export function buildLowboxEnv(
 	env[`GIT_CONFIG_VALUE_${offset}`] = "";
 	env[`GIT_CONFIG_KEY_${offset + 1}`] = "credential.helper";
 	env[`GIT_CONFIG_VALUE_${offset + 1}`] = credentialHelperValue(options.helperPath);
-	env.GIT_CONFIG_COUNT = String(offset + 2);
+	env[`GIT_CONFIG_KEY_${offset + 2}`] = "core.fsmonitor";
+	env[`GIT_CONFIG_VALUE_${offset + 2}`] = "false";
+	env.GIT_CONFIG_COUNT = String(offset + 3);
 	if (options.pipeName) env[CREDENTIAL_PIPE_ENV] = options.pipeName;
 	else delete env[CREDENTIAL_PIPE_ENV];
 	return env;

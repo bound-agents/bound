@@ -610,15 +610,11 @@ function cachedCredentialHosts(configPath: string): Promise<ReadonlySet<string>>
 	return hosts;
 }
 
-function isWindowsPowerShell51(shell: ResolvedShell): boolean {
-	return /(^|[\\/])powershell(\.exe)?$/i.test(shell.command);
-}
-
 const POWERSHELL_STARTUP_PREFIX_CAP = 256;
 
-// Windows PowerShell 5.1 inside the lowbox cannot query mapped network drives
+// PowerShell (5.1 and 7) inside the lowbox cannot query mapped network drives
 // (WNetGetConnectionW ÃÂ¢ÃÂÃÂ ERROR_ACCESS_DENIED), so FileSystemProvider.InitializeDefaultDrives
-// writes one startup error line to stderr even though the command succeeds (#359). Only the
+// writes one startup error line to stderr even though the command succeeds (#359, #1106). Only the
 // first stderr line is inspected; every later byte passes through untouched.
 export function filterPowerShellStartupStderr(
 	stream: ReadableStream<Uint8Array> | null,
@@ -863,7 +859,7 @@ export async function spawnLowbox(
 		stream ? (Readable.toWeb(stream as Readable) as unknown as ReadableStream<Uint8Array>) : null;
 	return {
 		stdout: toWeb(child.stdout),
-		stderr: isWindowsPowerShell51(shell)
+		stderr: isPowerShell(shell)
 			? filterPowerShellStartupStderr(toWeb(child.stderr))
 			: toWeb(child.stderr),
 		staleAuthorityNotes,
