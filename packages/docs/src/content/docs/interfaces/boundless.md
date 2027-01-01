@@ -254,6 +254,8 @@ It installs the lowbox helper and applies the required grants, including read-at
 
 When a grant is missing, `boundless` logs a warning naming it, such as `lowbox sandbox is missing host grants (device:MountPointManager)`. Run `bound-lowbox.exe check-host` to print the state of every host grant. `bound-lowbox.exe revoke-grants` removes the ACL changes the sandbox made.
 
+The first shell command on a new host can take several minutes while the sandbox sets file permissions on the workspace, temporary, `PATH`, and toolchain-cache directories; later commands skip that work. When it takes longer than 10 seconds, the result starts with a `[sandbox] Preparing the sandbox took …` note. If the command times out or is cancelled during that setup, the tool returns straight away and says the command did not start. Setup keeps running in the background, so run the command again once it finishes, or pass a longer `timeout`.
+
 Git hooks that start with `#!/bin/sh` or `#!/bin/bash` run under a small built-in POSIX shell. A hook that uses syntax it doesn't support prints `syntax error ...` and fails, so Git aborts the commit.
 
 ### Push and fetch over HTTPS from the Windows sandbox

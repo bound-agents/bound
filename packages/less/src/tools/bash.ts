@@ -112,6 +112,70 @@ export const BASH_OUTPUT_PATTERN = /^Exit code: (\d+)\nstdout:\n([\s\S]*)\nstder
 const DEFAULT_TIMEOUT_MS = 300000; // 5 minutes
 
 /**
+ * A spawn that has not handed over a process after this long is logged as
+ * pending, and the result notes how long preparation took (#1109). On Windows
+ * the first command on a host waits while the lowbox helper sets permissions on
+ * every writable and toolchain root, which can take minutes.
+ */
+const SANDBOX_SETUP_NOTICE_MS = 10_000;
+
+/**
+ * Races a pending spawn against the abort signal. A spawn that rejects before
+ * the abort rethrows; a rejection after the abort is absorbed.
+ */
+function raceSpawnAgainstAbort<T>(
+	pending: Promise<T>,
+	signal: AbortSignal,
+): Promise<{ value: T } | "aborted"> {
+	if (signal.aborted) {
+		pending.catch(() => {});
+		return Promise.resolve("aborted");
+	}
+	return new Promise((resolve, reject) => {
+		const onAbort = () => resolve("aborted");
+		signal.addEventListener("abort", onAbort, { once: true });
+		pending.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve({ value });
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
+/**
+ * Stops a command whose spawn outlived the caller's timeout or cancel. The
+ * helper is left to finish its setup: interrupting a permission walk midway
+ * would leave a root stamped but its children unvisited, which later spawns
+ * skip (#1109). Once the process is handed over it gets SIGTERM, then SIGKILL.
+ */
+function stopAbandonedSpawn(
+	pending: Promise<{ proc: SandboxSpawnResult }>,
+	startedAt: number,
+	cwd: string,
+	logger?: BashEventLogger,
+): void {
+	pending.then(
+		({ proc }) => {
+			logger?.warn("sandbox_spawn_abandoned", {
+				cwd,
+				pid: proc.pid,
+				setupMs: Date.now() - startedAt,
+			});
+			proc.kill("SIGTERM");
+			const forceKill = setTimeout(() => proc.kill("SIGKILL"), 2000);
+			const clear = () => clearTimeout(forceKill);
+			proc.exited.then(clear, clear);
+		},
+		() => {},
+	);
+}
+
+/**
  * Minimal structured-logging seam for the bash tool. Matches the shape of
  * {@link AppLogger} (`level(event, fields)`) without importing it, so the spawn
  * path stays decoupled from the concrete sink and trivially testable with a
@@ -370,6 +434,8 @@ export interface BashToolWithStreamingOptions {
 	checkComplexity?: typeof checkShellComplexity | false;
 	/** Per-session rejection count; {@link createBashTool} owns one per tool instance. */
 	rejectionCounter?: ComplexityRejectionCounter;
+	/** Test-only override of {@link SANDBOX_SETUP_NOTICE_MS}. */
+	sandboxSetupNoticeMs?: number;
 }
 
 /**
@@ -420,6 +486,7 @@ export async function bashToolWithStreaming(
 		processTracker,
 		checkComplexity = checkShellComplexity,
 		rejectionCounter,
+		sandboxSetupNoticeMs = SANDBOX_SETUP_NOTICE_MS,
 	}: BashToolWithStreamingOptions = {},
 ): Promise<ToolResult> {
 	const {
@@ -541,15 +608,42 @@ export async function bashToolWithStreaming(
 			// Spawn the subprocess (inside the mxc filesystem sandbox or not,
 			// per resolved config). `sandboxNote` carries any degraded-to-
 			// passthrough warning to surface back to the agent.
-			const { proc, note: sandboxNote } = await spawn(
-				command,
-				spawnCwd,
-				cwd,
-				shell,
-				sandbox,
-				logger,
-				testNamespace,
-			);
+			const spawnStartedAt = Date.now();
+			const pendingSpawn = spawn(command, spawnCwd, cwd, shell, sandbox, logger, testNamespace);
+			const setupNotice = setTimeout(() => {
+				logger?.info("sandbox_setup_pending", { cwd: spawnCwd, waitedMs: sandboxSetupNoticeMs });
+			}, sandboxSetupNoticeMs);
+			let spawned: { value: { proc: SandboxSpawnResult; note?: string } } | "aborted";
+			try {
+				spawned = await raceSpawnAgainstAbort(pendingSpawn, internalController.signal);
+			} finally {
+				clearTimeout(setupNotice);
+			}
+			// #1109: a timeout or cancel during setup answers now. The command is
+			// stopped as soon as the helper hands it over, never left running.
+			if (spawned === "aborted") {
+				stopAbandonedSpawn(pendingSpawn, spawnStartedAt, spawnCwd, logger);
+				const reason = signal.aborted
+					? "Command cancelled"
+					: `Command timed out after ${timeoutMs / 1000}s`;
+				return {
+					content: [
+						provenance,
+						{
+							type: "text",
+							text: `${reason} while the sandbox was still being prepared; the command did not start. On Windows the first command on a host sets file permissions on the workspace, temp, PATH and toolchain-cache directories, which can take minutes. That setup keeps running and the command is stopped once it is handed over; run it again when setup has finished, or pass a longer timeout.`,
+						},
+					],
+					isError: true,
+				};
+			}
+			const { proc, note: sandboxNote } = spawned.value;
+			const setupMs = Date.now() - spawnStartedAt;
+			let setupNote: string | undefined;
+			if (setupMs >= sandboxSetupNoticeMs) {
+				logger?.info("sandbox_setup_slow", { cwd: spawnCwd, pid: proc.pid, setupMs });
+				setupNote = `[sandbox] Preparing the sandbox took ${(setupMs / 1000).toFixed(1)}s before the command started. On Windows the first command on a host sets file permissions once; later commands skip it.`;
+			}
 			if (proc.pid > 0) processTracker?.track(proc.pid);
 
 			// Handle abort: SIGTERM -> 2s wait -> SIGKILL, each to the whole
@@ -665,7 +759,7 @@ export async function bashToolWithStreaming(
 
 			// Assemble the full result, then offload to a local file if it's too
 			// large for the context window (mirrors the agent VFS offload path).
-			const notes = [toolHint, sandboxNote].filter(Boolean).join("\n");
+			const notes = [toolHint, setupNote, sandboxNote].filter(Boolean).join("\n");
 			const formattedOutput = `${notes ? `${notes}\n` : ""}${formatBashOutput(exitCode, stdout, stderr)}`;
 			const offloaded = offloadIfOversized(formattedOutput, shell.toolName);
 
