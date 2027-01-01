@@ -77,18 +77,17 @@ export const OPERATOR_SID_REGEX = /^S-1-(?:5-21(?:-\d+){4}|12-1(?:-\d+){4}|5-18)
 
 /** The operator record in `reg.exe query` output; null when absent or not an account SID. */
 export function parseServiceOperator(stdout: string): { sid: string; fingerprint: string } | null {
-	const value = /^\s*DataDirOperator\s+REG_SZ\s+(\S+);(\S+)\s*$/m.exec(stdout);
+	const value = /^[ \t]*DataDirOperator[ \t]+REG_SZ[ \t]+([^\s;]+);(\S+)[ \t]*$/m.exec(stdout);
 	if (!value?.[1] || !value[2] || !OPERATOR_SID_REGEX.test(value[1])) return null;
 	return { sid: value[1], fingerprint: value[2] };
 }
 
 /** Identifies a data directory in the operator record, by its path text. */
 export function dataDirFingerprint(dir: string): string {
-	const path = win32
-		.resolve(dir)
-		.replace(/[\\/]+$/, "")
-		.toLowerCase();
-	return createHash("sha256").update(path).digest("hex");
+	const path = win32.resolve(dir).toLowerCase();
+	let end = path.length;
+	while (end > 0 && (path[end - 1] === "\\" || path[end - 1] === "/")) end--;
+	return createHash("sha256").update(path.slice(0, end)).digest("hex");
 }
 
 const ADMINISTRATORS_SID = "S-1-5-32-544";

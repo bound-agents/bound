@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import {
 	type AclCommandRunner,
 	dataDirFingerprint,
 	enforceOwnerOnlyAcl,
+	parseServiceOperator,
 	parseWhoamiUserSid,
 	serviceAccountSid,
 } from "../owner-only-acl";
@@ -56,6 +58,41 @@ describe("parseWhoamiUserSid", () => {
 		expect(parseWhoamiUserSid("")).toBeNull();
 		expect(parseWhoamiUserSid('"DESKTOP\\user","not-a-sid"')).toBeNull();
 		expect(parseWhoamiUserSid("garbage")).toBeNull();
+	});
+});
+
+describe("parseServiceOperator", () => {
+	it("reads the record from full reg.exe output with CRLF line endings", () => {
+		const stdout = `\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\X\r\n    DataDirOperator    REG_SZ    ${SID};abc123\r\n\r\n`;
+		expect(parseServiceOperator(stdout)).toEqual({ sid: SID, fingerprint: "abc123" });
+	});
+
+	it("ends the SID at the first semicolon", () => {
+		const stdout = `    DataDirOperator    REG_SZ    ${SID};abc;def\r\n`;
+		expect(parseServiceOperator(stdout)).toEqual({ sid: SID, fingerprint: "abc;def" });
+	});
+
+	it("returns null without a separator or a fingerprint", () => {
+		expect(parseServiceOperator(`    DataDirOperator    REG_SZ    ${SID}\r\n`)).toBeNull();
+		expect(parseServiceOperator(`    DataDirOperator    REG_SZ    ${SID};\r\n`)).toBeNull();
+	});
+});
+
+describe("dataDirFingerprint", () => {
+	const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+
+	it("ignores case, slash direction and trailing separators", () => {
+		for (const dir of [
+			"C:\\Bound\\data",
+			"c:/bound/DATA",
+			"C:\\Bound\\data\\",
+			"C:\\Bound\\data\\\\//",
+		])
+			expect(dataDirFingerprint(dir)).toBe(sha("c:\\bound\\data"));
+	});
+
+	it("strips the separator of a drive root", () => {
+		expect(dataDirFingerprint("C:\\")).toBe(sha("c:"));
 	});
 });
 
