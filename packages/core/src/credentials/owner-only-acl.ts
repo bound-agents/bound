@@ -1,10 +1,11 @@
 /**
- * Windows owner-only ACLs for secret files (R-CS3). POSIX hosts restrict a
- * secret file with mode `0600`; NTFS ignores the mode bits, so on win32 the
- * file's DACL is rewritten to drop inherited ACEs and grant full control to
- * the current user's SID alone.
+ * Windows ACLs for secret files (R-CS3). POSIX hosts restrict a secret file
+ * with mode `0600`; NTFS ignores the mode bits, so on win32 the file's DACL is
+ * rewritten to drop inherited ACEs and name each account that needs the file:
+ * the current user, Administrators, the Bound service and its recorded operator.
  */
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { win32 } from "node:path";
 
 export interface AclCommandResult {
@@ -19,6 +20,7 @@ export type AclCommandRunner = (command: string, args: readonly string[]) => Acl
 export interface OwnerOnlyAclDeps {
 	platform?: NodeJS.Platform;
 	run?: AclCommandRunner;
+	warn?: (message: string) => void;
 }
 
 const defaultRunner: AclCommandRunner = (command, args) => {
@@ -48,11 +50,71 @@ function windowsSystem32Binary(name: string): string {
 	return win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", name);
 }
 
+/** The SID SCM gives `NT SERVICE\<name>` (what `sc showsid <name>` prints). */
+export function serviceAccountSid(name: string): string {
+	const digest = createHash("sha1").update(Buffer.from(name.toUpperCase(), "utf16le")).digest();
+	const parts: number[] = [];
+	for (let i = 0; i < 20; i += 4) parts.push(digest.readUInt32LE(i));
+	return `S-1-5-80-${parts.join("-")}`;
+}
+
+/** The Windows service name; its account is `NT SERVICE\Bound`. */
+export const BOUND_SERVICE_NAME = "Bound";
+
 /**
- * On win32, replace `path`'s DACL with a single full-control ACE for the
- * current user (inheritance removed). Throws when the SID cannot be resolved or
- * `icacls` fails, so a caller persisting a secret fails closed rather than
- * leaving the file readable by inherited principals. No-op on other platforms.
+ * The operator who installed the service. SCM creates this key with the
+ * service and deletes it with `sc.exe delete`. Its inherited permissions let
+ * only administrators write it, so the service account cannot name an operator.
+ */
+export const SERVICE_OPERATOR_KEY = `HKLM\\SYSTEM\\CurrentControlSet\\Services\\${BOUND_SERVICE_NAME}\\Parameters`;
+export const SERVICE_OPERATOR_VALUE = "DataDirOperator";
+/**
+ * The shape of a local, domain or Entra ID account SID, or SYSTEM. Well-known
+ * groups such as Everyone or Users do not match; a domain or Entra ID group has
+ * the same shape as an account and would.
+ */
+export const OPERATOR_SID_REGEX = /^S-1-(?:5-21(?:-\d+){4}|12-1(?:-\d+){4}|5-18)$/;
+
+/** The operator record in `reg.exe query` output; null when absent or not an account SID. */
+export function parseServiceOperator(stdout: string): { sid: string; fingerprint: string } | null {
+	const value = /^\s*DataDirOperator\s+REG_SZ\s+(\S+);(\S+)\s*$/m.exec(stdout);
+	if (!value?.[1] || !value[2] || !OPERATOR_SID_REGEX.test(value[1])) return null;
+	return { sid: value[1], fingerprint: value[2] };
+}
+
+/** Identifies a data directory in the operator record, by its path text. */
+export function dataDirFingerprint(dir: string): string {
+	const path = win32
+		.resolve(dir)
+		.replace(/[\\/]+$/, "")
+		.toLowerCase();
+	return createHash("sha256").update(path).digest("hex");
+}
+
+const ADMINISTRATORS_SID = "S-1-5-32-544";
+
+/**
+ * What the Bound service and its operator need on a secret file the other one
+ * wrote: read it, and delete it, because replacing a file by rename deletes the
+ * old one and the service's Modify on the directory does not include deleting
+ * its children.
+ */
+export const SERVICE_SECRET_FILE_RIGHTS = "(R,D)";
+
+/**
+ * On win32, replace `path`'s DACL (inheritance removed) with full control for
+ * the current user and Administrators. Administrators keep access so an elevated
+ * `bound service install` can still grant on a file the service wrote. Throws
+ * when the SID cannot be resolved or `icacls` fails, so a caller persisting a
+ * secret fails closed rather than leaving the file readable by inherited
+ * principals.
+ *
+ * The service and its operator each get a grant on a file the other writes: with
+ * inheritance removed, the grants on the directory never reach this file. The
+ * service gets one only when its install record names this file's directory, so
+ * it cannot read the key of another account's data directory. Without a record,
+ * `bound service install` makes the grant on an existing file. A failed grant
+ * only warns. No-op off Windows.
  */
 export function enforceOwnerOnlyAcl(path: string, deps: OwnerOnlyAclDeps = {}): void {
 	const platform = deps.platform ?? process.platform;
@@ -67,10 +129,35 @@ export function enforceOwnerOnlyAcl(path: string, deps: OwnerOnlyAclDeps = {}): 
 		);
 	}
 	const icaclsBin = windowsSystem32Binary("icacls.exe");
-	const icacls = run(icaclsBin, [path, "/inheritance:r", "/grant:r", `*${sid}:(F)`]);
+	const icacls = run(icaclsBin, [
+		path,
+		"/inheritance:r",
+		"/grant:r",
+		`*${sid}:(F)`,
+		"/grant:r",
+		`*${ADMINISTRATORS_SID}:(F)`,
+	]);
 	if (icacls.status !== 0) {
 		throw new Error(
 			`icacls failed to set an owner-only ACL on ${path}: ${(icacls.stderr || icacls.stdout).trim() || `exit ${icacls.status}`}`,
+		);
+	}
+	const serviceSid = serviceAccountSid(BOUND_SERVICE_NAME);
+	const query = run(windowsSystem32Binary("reg.exe"), [
+		"query",
+		SERVICE_OPERATOR_KEY,
+		"/v",
+		SERVICE_OPERATOR_VALUE,
+	]);
+	const record = query.status === 0 ? parseServiceOperator(query.stdout) : null;
+	if (!record) return;
+	if (sid !== serviceSid && record.fingerprint !== dataDirFingerprint(win32.dirname(path))) return;
+	const other = sid === serviceSid ? record.sid : serviceSid;
+	const granted = run(icaclsBin, [path, "/grant:r", `*${other}:${SERVICE_SECRET_FILE_RIGHTS}`]);
+	if (granted.status !== 0) {
+		const who = sid === serviceSid ? "the operator who installed the service" : "the Bound service";
+		(deps.warn ?? console.warn)(
+			`could not give ${who} access to ${path}: ${(granted.stderr || granted.stdout).trim() || `exit ${granted.status}`}`,
 		);
 	}
 }

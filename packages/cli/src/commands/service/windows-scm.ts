@@ -10,8 +10,13 @@
 // files and rename them into place without write access to a shared user bin
 // directory such as `~\.local\bin`.
 
-import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { win32 } from "node:path";
+import {
+	BOUND_SERVICE_NAME as SERVICE_NAME,
+	SERVICE_SECRET_FILE_RIGHTS,
+	VAULT_KEY_FILE_NAME,
+} from "@bound/core";
 import { err, ok, type Result } from "@bound/shared";
 import { type AsyncAclRunner, createPrivateFile, prepareDataDir } from "../../lib/data-dir-acl.js";
 import {
@@ -24,7 +29,6 @@ import {
 } from "./manager.js";
 import { type ServicePaths, sameWin32File, serviceBinary, serviceBinDir } from "./paths.js";
 
-const SERVICE_NAME = "Bound";
 const SERVICE_DISPLAY_NAME = "Bound Agent Daemon";
 export const SERVICE_ACCOUNT = `NT SERVICE\\${SERVICE_NAME}`;
 const SERVICE_DESCRIPTION = "Bound personal agent daemon (supervised)";
@@ -65,6 +69,8 @@ export interface WindowsScmContext extends ManagerContext {
 	materializeHelper?: (paths: ServicePaths) => string | null;
 	mkdir?: (path: string) => void;
 	exists?: (path: string) => boolean;
+	/** Whether a grant on this path reaches only this file; defaults to {@link isUnlinkedFile}. */
+	isUnlinkedFile?: (path: string) => boolean;
 	/**
 	 * Creates a missing data directory with its final DACL, or checks an existing
 	 * one. Resolves with access warnings.
@@ -224,6 +230,30 @@ export function aclCommands(t: ScmAclTargets): string[][] {
 		grant(win32.dirname(t.helperPath), "(OI)(CI)(RX)"),
 		grant(t.helperPath, "(RX)"),
 	];
+}
+
+/**
+ * True for a regular file with one name. The service can create entries in the
+ * data directory, so a symbolic or hard link there could point an elevated
+ * grant at another file.
+ */
+export function isUnlinkedFile(path: string): boolean {
+	try {
+		const stat = lstatSync(path);
+		return stat.isFile() && stat.nlink === 1;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Grants the service the vault key of an earlier foreground start. That file
+ * has inheritance removed, so the data directory's grant never reaches it. `/L`
+ * acts on a symbolic link itself, not its target; {@link isUnlinkedFile} rejects
+ * hard links first.
+ */
+export function vaultKeyAclCommand(path: string, account: string = SERVICE_ACCOUNT): string[] {
+	return ["icacls", path, "/grant:r", `${account}:${SERVICE_SECRET_FILE_RIGHTS}`, "/L"];
 }
 
 export function createWindowsScmManager(
@@ -522,6 +552,21 @@ export function createWindowsScmManager(
 					if (argv[1] === targets.envFile) return undo(accessHint(failure));
 					warnings.push(failure);
 				}
+			}
+			const vaultKey = win32.join(targets.dataDir, VAULT_KEY_FILE_NAME);
+			if (exists(vaultKey) && !(ctx.isUnlinkedFile ?? isUnlinkedFile)(vaultKey)) {
+				warnings.push(
+					`${vaultKey} is a link, has more than one name, or could not be checked, so the service was not given access to it. If the service cannot read it, it will not start.`,
+				);
+			} else if (exists(vaultKey)) {
+				const argv = vaultKeyAclCommand(vaultKey);
+				const result = await run(argv);
+				// Not fatal: a file the service itself wrote on an older version refuses this
+				// grant, and the service can already read it.
+				if (result.code !== 0)
+					warnings.push(
+						`${commandFailure(argv, result)}\nUnless the service wrote this file itself, it cannot read its vault key and will not start. Run the command above as the account that first ran Bound.`,
+					);
 			}
 			// Before the first start, so the service's own access check knows the operator (#877).
 			const unrecorded = await ctx.recordOperator?.(targets.dataDir);

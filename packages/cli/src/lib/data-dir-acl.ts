@@ -19,10 +19,19 @@
  * macOS and Linux are untouched: `prepareDataDir` only creates the directory.
  */
 import { execFile } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, renameSync, rmdirSync } from "node:fs";
 import { basename, dirname, join, win32 } from "node:path";
-import { parseWhoamiUserSid } from "@bound/core";
+import {
+	dataDirFingerprint,
+	OPERATOR_SID_REGEX,
+	parseServiceOperator,
+	parseWhoamiUserSid,
+	BOUND_SERVICE_NAME as SERVICE_NAME,
+	SERVICE_OPERATOR_KEY,
+	SERVICE_OPERATOR_VALUE,
+	serviceAccountSid,
+} from "@bound/core";
 import { isPidAlive } from "./pid.js";
 
 interface AsyncAclResult {
@@ -99,7 +108,6 @@ const ADMINISTRATORS_SID = "S-1-5-32-544";
 const TRUSTED_INSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 const CREATOR_OWNER_SID = "S-1-3-0";
 const OWNER_RIGHTS_SID = "S-1-3-4";
-const SERVICE_NAME = "Bound";
 
 /** SDDL two-letter aliases for well-known SIDs; any other alias is unparsed. */
 const SID_ALIASES: Record<string, string> = {
@@ -170,14 +178,6 @@ const WRITE_MASK = 0x2 | 0x4 | 0x40 | 0x10000 | 0x40000 | 0x80000 | 0x40000000 |
 const PARENT_REPLACE_MASK = 0x40 | 0x10000 | 0x40000 | 0x80000 | 0x10000000;
 /** A drive or share root cannot be renamed or deleted, so DELETE on it grants nothing. */
 const ROOT_REPLACE_MASK = PARENT_REPLACE_MASK & ~0x10000;
-
-/** The SID SCM gives `NT SERVICE\<name>` (what `sc showsid <name>` prints). */
-export function serviceAccountSid(name: string): string {
-	const digest = createHash("sha1").update(Buffer.from(name.toUpperCase(), "utf16le")).digest();
-	const parts: number[] = [];
-	for (let i = 0; i < 20; i += 4) parts.push(digest.readUInt32LE(i));
-	return `S-1-5-80-${parts.join("-")}`;
-}
 
 interface Ace {
 	type: string;
@@ -498,28 +498,6 @@ async function currentUserSid(r: Resolved): Promise<string> {
 	return sid;
 }
 
-/**
- * The operator who installed the service. SCM creates this key with the
- * service and deletes it with `sc.exe delete`. Its inherited permissions let
- * only administrators write it, so the service account cannot name an operator.
- */
-const OPERATOR_KEY = `HKLM\\SYSTEM\\CurrentControlSet\\Services\\${SERVICE_NAME}\\Parameters`;
-const OPERATOR_VALUE = "DataDirOperator";
-/**
- * The shape of a local, domain or Entra ID account SID, or SYSTEM. Well-known
- * groups such as Everyone or Users do not match; a domain or Entra ID group has
- * the same shape as an account and would.
- */
-const OPERATOR_SID = /^S-1-(?:5-21(?:-\d+){4}|12-1(?:-\d+){4}|5-18)$/;
-
-function dirFingerprint(dir: string): string {
-	const path = win32
-		.resolve(dir)
-		.replace(/[\\/]+$/, "")
-		.toLowerCase();
-	return createHash("sha256").update(path).digest("hex");
-}
-
 interface Principals {
 	userSid: string;
 	operatorSid?: string;
@@ -538,16 +516,14 @@ async function resolvePrincipals(dir: string, r: Resolved): Promise<Principals> 
 		const query = await step(
 			r,
 			windowsSystem32Binary("reg.exe"),
-			["query", OPERATOR_KEY, "/v", OPERATOR_VALUE],
+			["query", SERVICE_OPERATOR_KEY, "/v", SERVICE_OPERATOR_VALUE],
 			"reading the recorded operator",
 		);
-		const value = /^\s*DataDirOperator\s+REG_SZ\s+(\S+);(\S+)\s*$/m.exec(query.stdout);
-		if (query.status === 0 && value?.[1] && value[2] && OPERATOR_SID.test(value[1]))
-			recorded = { sid: value[1], fingerprint: value[2] };
+		if (query.status === 0) recorded = parseServiceOperator(query.stdout);
 	} catch (error) {
 		if (error instanceof Aborted) throw error;
 	}
-	if (recorded && (isService || recorded.fingerprint === dirFingerprint(dir)))
+	if (recorded && (isService || recorded.fingerprint === dataDirFingerprint(dir)))
 		return recorded.sid === userSid ? { userSid } : { userSid, operatorSid: recorded.sid };
 	return isService ? { userSid, operatorUnknown: true } : { userSid };
 }
@@ -564,12 +540,22 @@ export async function recordDataDirOperator(
 	const r = resolveDeps(deps);
 	try {
 		const sid = await currentUserSid(r);
-		if (!OPERATOR_SID.test(sid)) throw new Error(`${sid} is not an operator account`);
-		const value = `${sid};${dirFingerprint(dir)}`;
+		if (!OPERATOR_SID_REGEX.test(sid)) throw new Error(`${sid} is not an operator account`);
+		const value = `${sid};${dataDirFingerprint(dir)}`;
 		const added = await step(
 			r,
 			windowsSystem32Binary("reg.exe"),
-			["add", OPERATOR_KEY, "/v", OPERATOR_VALUE, "/t", "REG_SZ", "/d", value, "/f"],
+			[
+				"add",
+				SERVICE_OPERATOR_KEY,
+				"/v",
+				SERVICE_OPERATOR_VALUE,
+				"/t",
+				"REG_SZ",
+				"/d",
+				value,
+				"/f",
+			],
 			"recording the operator",
 		);
 		if (added.status !== 0) throw new Error(outputText(added));
@@ -918,7 +904,7 @@ function psQuote(s: string): string {
 
 /** Paths Command Prompt would expand or end a quoted argument on. */
 function cmdSafePath(path: string): boolean {
-	return !/[%!$`\"]/.test(path);
+	return !/[%!$`"]/.test(path);
 }
 
 /** Command Prompt and PowerShell forms of one command; cmd is null when unsafe there. */

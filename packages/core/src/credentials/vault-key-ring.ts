@@ -113,8 +113,10 @@ export function loadVaultKeyRingFile(path: string): VaultKeyRing | null {
 
 /**
  * Atomically persist the ring via write-to-temp + rename with mode 0600 and,
- * on Windows, an owner-only DACL (R-CS3). The ACL is applied to the temp file
- * before the rename, so the key bytes never sit at `path` under inherited ACEs.
+ * on Windows, a DACL limited to the writer, Administrators, and the Bound service
+ * installed for this directory or, when the service writes, its operator
+ * (R-CS3). The ACL is applied to the temp file before the rename, so the key
+ * bytes never sit at `path` under inherited ACEs.
  */
 export function writeVaultKeyRingFile(
 	path: string,

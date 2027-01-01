@@ -69,7 +69,9 @@ ciphertext stored in the synchronized database. Plaintext secrets stay out of SQ
 snapshots, and diagnostic output.
 
 - **Vault key custody.** The cluster vault key ring lives outside the database in
-  `<data_dir>/vault.key` (mode `0600` on macOS and Linux, an owner-only ACL on Windows, written
+  `<data_dir>/vault.key` (mode `0600` on macOS and Linux; on Windows, an access list limited to
+  the account that wrote it, Administrators, the Bound service, and the account that installed the
+  service; written
   atomically by the daemon). Authenticated cluster
   peers synchronize the key ring over the encrypted sync session so every host can decrypt static
   secrets and unexpired access tokens locally. Any host can rotate the sealing key or prune
