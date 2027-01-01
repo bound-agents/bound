@@ -23,7 +23,7 @@ import {
 	recoveryValue,
 	scanRecoveryStateForMerge,
 } from "./recovery-state.js";
-import { dropOutdatedSummary } from "./reducers.js";
+import { compareCreation, dropOutdatedSummary } from "./reducers.js";
 
 type RecoverySource = { siteId: string } & (
 	{ role: "hub" } | { role: "spoke"; eventBus?: TypedEventEmitter }
@@ -227,6 +227,7 @@ function applyRecoveryPage(
 				const sql = `INSERT INTO ${table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")}) ON CONFLICT(${pk}) DO UPDATE SET ${updates}`; // Outbox or snapshot provenance is recorded below in the same transaction.
 				const hlcs: string[] = [];
 				const keys: string[] = [];
+				const resent = new Set<string>();
 				for (const raw of rows) {
 					const id = raw?.[pk];
 					if (typeof id !== "string" || !Object.hasOwn(raw, pk))
@@ -259,6 +260,22 @@ function applyRecoveryPage(
 								};
 					const local = readRecoveryRow(db, table, columns, id, charge);
 					keys.push(id);
+					// #1096: the earlier creation of a row wins whatever its modified_at. When ours
+					// is earlier, the peer keeps its copy until it gets ours, so log ours once.
+					const creation = local ? compareCreation(table, local, row) : 0;
+					if (local && creation > 0) {
+						if (!resent.has(id)) {
+							resent.add(id);
+							const own = Object.fromEntries(columns.map((c) => [c, imageValue(local[c], id)]));
+							try {
+								const hlc = createChangeLogEntry(db, table, id, getSiteId(db), own);
+								merged.push({ hlc, tableName: table });
+							} catch (error) {
+								rethrowRowWrite(error, id);
+							}
+						}
+						continue;
+					}
 					// Exactly one side redacted (#914): store this host's own merged row.
 					let redaction =
 						local && hasPermanentRedaction(table)
@@ -269,7 +286,13 @@ function applyRecoveryPage(
 								)
 							: undefined;
 					if (redaction === null) continue;
-					if (!redaction && local && !shouldApply(table, id, row, local, columns, source)) continue;
+					if (
+						!redaction &&
+						local &&
+						creation === 0 &&
+						!shouldApply(table, id, row, local, columns, source)
+					)
+						continue;
 					if (table === "threads") redaction = withoutOutdatedSummary(db, row) ?? undefined;
 					if (redaction) {
 						const replacement = redaction;

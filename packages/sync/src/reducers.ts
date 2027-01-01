@@ -35,6 +35,36 @@ const TASK_KEY_COLUMNS = [
 ] as const;
 
 /**
+ * The column that records when a row was created (#1096). Every host seeds the heartbeat
+ * and consolidation tasks and its allowlist users under the same ids, so a host that has
+ * not synced yet creates its own copy of a row the cluster already has. Copies with
+ * different creation stamps keep the earlier one whatever their modified_at, so a joining
+ * host cannot replace the cluster's row and its history. Copies of one creation merge by
+ * modified_at as before.
+ */
+const CREATION_COLUMN: Partial<Record<string, string>> = {
+	tasks: "created_at",
+	users: "first_seen_at",
+};
+
+/**
+ * Negative when `incoming` was created first, positive when `stored` was, otherwise 0.
+ * A missing or empty stamp never outranks a real one: the pair then merges by modified_at.
+ */
+export function compareCreation(
+	table: string,
+	stored: Record<string, unknown>,
+	incoming: Record<string, unknown>,
+): number {
+	const column = CREATION_COLUMN[table];
+	if (!column) return 0;
+	const s = stored[column];
+	const i = incoming[column];
+	if (typeof s !== "string" || typeof i !== "string" || s === "" || i === "" || s === i) return 0;
+	return i < s ? -1 : 1;
+}
+
+/**
  * A `tasks` copy from a release that does not write the ordering keys carries none of
  * them. When it wins, the stored keys no longer describe the row, and hosts would keep
  * different hashes at the same modified_at. Such a copy clears them instead (#1112).
@@ -247,7 +277,12 @@ export function applyLWWReducer(
 	db: Database,
 	event: ChangeLogEntry,
 	options?: ReducerOptions,
-): { applied: boolean; previousRow?: Record<string, unknown> } {
+): {
+	applied: boolean;
+	previousRow?: Record<string, unknown>;
+	/** The stored row, created before the incoming copy; the caller sends it back as this host's write. */
+	resend?: Record<string, unknown>;
+} {
 	const rowData = parseReducerRowData(event);
 	if (!rowData) return { applied: false };
 
@@ -314,8 +349,12 @@ export function applyLWWReducer(
 		}
 	}
 
-	// Row exists - apply LWW: only update if incoming modified_at > existing modified_at
-	if (rowData.modified_at !== undefined && rowData.modified_at !== null) {
+	// A later creation of the same id never replaces this one (#1096); an earlier one
+	// replaces it whatever its modified_at. Otherwise apply LWW: only update if incoming
+	// modified_at > existing modified_at.
+	const creation = compareCreation(event.table_name, existing, rowData);
+	if (creation > 0) return { applied: false, resend: existing };
+	if (creation === 0 && rowData.modified_at !== undefined && rowData.modified_at !== null) {
 		const existingModifiedAt = existing.modified_at;
 
 		// Only proceed if incoming is newer
@@ -483,6 +522,8 @@ export function applyEvent(
 	previousRow?: Record<string, unknown>;
 	/** The row stored instead of the incoming one; the caller must send it as this host's own write. */
 	mergedRow?: Record<string, unknown>;
+	/** A stored row that wins by creation; the caller must send it as this host's own write. */
+	resend?: Record<string, unknown>;
 } {
 	if (hasPermanentRedaction(event.table_name)) {
 		const rowData = parseReducerRowData(event);
@@ -576,6 +617,7 @@ export function replayEvents(
 	const appliedInfos: AppliedEventInfo[] = [];
 	const diagnosticSamples = new Set<string>();
 	const changelogHlcs: Array<{ hlc: string; tableName: SyncedTableName; siteId: string }> = [];
+	const resent = new Set<string>();
 
 	// One transaction per batch. Each event also gets a savepoint, so a uniqueness
 	// conflict undoes that event alone; any other error undoes the whole batch.
@@ -631,6 +673,25 @@ export function replayEvents(
 							previousRowData: result.previousRow,
 						});
 					}
+				}
+				// The sender holds a later creation of this row: send ours once per batch.
+				const resendKey = `${event.table_name}:${rowId}`;
+				if (result.resend && !resent.has(resendKey)) {
+					resent.add(resendKey);
+					const ownSite = getSiteId(db);
+					const hlc = createChangeLogEntry(
+						db,
+						event.table_name,
+						event.row_id,
+						ownSite,
+						result.resend,
+						event.hlc,
+					);
+					changelogHlcs.push({
+						hlc,
+						tableName: event.table_name as SyncedTableName,
+						siteId: ownSite,
+					});
 				}
 				db.exec("RELEASE replay_event");
 			} catch (error) {
@@ -867,16 +928,18 @@ export function applySnapshotRowsWithCounts(
 		return failAll();
 	}
 	const sqlByColumns = new Map<string, string>();
-	const upsertSql = (columns: string[]): string => {
-		const key = columns.join(",");
+	const upsertSql = (columns: string[], force = false): string => {
+		const key = `${force ? "force:" : ""}${columns.join(",")}`;
 		const cached = sqlByColumns.get(key);
 		if (cached !== undefined) return cached;
 		const updateColumns = columns.filter((col) => col !== pkColumn);
-		const lwwWhere = isCredentialGeneration
-			? ` WHERE (excluded.generation, excluded.modified_at, excluded.updated_by) > (${tableName}.generation, ${tableName}.modified_at, ${tableName}.updated_by)`
-			: columns.includes("modified_at")
-				? ` WHERE ${tableName}.modified_at IS NULL OR excluded.modified_at >= ${tableName}.modified_at`
-				: "";
+		const lwwWhere = force
+			? ""
+			: isCredentialGeneration
+				? ` WHERE (excluded.generation, excluded.modified_at, excluded.updated_by) > (${tableName}.generation, ${tableName}.modified_at, ${tableName}.updated_by)`
+				: columns.includes("modified_at")
+					? ` WHERE ${tableName}.modified_at IS NULL OR excluded.modified_at >= ${tableName}.modified_at`
+					: "";
 		const conflictClause =
 			updateColumns.length > 0
 				? `ON CONFLICT(${pkColumn}) DO UPDATE SET ${updateColumns
@@ -911,8 +974,24 @@ export function applySnapshotRowsWithCounts(
 	const logOwn = (id: string, row: Record<string, unknown>) =>
 		own.push({ hlc: createChangeLogEntry(db, tableName, id, getSiteId(db), row), tableName });
 	const plainPks = new Set<string>();
-	const applyRow = (row: Record<string, unknown>, upsert: () => number): boolean => {
+	const creationColumn = CREATION_COLUMN[tableName];
+	const applyRow = (row: Record<string, unknown>, upsert: (force: boolean) => number): boolean => {
 		const id = String(row[pkColumn]);
+		// #1096: the earlier creation of a row wins whatever its modified_at. When ours is
+		// earlier, the peer keeps its copy until it gets ours, so log ours for sending.
+		let force = false;
+		if (creationColumn) {
+			const stored = db.query(`SELECT * FROM ${tableName} WHERE ${pkColumn} = ?`).get(id) as Record<
+				string,
+				unknown
+			> | null;
+			const creation = stored ? compareCreation(tableName, stored, row) : 0;
+			if (stored && creation > 0) {
+				logOwn(id, stored);
+				return false;
+			}
+			force = creation < 0;
+		}
 		const merged = applyRedactionMerge(db, tableName, row);
 		if (merged && !merged.row) {
 			// Backfill always pulls a copy without a version and never pushes ours,
@@ -922,7 +1001,7 @@ export function applySnapshotRowsWithCounts(
 			return false;
 		}
 		if (merged?.row) logOwn(id, merged.row);
-		else if (upsert() === 0) return false;
+		else if (upsert(force) === 0) return false;
 		let rewritten = merged?.row !== undefined;
 		if (tableName === "threads") {
 			const cleared = replaceOutdatedSummary(db, id, row);
@@ -953,16 +1032,18 @@ export function applySnapshotRowsWithCounts(
 		const provenanceStmt = recordProvenance ? db.prepare(provenanceSql) : null;
 		for (const row of knownRows) {
 			const columns = Object.keys(row);
-			const sql = upsertSql(columns);
-			let stmt = statements.get(sql);
-			if (!stmt) {
-				stmt = db.prepare(sql);
-				statements.set(sql, stmt);
-			}
-			const prepared = stmt;
+			const prepare = (force: boolean) => {
+				const sql = upsertSql(columns, force);
+				let stmt = statements.get(sql);
+				if (!stmt) {
+					stmt = db.prepare(sql);
+					statements.set(sql, stmt);
+				}
+				return stmt;
+			};
 			// Count only rows the upsert actually wrote: an LWW-skipped conflict
 			// reports zero changes and must not inflate `applied`.
-			if (applyRow(row, () => prepared.run(...coerceRowValues(columns, row)).changes)) {
+			if (applyRow(row, (force) => prepare(force).run(...coerceRowValues(columns, row)).changes)) {
 				counts.applied++;
 				provenanceStmt?.run(...provenanceParams(row));
 			} else {
@@ -991,7 +1072,7 @@ export function applySnapshotRowsWithCounts(
 					const columns = Object.keys(row);
 					const changed = applyRow(
 						row,
-						() => db.run(upsertSql(columns), coerceRowValues(columns, row)).changes,
+						(force) => db.run(upsertSql(columns, force), coerceRowValues(columns, row)).changes,
 					);
 					if (changed && recordProvenance) db.run(provenanceSql, provenanceParams(row));
 					return changed;
