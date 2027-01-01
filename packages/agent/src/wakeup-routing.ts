@@ -9,6 +9,7 @@ import {
 	findHostRoutingRowById,
 	findLatestTurnHostForThread,
 	findRunningExternalMessageTurnHost,
+	findRunningTaskClaimForThread,
 	isHostReachable,
 	listClientSessionSiteIdsByThreadId,
 	listUndeliveredPeerDurableWorkByKind,
@@ -46,15 +47,18 @@ import type { TopologyRole } from "./topology";
  *      send record (`external_wake_sends`, host-local and unsynced: `sending`,
  *      `accepted` or `uncertain`), not the synced `turns` row, which the route host
  *      writes only once its turn has started and which may not have replicated yet.
- *   1. live session on a REMOTE host → relay the wakeup there.
- *   2. a session on THIS host → enqueue locally.
- *   3. the thread's loop host — the site that recorded its latest turn — is
+ *   1. a task of the thread is running, claimed by a live REMOTE host → relay the
+ *      wakeup there (#1094): a scheduled run's loop is on its claim host even while
+ *      the thread's client session is on another host. Claimed here → enqueue locally.
+ *   2. live session on a REMOTE host → relay the wakeup there.
+ *   3. a session on THIS host → enqueue locally.
+ *   4. the thread's loop host — the site that recorded its latest turn — is
  *      a live REMOTE host → relay the wakeup there (#818). Web and platform
  *      threads have no client session, so without this step a notify run on
  *      another host enqueued locally and that host's dispatcher started a
  *      second loop beside the live one. A loop records every turn under its
  *      own site id, including turns whose inference relayed elsewhere.
- *   4. otherwise → enqueue locally + emit notify:enqueued.
+ *   5. otherwise → enqueue locally + emit notify:enqueued.
  *
  * On the receiving host the enqueue makes `hasPending` true, so a live loop
  * yields at its next tool boundary and the re-batched run injects the
@@ -245,6 +249,16 @@ function resolveWakeupHost(
 	if (routeSite && routeSite !== localSiteId) {
 		const routeHost = liveHost(db, routeSite, CLIENT_SESSION_HOST_STALE_MS);
 		if (routeHost) return routeHost;
+	}
+	// #1094: a scheduled run of the thread is live on the host that claimed its task. Its
+	// loop runs there whatever host holds the client session, so a session host that
+	// enqueued the wakeup would start a second loop beside it. A claim host that is not
+	// live falls through to the rules below, so the thread still resumes without it.
+	const runClaim = findRunningTaskClaimForThread(db, threadId);
+	if (runClaim) {
+		if (runClaim.claimed_by === localSiteId) return null;
+		const runHost = liveHost(db, runClaim.claimed_by, CLIENT_SESSION_HOST_STALE_MS);
+		if (runHost) return runHost;
 	}
 	const sessionHost = resolveClientSessionHost(db, threadId, localSiteId);
 	if (sessionHost) return sessionHost;

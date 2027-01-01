@@ -284,6 +284,81 @@ describe("routeNotificationWakeup to the thread's loop host", () => {
 });
 
 /**
+ * #1094: a scheduled run's loop lives on the host that claimed its task, while the
+ * thread's client session can be on another host. A notify routed to the session host
+ * started a second loop there beside the running one.
+ */
+describe("routeNotificationWakeup to a running task's claim host (#1094)", () => {
+	let db: Database;
+	let eventBus: TypedEventEmitter;
+	const localSite = "local-site";
+	const threadId = "thread-1094";
+	const payload = { type: "proactive", content: "hello", source_thread: null };
+
+	function runningTask(claimedBy: string, status = "running") {
+		const now = new Date().toISOString();
+		db.prepare(
+			`INSERT INTO tasks (id, type, status, trigger_spec, thread_id, claimed_by, heartbeat_at,
+			  created_at, modified_at, deleted, allow_fallback)
+			 VALUES (?, 'deferred', ?, '{}', ?, ?, ?, ?, ?, 0, 0)`,
+		).run(randomUUID(), status, threadId, claimedBy, now, now, now);
+	}
+
+	beforeEach(() => {
+		db = new Database(":memory:");
+		applySchema(db);
+		applyMetricsSchema(db);
+		eventBus = new TypedEventEmitter();
+		insertHost(db, "session-site", "session-host", new Date().toISOString());
+		insertSession(db, threadId, "session-site");
+	});
+
+	afterEach(() => {
+		db.close();
+	});
+
+	it("relays to the live host running the task, not the session host", () => {
+		insertHost(db, "run-site", "run-host", new Date().toISOString());
+		runningTask("run-site");
+
+		const result = routeNotificationWakeup(db, eventBus, localSite, threadId, payload);
+
+		expect(result).toMatchObject({ delivery: "relayed", targetSiteId: "run-site" });
+		expect(getOutboxRows(db).map((r) => r.target_site_id)).toEqual(["run-site"]);
+	});
+
+	it("enqueues locally when this host runs the task, although the session is remote", () => {
+		runningTask(localSite);
+
+		expect(routeNotificationWakeup(db, eventBus, localSite, threadId, payload).delivery).toBe(
+			"local",
+		);
+		expect(getDispatchRows(db, threadId)).toHaveLength(1);
+		expect(getOutboxRows(db)).toHaveLength(0);
+	});
+
+	it("falls back to the session host when the task's host is gone", () => {
+		insertHost(db, "run-site", "run-host", new Date(Date.now() - 60 * 60_000).toISOString());
+		runningTask("run-site");
+
+		expect(routeNotificationWakeup(db, eventBus, localSite, threadId, payload)).toMatchObject({
+			delivery: "relayed",
+			targetSiteId: "session-site",
+		});
+	});
+
+	it("ignores a task that is no longer running", () => {
+		insertHost(db, "run-site", "run-host", new Date().toISOString());
+		runningTask("run-site", "completed");
+
+		expect(routeNotificationWakeup(db, eventBus, localSite, threadId, payload)).toMatchObject({
+			delivery: "relayed",
+			targetSiteId: "session-site",
+		});
+	});
+});
+
+/**
  * Step 9 (R-ET74): a wakeup for a thread whose external message turn may be running on
  * its route host goes there first, before every other rule. Without such a record every
  * rule gives today's answer.

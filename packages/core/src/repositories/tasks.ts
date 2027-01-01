@@ -308,6 +308,30 @@ export function findRunningTaskIdForThread(db: Database, threadId: string): { id
 	);
 }
 
+/**
+ * The host holding the running task of `threadId`, with the task's last heartbeat (#1094).
+ * Null when no task of the thread is running or none names its claiming host.
+ */
+export function findRunningTaskClaimForThread(
+	db: Database,
+	threadId: string,
+): { claimed_by: string; heartbeat_at: string | null } | null {
+	const row = getOne(
+		db,
+		queryBuilder
+			.selectFrom("tasks")
+			.select(["claimed_by", "heartbeat_at"])
+			.where("thread_id", "=", threadId)
+			.where("status", "=", "running")
+			.where("deleted", "=", 0)
+			.where("claimed_by", "is not", null)
+			.orderBy("heartbeat_at", "desc")
+			.limit(1),
+	);
+	if (!row?.claimed_by) return null;
+	return { claimed_by: row.claimed_by, heartbeat_at: row.heartbeat_at ?? null };
+}
+
 /** Most recently created task's type/no_history/system_prompt_addition for `threadId` — used to inherit those settings for a follow-up wakeup on the same thread. */
 export function findLatestTaskSettingsForThread(
 	db: Database,

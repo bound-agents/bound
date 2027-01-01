@@ -9,6 +9,7 @@ import {
 	findActiveTaskById,
 	findActiveTaskPayloadById,
 	findLatestTaskSettingsForThread,
+	findRunningTaskClaimForThread,
 	findRunningTaskIdForThread,
 	findTaskById,
 	findTaskClaimById,
@@ -305,6 +306,44 @@ describe("repositories/tasks", () => {
 			seed(db, { id: "td", status: "running", thread_id: "T2" });
 			softDelete(db, "tasks", "td", SITE_ID);
 			expect(findRunningTaskIdForThread(db, "T2")).toBeNull();
+		});
+	});
+
+	describe("findRunningTaskClaimForThread (#1094)", () => {
+		it("returns the running task's claim with the newest heartbeat", () => {
+			seed(db, {
+				id: "t-old",
+				status: "running",
+				thread_id: "TC",
+				claimed_by: "site-a",
+				heartbeat_at: "2026-01-01T00:01:00.000Z",
+			});
+			seed(db, {
+				id: "t-new",
+				status: "running",
+				thread_id: "TC",
+				claimed_by: "site-b",
+				heartbeat_at: "2026-01-01T00:02:00.000Z",
+			});
+			seed(db, {
+				id: "t-nohb",
+				status: "running",
+				thread_id: "TC",
+				claimed_by: "site-c",
+				heartbeat_at: null,
+			});
+			expect(findRunningTaskClaimForThread(db, "TC")).toEqual({
+				claimed_by: "site-b",
+				heartbeat_at: "2026-01-01T00:02:00.000Z",
+			});
+		});
+
+		it("ignores non-running, deleted, and unclaimed rows", () => {
+			seed(db, { id: "tp", status: "pending", thread_id: "TC2", claimed_by: "site-a" });
+			seed(db, { id: "tn", status: "running", thread_id: "TC2", claimed_by: null });
+			seed(db, { id: "td", status: "running", thread_id: "TC2", claimed_by: "site-b" });
+			softDelete(db, "tasks", "td", SITE_ID);
+			expect(findRunningTaskClaimForThread(db, "TC2")).toBeNull();
 		});
 	});
 
