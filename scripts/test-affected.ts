@@ -30,6 +30,20 @@
  * tests. A global-file change skips the narrowing entirely: when bunfig or the
  * lockfile moves, every test is in scope regardless of what imports what.
  *
+ * Source-scanning tests. Some tests read package sources from disk
+ * (readFileSync, Bun.file, Bun.Glob, readdir) instead of importing them, e.g.
+ * the guard that no repository module issues a raw db.query. `--changed` only
+ * follows imports, so it never selects them and a violating commit passed the
+ * gate (89e1cb85). Such a test carries a marker comment:
+ *
+ *   // @scans-sources                      scans its own package
+ *   // @scans-sources packages/cli ...     also scans the named packages
+ *   // @scans-sources *                    scans every package
+ *
+ * The selector finds marked tests with `git grep` and, on the narrowed path,
+ * runs every one whose scanned packages intersect the affected set in one
+ * extra serial `bun test` without `--changed`. The full path already runs them.
+ *
  * Run:           bun run scripts/test-affected.ts
  * Inspect only:  bun run scripts/test-affected.ts --dry-run
  * Wired into:    .githooks/pre-commit
@@ -188,6 +202,8 @@ export interface TestInvocation {
 export interface TestExecutionPlanOptions {
 	isFull: boolean;
 	platform?: NodeJS.Platform;
+	/** Marked source-scanning test files to run without `--changed` (narrowed path only). */
+	sourceScanTests?: string[];
 }
 
 /**
@@ -216,10 +232,12 @@ export function isParallelSafeDir(dir: string, platform: NodeJS.Platform): boole
  *
  * - Narrowed path (`!isFull`): at most two invocations, both narrowed by
  *   `--changed=HEAD` — one over the parallel-safe dirs with
- *   `--parallel=2`, one over the serial dirs.
+ *   `--parallel=2`, one over the serial dirs — plus, when any are given, one
+ *   serial run of the source-scanning test files without `--changed`.
  * - Full path (a global file changed): one invocation per dir, so per-dir
  *   failures stay attributable, each with the platform timeout and
- *   `--parallel=2` where the dir is parallel-safe.
+ *   `--parallel=2` where the dir is parallel-safe. Source-scanning tests are
+ *   inside those dirs and need nothing extra.
  */
 export function buildTestExecutionPlan(
 	testableDirs: string[],
@@ -279,7 +297,80 @@ export function buildTestExecutionPlan(
 			],
 		});
 	}
+	const scans = options.sourceScanTests ?? [];
+	if (scans.length > 0) {
+		// Serial: the files can live in packages/agent, which macOS and Windows
+		// never run in parallel workers.
+		plan.push({
+			dirs: scans,
+			args: [...base, ...scans.map(toTestPathArg), timeout, ...gateIgnoreArgs()],
+		});
+	}
 	return plan;
+}
+
+export interface SourceScanTest {
+	/** Repo-relative test file path. */
+	file: string;
+	/** Package dirs whose sources the test reads, or "all". */
+	scans: string[] | "all";
+}
+
+const SOURCE_SCAN_MARKER = "@scans-sources";
+
+/**
+ * Parses a test file's `@scans-sources` marker. A bare marker scans the test's
+ * own package; packages named after it are added; `*` means every package.
+ */
+export function parseSourceScanMarker(file: string, source: string): SourceScanTest | null {
+	const m = source.match(/@scans-sources([^\n]*)/);
+	if (!m) return null;
+	const tokens = (m[1] ?? "")
+		.replace(/\*\/\s*$/, "")
+		.split(/\s+/)
+		.filter((t) => t.length > 0);
+	if (tokens.includes("*")) return { file, scans: "all" };
+	const own = packageDirForFile(file);
+	const scans = [...new Set([...(own ? [own] : []), ...tokens])];
+	return { file, scans };
+}
+
+/** Every marked test file under packages/*\/src, tracked or untracked. */
+export function findSourceScanTests(root: string): SourceScanTest[] {
+	const proc = Bun.spawnSync(
+		[
+			"git",
+			"grep",
+			"-l",
+			"--untracked",
+			"-F",
+			"-e",
+			SOURCE_SCAN_MARKER,
+			"--",
+			"packages/*/src/**/*.test.ts",
+			"packages/*/src/**/*.test.tsx",
+		],
+		{ cwd: root },
+	);
+	// git grep exits 1 when nothing matches.
+	if (proc.exitCode !== 0 && proc.exitCode !== 1) {
+		throw new Error(`git grep failed: ${proc.stderr.toString()}`);
+	}
+	const out: SourceScanTest[] = [];
+	for (const file of proc.stdout.toString().split("\n")) {
+		if (file.length === 0) continue;
+		const parsed = parseSourceScanMarker(file, readFileSync(resolve(root, file), "utf8"));
+		if (parsed) out.push(parsed);
+	}
+	return out.sort((a, b) => a.file.localeCompare(b.file));
+}
+
+/** Files of the source-scanning tests that scan at least one affected package. */
+export function selectSourceScanTests(tests: SourceScanTest[], affected: Set<string>): string[] {
+	if (affected.size === 0) return [];
+	return tests
+		.filter((t) => t.scans === "all" || t.scans.some((dir) => affected.has(dir)))
+		.map((t) => t.file);
 }
 
 /**
@@ -403,6 +494,7 @@ export function run(): void {
 
 	const pkgCount = affected.size;
 	const isFull = pkgCount === graph.deps.size;
+	const sourceScanTests = isFull ? [] : selectSourceScanTests(findSourceScanTests(root), affected);
 	const skipped = dirs.filter((d) => !testableDirs.includes(d));
 	console.log(
 		`test-affected: ${testableDirs.length} test dir(s)${
@@ -413,6 +505,12 @@ export function run(): void {
 	if (skipped.length > 0) {
 		console.log(`test-affected: ${skipped.length} dir(s) skipped (no test files):`);
 		for (const dir of skipped) console.log(`  - ${dir}`);
+	}
+	if (sourceScanTests.length > 0) {
+		console.log(
+			`test-affected: ${sourceScanTests.length} source-scanning test(s), run without --changed:`,
+		);
+		for (const file of sourceScanTests) console.log(`  - ${file}`);
 	}
 
 	if (dryRun) {
@@ -434,11 +532,15 @@ export function run(): void {
 	// gate itself; partial staging errs toward running MORE tests. "No test
 	// files are affected" exits 0.
 	//
+	// Source-scanning tests (marked `@scans-sources`) read sources from disk,
+	// so `--changed` cannot reach them; the narrowed path runs the ones that
+	// scan an affected package in one more serial invocation.
+	//
 	// Both paths take CI's per-test timeout and its `--parallel` rule
 	// (buildTestExecutionPlan), capped at 2 workers.
 	const env = sanitizedTestEnv();
 	let lastExit = 0;
-	for (const invocation of buildTestExecutionPlan(testableDirs, { isFull })) {
+	for (const invocation of buildTestExecutionPlan(testableDirs, { isFull, sourceScanTests })) {
 		const proc = Bun.spawnSync(invocation.args, {
 			cwd: root,
 			env,

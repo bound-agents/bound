@@ -7,6 +7,7 @@ import {
 	buildTestExecutionPlan,
 	buildWorkspaceGraph,
 	determineAffectedPackages,
+	findSourceScanTests,
 	gateIgnoreArgs,
 	gateTimeoutArg,
 	hasTestFiles,
@@ -14,8 +15,10 @@ import {
 	isNonCodePackageFile,
 	isParallelSafeDir,
 	packageDirForFile,
+	parseSourceScanMarker,
 	pkgDirFromGlobMatch,
 	sanitizedTestEnv,
+	selectSourceScanTests,
 	shouldRunScriptsTests,
 	toTestPathArg,
 	type WorkspaceGraph,
@@ -496,5 +499,119 @@ describe("test-affected: buildTestExecutionPlan", () => {
 				expect(p.args).toContain("--timeout=30000");
 			}
 		});
+	});
+
+	describe("source-scanning tests", () => {
+		const scans = ["packages/core/src/a.test.ts", "packages/agent/src/b.test.ts"];
+
+		it("narrowed path: appends one serial run of the scanners, never --changed", () => {
+			const plan = buildTestExecutionPlan(["packages/web"], {
+				isFull: false,
+				platform: "linux",
+				sourceScanTests: scans,
+			});
+			expect(plan).toHaveLength(2);
+			expect(plan[1]).toEqual({
+				dirs: scans,
+				args: [
+					"bun",
+					"--no-orphans",
+					"test",
+					"./packages/core/src/a.test.ts",
+					"./packages/agent/src/b.test.ts",
+					"--timeout=15000",
+					...ignore,
+				],
+			});
+		});
+
+		it("narrowed path: runs the scanners even when no dir is selected", () => {
+			const plan = buildTestExecutionPlan([], {
+				isFull: false,
+				platform: "win32",
+				sourceScanTests: scans,
+			});
+			expect(plan).toHaveLength(1);
+			expect(plan[0].args).toContain("--timeout=30000");
+			expect(plan[0].args).not.toContain("--changed=HEAD");
+		});
+
+		it("full path: adds nothing, every test already runs", () => {
+			const full = ["packages/agent", "packages/core"];
+			expect(
+				buildTestExecutionPlan(full, { isFull: true, platform: "linux", sourceScanTests: scans }),
+			).toEqual(buildTestExecutionPlan(full, { isFull: true, platform: "linux" }));
+		});
+	});
+});
+
+describe("test-affected: source-scanning tests", () => {
+	it("parses a bare marker as scanning the test's own package", () => {
+		expect(
+			parseSourceScanMarker("packages/core/src/x.test.ts", "// @scans-sources\nimport x;"),
+		).toEqual({ file: "packages/core/src/x.test.ts", scans: ["packages/core"] });
+	});
+
+	it("adds the packages named after the marker to the test's own package", () => {
+		expect(
+			parseSourceScanMarker(
+				"packages/agent/src/x.test.ts",
+				"/** @scans-sources packages/cli packages/web */",
+			),
+		).toEqual({
+			file: "packages/agent/src/x.test.ts",
+			scans: ["packages/agent", "packages/cli", "packages/web"],
+		});
+	});
+
+	it("parses * as scanning every package", () => {
+		expect(parseSourceScanMarker("packages/core/src/x.test.ts", "// @scans-sources *")).toEqual({
+			file: "packages/core/src/x.test.ts",
+			scans: "all",
+		});
+	});
+
+	it("returns null without a marker", () => {
+		expect(parseSourceScanMarker("packages/core/src/x.test.ts", "readFileSync(f)")).toBeNull();
+	});
+
+	it("selects a scanner when any package it scans is affected", () => {
+		const tests = [
+			{ file: "packages/core/src/a.test.ts", scans: ["packages/core"] },
+			{ file: "packages/agent/src/b.test.ts", scans: ["packages/agent", "packages/cli"] },
+			{ file: "packages/core/src/c.test.ts", scans: "all" as const },
+		];
+		expect(selectSourceScanTests(tests, new Set(["packages/cli"]))).toEqual([
+			"packages/agent/src/b.test.ts",
+			"packages/core/src/c.test.ts",
+		]);
+		expect(selectSourceScanTests(tests, new Set())).toEqual([]);
+	});
+
+	it("finds the marked tests in the real repo, including the repository raw-read guard", () => {
+		const root = resolve(import.meta.dir, "..", "..");
+		const files = findSourceScanTests(root).map((t) => t.file);
+		// Each of these reads package sources from disk instead of importing
+		// them, so `--changed` can never select it. Dropping the marker from any
+		// of them reopens the gap that let 89e1cb85 pass the gate.
+		for (const file of [
+			"packages/agent/src/__tests__/bound-reference-drift.test.ts",
+			"packages/agent/src/__tests__/bundled-skills-sync.test.ts",
+			"packages/agent/src/tools/__tests__/yard-recipe.test.ts",
+			"packages/client/src/__tests__/browser-bundle.test.ts",
+			"packages/core/src/__tests__/config-keys.test.ts",
+			"packages/core/src/__tests__/insert-message.test.ts",
+			"packages/core/src/repositories/__tests__/query-builder-coverage.test.ts",
+			"packages/less/src/tui/theme-literals.test.ts",
+			"packages/shared/src/__tests__/build-info.test.ts",
+			"packages/web/src/client/__tests__/lib/ws-event-parity.test.ts",
+		]) {
+			expect(files).toContain(file);
+		}
+		const known = new Set(buildWorkspaceGraph(root).deps.keys());
+		for (const test of findSourceScanTests(root)) {
+			if (test.scans === "all") continue;
+			for (const dir of test.scans) expect(known.has(dir)).toBe(true);
+		}
 	});
 });

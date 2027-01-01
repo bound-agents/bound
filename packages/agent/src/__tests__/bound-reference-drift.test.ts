@@ -1,3 +1,4 @@
+// @scans-sources packages/cli
 /**
  * Drift guard for the bound-reference and skill-authoring bundled skills (#537).
  *

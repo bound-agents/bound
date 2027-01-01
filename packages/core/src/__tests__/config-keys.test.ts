@@ -1,3 +1,4 @@
+// @scans-sources *
 /**
  * Config key consistency test.
  *

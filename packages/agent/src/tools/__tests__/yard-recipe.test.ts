@@ -1,3 +1,4 @@
+// @scans-sources
 /**
  * #976: the scatter-gather recipe agents copy out of yard-recipes must account
  * for every package and never pass one whose review did not pass. The program is

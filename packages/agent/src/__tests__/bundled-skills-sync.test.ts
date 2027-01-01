@@ -1,3 +1,4 @@
+// @scans-sources
 /**
  * CI sync-guard: the committed bundled-skills.generated.ts must match what the
  * codegen produces from the source markdown. If this fails, run:

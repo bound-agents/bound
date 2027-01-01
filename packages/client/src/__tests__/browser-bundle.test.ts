@@ -1,3 +1,4 @@
+// @scans-sources packages/shared packages/llm
 import { describe, expect, it } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";

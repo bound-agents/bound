@@ -58,6 +58,13 @@ or `git commit` to reuse Bun's per-package typecheck cache locally. The pre-comm
 hook still runs lint, static invariant checks, and affected tests. Without the
 opt-in, and always in CI, typechecking runs in full.
 
+The affected-test step narrows each package's tests with `bun test --changed`,
+which follows imports only. A test that reads package sources from disk instead
+of importing them (a grep-style invariant such as the repository raw-read guard)
+must start with a `// @scans-sources` comment so the gate runs it whenever its
+package is affected. Append package dirs (`// @scans-sources packages/cli`) when
+it also reads other packages, or `*` when it reads all of them.
+
 ## Repo Layout
 
 13 workspace packages (12 runtime packages plus `docs`). Full dependency graph and request/sync flows live in [docs/design/architecture.md](docs/design/architecture.md).

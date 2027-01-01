@@ -1,3 +1,4 @@
+// @scans-sources
 import { describe, expect, it } from "bun:test";
 import { Glob } from "bun";
 
