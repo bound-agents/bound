@@ -13,7 +13,7 @@ import {
 	noteExternalTurnInterrupted,
 } from "../external-wake-turns";
 import type { TurnRecord } from "../metrics-schema";
-import { getOne, queryBuilder } from "../query-builder";
+import { getAll, getOne, queryBuilder } from "../query-builder";
 
 /**
  * The turn record of an external turn (2026-12-29-antigravity-external-turns.md
@@ -263,13 +263,10 @@ export function endExternalTurn(
 function readTurnState(
 	db: Database,
 	turnId: string,
-): { status: string | null; host_origin: string } | null {
-	return (
-		db
-			.query<{ status: string | null; host_origin: string }, [string]>(
-				"SELECT status, host_origin FROM turns WHERE id = ?",
-			)
-			.get(turnId) ?? null
+): { status: string | null; host_origin: string | null } | null {
+	return getOne(
+		db,
+		queryBuilder.selectFrom("turns").select(["status", "host_origin"]).where("id", "=", turnId),
 	);
 }
 
@@ -353,15 +350,19 @@ export function recoverOpenExternalTurns(
 					answered++;
 				}
 			}
-			const orphans = db
-				.query<{ id: string; thread_id: string }, [string]>(
-					"SELECT id, thread_id FROM turns WHERE status = 'open' AND host_origin = ? AND deleted = 0",
-				)
-				.all(siteId);
+			const orphans = getAll(
+				db,
+				queryBuilder
+					.selectFrom("turns")
+					.select(["id", "thread_id"])
+					.where("status", "=", "open")
+					.where("host_origin", "=", siteId)
+					.where("deleted", "=", 0),
+			);
 			for (const turn of orphans) {
 				if (!updateRowIf(db, "turns", turn.id, { status: "open" }, { status: "aborted" }, siteId))
 					continue;
-				noteExternalTurnInterrupted(db, turn.thread_id, turn.id, siteId, now);
+				if (turn.thread_id) noteExternalTurnInterrupted(db, turn.thread_id, turn.id, siteId, now);
 				aborted++;
 			}
 			return { aborted, answered };

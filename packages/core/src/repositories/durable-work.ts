@@ -153,11 +153,15 @@ export function listPendingExternalWakeAnswers(
  * local ledger; an empty ledger returns at once.
  */
 export function listUnansweredMessageWakes(db: Database): Array<{ wake_id: string }> {
-	return db
-		.query<{ wake_id: string }, []>(
-			"SELECT wake_id FROM external_wake_sends WHERE turn_kind = 'message' AND state IN ('sending', 'accepted', 'uncertain') ORDER BY created_at",
-		)
-		.all();
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("external_wake_sends")
+			.select("wake_id")
+			.where("turn_kind", "=", "message")
+			.where("state", "in", ["sending", "accepted", "uncertain"])
+			.orderBy("created_at"),
+	);
 }
 
 /** All pending durable response rows targeted at self for `streamId`, oldest first. */
