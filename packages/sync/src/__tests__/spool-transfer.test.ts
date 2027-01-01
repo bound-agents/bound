@@ -1279,6 +1279,120 @@ describe("spool transfer (4D-B)", () => {
 		});
 	});
 
+	describe("(l0) hub per-stream arrival and forward logging (#1097)", () => {
+		let spoke: Node;
+		let hub: Node;
+		let caller: Node;
+
+		beforeEach(() => {
+			spoke = createNode("mac");
+			hub = createNode("hub", true);
+			caller = createNode("msi");
+		});
+		afterEach(() => {
+			spoke.stop();
+			hub.stop();
+			caller.stop();
+		});
+
+		function infoLogs(node: Node, message: string): LogRecord[] {
+			return node.logs.filter((l) => l.level === "info" && l.message === message);
+		}
+
+		function streamEntry(id: string, kind: string): SpoolTransferPayload["entries"][number] {
+			return {
+				id,
+				target_site_id: "msi",
+				source_site: "mac",
+				kind,
+				payload: { id },
+				idempotency_key: `key-${id}`,
+				ref_id: null,
+				stream_id: "stream-1097",
+				expires_at: new Date(Date.now() + 60_000).toISOString(),
+				received_at: null,
+				token: `tok-${id}`,
+			};
+		}
+
+		it("logs the first chunk and stream_end once each on arrival and on forward, with streamId", () => {
+			setPeerCapability(hub.db, "msi", true);
+			connect(hub, "mac");
+			connect(hub, "msi");
+
+			act(hub, () =>
+				hub.transport.handleSpoolTransfer("mac", {
+					entries: [streamEntry("chunk-0", "stream_chunk"), streamEntry("chunk-1", "stream_chunk")],
+				}),
+			);
+			act(hub, () =>
+				hub.transport.handleSpoolTransfer("mac", {
+					entries: [streamEntry("chunk-2", "stream_chunk"), streamEntry("end", "stream_end")],
+				}),
+			);
+
+			const received = infoLogs(hub, "WsTransport stream row received");
+			expect(received.map((l) => l.context)).toEqual([
+				{
+					sourceSiteId: "mac",
+					targetSiteId: "msi",
+					streamId: "stream-1097",
+					id: "chunk-0",
+					kind: "stream_chunk",
+				},
+				{
+					sourceSiteId: "mac",
+					targetSiteId: "msi",
+					streamId: "stream-1097",
+					id: "end",
+					kind: "stream_end",
+				},
+			]);
+
+			const forwarded = infoLogs(hub, "WsTransport stream row forwarded");
+			expect(forwarded).toHaveLength(2);
+			expect(forwarded[0].context).toMatchObject({
+				peerSiteId: "msi",
+				streamId: "stream-1097",
+				id: "chunk-0",
+				kind: "stream_chunk",
+			});
+			expect(forwarded[1].context).toMatchObject({
+				peerSiteId: "msi",
+				streamId: "stream-1097",
+				id: "end",
+				kind: "stream_end",
+			});
+			for (const line of forwarded) {
+				expect(typeof line.context?.heldMs).toBe("number");
+				expect(line.context?.heldMs as number).toBeGreaterThanOrEqual(0);
+			}
+		});
+
+		it("logs arrival but no forward while the caller's socket refuses sends", () => {
+			setPeerCapability(hub.db, "msi", true);
+			connect(hub, "mac");
+			connectRefusing(hub, "msi");
+
+			act(hub, () =>
+				hub.transport.handleSpoolTransfer("mac", { entries: [streamEntry("end", "stream_end")] }),
+			);
+
+			expect(infoLogs(hub, "WsTransport stream row received")).toHaveLength(1);
+			expect(infoLogs(hub, "WsTransport stream row forwarded")).toHaveLength(0);
+		});
+
+		it("a spoke does not log per-stream info lines", () => {
+			connect(caller, "hub");
+			act(caller, () =>
+				caller.transport.handleSpoolTransfer("hub", {
+					entries: [streamEntry("end", "stream_end")],
+				}),
+			);
+			expect(infoLogs(caller, "WsTransport stream row received")).toHaveLength(0);
+		});
+	});
+
 	describe("(l) spool send-path observability (#253)", () => {
 		let sender: Node;
 		let receiver: Node;

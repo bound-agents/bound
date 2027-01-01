@@ -342,6 +342,18 @@ const INFERENCE_SPOOL_KINDS: ReadonlySet<string> = new Set([
 	"stream_end",
 	"cache_warm",
 ]);
+
+/** Cap on the `<streamId>:<kind>` keys a hub keeps for per-stream logging (#1097). */
+const STREAM_LOG_KEY_CAP = 2048;
+
+/** Insert into a bounded FIFO map, evicting the oldest key past the cap. */
+function rememberBounded<V>(map: Map<string, V>, key: string, value: V): void {
+	map.set(key, value);
+	if (map.size > STREAM_LOG_KEY_CAP) {
+		const oldest = map.keys().next();
+		if (!oldest.done) map.delete(oldest.value);
+	}
+}
 const TOOL_RELAY_SPOOL_KINDS: ReadonlySet<string> = new Set([
 	"tool_call",
 	"client_tool",
@@ -915,6 +927,13 @@ export class WsTransport {
 	private intakeResendsOwed = new Map<string, Set<string>>();
 	/** Peers whose spool sends are currently refused, for transition logging (#596). */
 	private spoolRefusals = new Map<string, SpoolRefusalState>();
+	/**
+	 * Hub only (#1097): when each `<streamId>:<kind>` first arrived here, so the
+	 * forward line can say how long the hub held it. Bounded FIFO.
+	 */
+	private streamRowsReceived = new Map<string, number>();
+	/** Hub only (#1097): `<streamId>:<kind>` keys whose first forward was logged. Bounded FIFO. */
+	private streamRowsForwarded = new Map<string, true>();
 	/** Per-peer outbound send counters by frame class (#596). */
 	private frameStats = new Map<string, Map<OutboundFrameClass, OutboundFrameClassStats>>();
 	/** Per-peer continuation of a changelog drain that yielded its slice (#596 follow-up). */
@@ -2998,8 +3017,54 @@ export class WsTransport {
 			sent,
 			streamIds: [...new Set(rows.flatMap((row) => (row.stream_id ? [row.stream_id] : [])))],
 		});
+		if (sent && this.config.isHub) this.logStreamRowsForwarded(peerSiteId, rows);
 		this.noteSpoolSendOutcome(peerSiteId, sent, frameClass, rows.length, frame.byteLength);
 		return sent;
+	}
+
+	/**
+	 * #1097: on a hub, one info line the first time each `<streamId>:<kind>`
+	 * arrives. Response chunks flush every 200ms, so logging every row would be
+	 * dozens of lines per reply; first chunk plus `stream_end` is enough to show
+	 * when the reply reached the hub.
+	 */
+	private logStreamRowReceived(
+		sourceSiteId: string,
+		entry: { id: string; kind: string; stream_id?: string | null; target_site_id: string },
+	): void {
+		if (!entry.stream_id) return;
+		const key = `${entry.stream_id}:${entry.kind}`;
+		if (this.streamRowsReceived.has(key)) return;
+		rememberBounded(this.streamRowsReceived, key, Date.now());
+		this.config.logger?.info("WsTransport stream row received", {
+			sourceSiteId,
+			targetSiteId: entry.target_site_id,
+			streamId: entry.stream_id,
+			id: entry.id,
+			kind: entry.kind,
+		});
+	}
+
+	/**
+	 * #1097: on a hub, one info line the first time each `<streamId>:<kind>` is
+	 * handed to a peer socket, with how long the hub held it since it arrived.
+	 */
+	private logStreamRowsForwarded(peerSiteId: string, rows: readonly DurableWorkRow[]): void {
+		for (const row of rows) {
+			if (!row.stream_id) continue;
+			const key = `${row.stream_id}:${row.kind}`;
+			if (this.streamRowsForwarded.has(key)) continue;
+			rememberBounded(this.streamRowsForwarded, key, true);
+			const receivedAt = this.streamRowsReceived.get(key);
+			this.config.logger?.info("WsTransport stream row forwarded", {
+				peerSiteId,
+				targetSiteId: row.target_site_id,
+				streamId: row.stream_id,
+				id: row.id,
+				kind: row.kind,
+				heldMs: receivedAt === undefined ? null : Date.now() - receivedAt,
+			});
+		}
 	}
 
 	/**
@@ -3339,6 +3404,11 @@ export class WsTransport {
 			// ws.close(1011) is the correct policy for local faults: a hub with a broken
 			// DB should sever the connection, not warn once per entry per retry forever
 			// while the sender keeps re-sending.
+			// #1097: log arrival BEFORE the insert. insertDurableWork emits
+			// durable_work:written, and a hub's drain can forward the row
+			// synchronously inside that emit, so the arrival time must already be
+			// recorded for the forward line's heldMs.
+			if (this.config.isHub) this.logStreamRowReceived(sourceSiteId, entry);
 			try {
 				// Version-skew safety net (#253): an old spoke that predates the
 				// producer source_site fix ships REQUEST rows with source_site absent;
