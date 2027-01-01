@@ -263,6 +263,12 @@ export interface WsTransportConfig {
 	 */
 	spoolTransferMaxFrameBytes?: number;
 	/**
+	 * Encoded-byte budget for one ROW_PULL_REQUEST frame (#1102). A pull whose
+	 * request frame exceeds it is sent as several requests, one after another.
+	 * Default 1 MiB, far below Bun's 16 MiB `maxPayloadLength`.
+	 */
+	rowPullRequestFrameBytes?: number;
+	/**
 	 * Local vault key ring (replicated credential store, R-CS9/R-CS10). When set,
 	 * every authenticated peer link exchanges `VAULT_KEY_SYNC` right after
 	 * `addPeer`; when absent the frame is ignored.
@@ -455,6 +461,51 @@ const MAX_SPOOL_FRAME_BYTES = 1 * 1024 * 1024;
  * message is rejected by the receiving socket, so sending it would only loop.
  */
 const SPOOL_TRANSFER_MAX_FRAME_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Default encoded-byte budget for one ROW_PULL_REQUEST frame (#1102). The hub
+ * rejects a message over Bun's 16 MiB `maxPayloadLength` by closing the socket,
+ * so a large pull is sent as several requests that each fit this budget.
+ */
+const MAX_ROW_PULL_REQUEST_FRAME_BYTES = 1 * 1024 * 1024;
+
+type EncodedRowPullRequest = {
+	requestId: string;
+	tables: RowPullRequestPayload["tables"];
+	frame: Uint8Array;
+};
+
+/**
+ * #1102: one row pull sent as several requests, one after another. `queue`
+ * holds the parts not yet sent, encoded only when their turn comes. A
+ * unique-name table a queued part carries stays open, so its live rows stay
+ * held until every part carrying it has been sent and answered.
+ */
+type RowPullSplit = { queue: Array<RowPullRequestPayload["tables"]> };
+
+const rowPullKeyCount = (tables: RowPullRequestPayload["tables"]): number =>
+	tables.reduce((sum, t) => sum + t.pks.length, 0);
+
+/** Split a row-pull table list after its first `at` keys, keeping table order. */
+function splitRowPullTables(
+	tables: RowPullRequestPayload["tables"],
+	at: number,
+): [RowPullRequestPayload["tables"], RowPullRequestPayload["tables"]] {
+	const left: RowPullRequestPayload["tables"] = [];
+	const right: RowPullRequestPayload["tables"] = [];
+	let seen = 0;
+	for (const entry of tables) {
+		const take = Math.max(0, Math.min(entry.pks.length, at - seen));
+		if (take === entry.pks.length) left.push(entry);
+		else if (take === 0) right.push(entry);
+		else {
+			left.push({ table: entry.table, pks: entry.pks.slice(0, take) });
+			right.push({ table: entry.table, pks: entry.pks.slice(take) });
+		}
+		seen += entry.pks.length;
+	}
+	return [left, right];
+}
 
 interface EncodedSpoolFrame {
 	frame: Uint8Array;
@@ -723,6 +774,16 @@ type IncomingRowPull = {
 	applyReport: boolean;
 	/** #1083: page recordings, in arrival order; the request settles only after them. */
 	recording: Promise<void>;
+	/** Called when the last page arrives, before the request settles (#1102). */
+	onFinished?: () => void;
+	/** Set when this request is one part of a split pull (#1102). */
+	split?: RowPullSplit;
+	/**
+	 * #1102: the request frame, while a backpressured socket has refused it. The
+	 * hub has not seen the request; {@link WsTransport.resumeRowPullRequests}
+	 * sends it once the socket drains, within the no-progress deadline.
+	 */
+	unsentFrame?: Uint8Array;
 };
 
 /** A consistency stream parked on a refused send, waiting for the socket to drain. */
@@ -5935,6 +5996,29 @@ export class WsTransport {
 		}
 	}
 
+	/**
+	 * #1102: the socket to this peer accepts writes again. Send the row-pull
+	 * requests a backpressured socket refused, oldest first, stopping at the next
+	 * refusal. Called from the spoke client's refused-send resume poll and
+	 * liveness tick (`WsSyncClient.recoverRefusedSends`); the hub never sends
+	 * row-pull requests, so its `drain(ws)` hook does not need it.
+	 */
+	resumeRowPullRequests(peerSiteId: string): void {
+		const peer = this.peerConnections.get(peerSiteId);
+		if (!peer) return;
+		for (const req of this.pendingRowPullRequests.values()) {
+			if (req.peer !== peer || !req.unsentFrame) continue;
+			if (!this.sendTracked(peer, req.unsentFrame, "consistency")) return;
+			req.unsentFrame = undefined;
+			// The hub has the request only now; give it a full deadline to answer.
+			clearTimeout(req.timer);
+			req.timer = req.rearm();
+		}
+	}
+
+	/** Makes every row-pull request id unique within this transport (#1102). */
+	private rowPullSequence = 0;
+
 	requestRowPull(
 		tables: Array<{ table: string; pks: string[] }>,
 		onFrame?: () => void,
@@ -5942,16 +6026,165 @@ export class WsTransport {
 	): Promise<RowPullResult> {
 		const hubPeer = this.peerConnections.values().next().value as PeerConnection | undefined;
 		if (!hubPeer) return Promise.reject(new Error("Not connected to hub"));
+		for (const { table } of tables) {
+			if (!validateTableName(table)) return Promise.reject(new Error("Invalid row pull table"));
+		}
+		const budget = this.config.rowPullRequestFrameBytes ?? MAX_ROW_PULL_REQUEST_FRAME_BYTES;
+		const parts = this.packRowPullTables(tables, budget);
+		if (parts.length > 1) {
+			this.config.logger?.info("[row-pull] Splitting request", {
+				requests: parts.length,
+				keys: rowPullKeyCount(tables),
+			});
+		}
+		return this.runRowPull(hubPeer, parts, budget, onFrame, noOp);
+	}
 
-		const requestId = `rp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-		const frame = encodeFrame(
-			WsMessageType.ROW_PULL_REQUEST,
-			{ request_id: requestId, tables, apply_report: true },
-			hubPeer.symmetricKey,
-		);
+	/**
+	 * #1102: pack a pull's keys into parts whose request frame should fit
+	 * `budget`, by serialized size and without encoding anything. A pull that
+	 * fits is one part. Each part is still measured once encoded ({@link runRowPull}).
+	 */
+	private packRowPullTables(
+		tables: RowPullRequestPayload["tables"],
+		budget: number,
+	): Array<RowPullRequestPayload["tables"]> {
+		// Type byte, nonce and auth tag, plus the JSON around a request id of up to 64 characters.
+		const envelope =
+			1 +
+			24 +
+			16 +
+			Buffer.byteLength(
+				JSON.stringify({ request_id: "x".repeat(64), tables: [], apply_report: true }),
+			);
+		const groups: Array<RowPullRequestPayload["tables"]> = [];
+		let current: RowPullRequestPayload["tables"] = [];
+		let size = envelope;
+		for (const { table, pks } of tables) {
+			const entryBytes = Buffer.byteLength(JSON.stringify({ table, pks: [] })) + 1;
+			let entry: { table: string; pks: string[] } | undefined;
+			for (const pk of pks) {
+				const keyBytes = Buffer.byteLength(JSON.stringify(pk)) + 1;
+				const adds = keyBytes + (entry ? 0 : entryBytes);
+				if (size + adds > budget && (entry || current.length > 0)) {
+					if (entry) current.push(entry);
+					groups.push(current);
+					current = [];
+					entry = undefined;
+					size = envelope;
+				}
+				if (!entry) {
+					entry = { table, pks: [] };
+					size += entryBytes;
+				}
+				entry.pks.push(pk);
+				size += keyBytes;
+			}
+			if (entry) current.push(entry);
+		}
+		if (current.length > 0 || groups.length === 0) groups.push(current);
+		return groups;
+	}
+
+	private encodeRowPullRequest(
+		tables: RowPullRequestPayload["tables"],
+		key: Uint8Array,
+	): EncodedRowPullRequest {
+		// The sequence keeps ids unique even when the clock and random part repeat.
+		const requestId = `rp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${++this.rowPullSequence}`;
+		return {
+			requestId,
+			tables,
+			frame: encodeFrame(
+				WsMessageType.ROW_PULL_REQUEST,
+				{ request_id: requestId, tables, apply_report: true },
+				key,
+			),
+		};
+	}
+
+	/**
+	 * #1102: send a pull's parts one after another; each is encoded and sent when
+	 * the previous one's last page arrives, and a part whose frame is still over
+	 * `budget` is halved first. Every part keeps its own deadline, cancel and ACK.
+	 * The pull resolves with the summed outcome once every part has, or rejects
+	 * with the first failure once every sent part has settled. Rows applied by
+	 * finished parts stay applied either way. A pull that fits is one part.
+	 */
+	private runRowPull(
+		hubPeer: PeerConnection,
+		parts: Array<RowPullRequestPayload["tables"]>,
+		budget: number,
+		onFrame?: () => void,
+		noOp?: { peer: string; candidates: ReadonlyMap<string, NoOpCandidate> },
+	): Promise<RowPullResult> {
+		const split: RowPullSplit = { queue: [...parts] };
+		return new Promise((resolve, reject) => {
+			const total: RowPullResult = { applied: 0, skipped: 0, failed: 0, by_table: {} };
+			let started = 0;
+			let settled = 0;
+			let failure: Error | undefined;
+			const settle = () => {
+				settled++;
+				if (settled < started) return;
+				if (failure) reject(failure);
+				else if (split.queue.length === 0) resolve(total);
+			};
+			const encodeNext = (): EncodedRowPullRequest | undefined => {
+				for (;;) {
+					const part = split.queue.shift();
+					if (!part) return undefined;
+					const request = this.encodeRowPullRequest(part, hubPeer.symmetricKey);
+					const keys = rowPullKeyCount(part);
+					if (request.frame.byteLength <= budget || keys <= 1) return request;
+					// Packing misjudged this part: halve it and encode the halves in turn.
+					split.queue.unshift(...splitRowPullTables(part, Math.floor(keys / 2)));
+				}
+			};
+			const send = () => {
+				if (failure) return;
+				const request = encodeNext();
+				if (!request) return;
+				started++;
+				const next = split.queue.length > 0 ? send : undefined;
+				this.startRowPullRequest(hubPeer, request, onFrame, noOp, split, next).then(
+					(result) => {
+						total.applied += result.applied;
+						total.skipped += result.skipped;
+						total.failed += result.failed;
+						for (const [table, counts] of Object.entries(result.by_table)) {
+							const sum = total.by_table[table] ?? { applied: 0, skipped: 0, failed: 0 };
+							sum.applied += counts.applied;
+							sum.skipped += counts.skipped;
+							sum.failed += counts.failed;
+							total.by_table[table] = sum;
+						}
+						settle();
+					},
+					(error: Error) => {
+						failure ??= error;
+						// Later parts will never be sent: release the live rows they held.
+						split.queue.length = 0;
+						this.finishRowPullRequests();
+						settle();
+					},
+				);
+			};
+			send();
+		});
+	}
+
+	private startRowPullRequest(
+		hubPeer: PeerConnection,
+		request: EncodedRowPullRequest,
+		onFrame?: () => void,
+		noOp?: { peer: string; candidates: ReadonlyMap<string, NoOpCandidate> },
+		split?: RowPullSplit,
+		onFinished?: () => void,
+	): Promise<RowPullResult> {
+		const { requestId, frame, tables } = request;
 		const tableStates = new Map<string, IncomingRowPullTable>();
 		for (const { table, pks } of tables) {
-			if (!validateTableName(table)) return Promise.reject(new Error("Invalid row pull table"));
 			const state: IncomingRowPullTable = tableStates.get(table) ?? {
 				remaining: new Set<string>(),
 				counts: { applied: 0, skipped: 0, failed: 0 },
@@ -5969,12 +6202,15 @@ export class WsTransport {
 			// #1033: the deadline covers a lack of progress. A page that adds a
 			// requested row restarts it; repeats and unrequested rows do not.
 			const expire = () => {
-				const recording = this.pendingRowPullRequests.get(requestId)?.recording;
+				const entry = this.pendingRowPullRequests.get(requestId);
 				this.pendingRowPullRequests.delete(requestId);
 				const error = new Error(`Row pull request timed out (${idleSeconds}s without progress)`);
 				// #1083: pages applied before the timeout keep their records.
-				void (recording ?? Promise.resolve()).then(() => reject(error));
-				this.sendSyncStreamCancel(hubPeer, { stream: "row_pull", request_id: requestId });
+				void (entry?.recording ?? Promise.resolve()).then(() => reject(error));
+				// #1102: the hub never saw a request still waiting for a drain.
+				if (!entry?.unsentFrame) {
+					this.sendSyncStreamCancel(hubPeer, { stream: "row_pull", request_id: requestId });
+				}
 				this.finishRowPullRequests();
 			};
 			const rearm = () => setTimeout(expire, WsTransport.CATCHUP_IDLE_MS);
@@ -5990,9 +6226,23 @@ export class WsTransport {
 				finished: false,
 				applyReport: false,
 				recording: Promise.resolve(),
+				...(onFinished && { onFinished }),
+				...(split && { split }),
 			});
 			if (!this.sendTracked(hubPeer, frame, "consistency")) {
-				clearTimeout(timer);
+				const entry = this.pendingRowPullRequests.get(requestId);
+				// A removePeer() or stop() during the send has already settled it.
+				if (!entry) return;
+				if (this.peerConnections.get(hubPeer.peerSiteId) === hubPeer) {
+					// #1102: backpressure. Keep the request for resumeRowPullRequests();
+					// the no-progress deadline, removePeer() and stop() still settle it.
+					entry.unsentFrame = frame;
+					this.config.logger?.debug("[row-pull] Request refused; waiting for the socket to drain", {
+						requestId,
+					});
+					return;
+				}
+				clearTimeout(entry.timer);
 				this.pendingRowPullRequests.delete(requestId);
 				reject(new Error("Failed to send row pull request"));
 			}
@@ -6121,6 +6371,13 @@ export class WsTransport {
 		if (payload.last) {
 			req.finished = true;
 			req.applyReport = payload.apply_report === true;
+			// A finished request makes no more progress. Held live rows are released
+			// by the requests they wait on, which keep their own deadlines (#1102).
+			clearTimeout(req.timer);
+			// #1102: send the next part first, so its tables count as open below.
+			const next = req.onFinished;
+			req.onFinished = undefined;
+			next?.();
 			this.finishRowPullRequests();
 		}
 		return applied;
@@ -6182,6 +6439,13 @@ export class WsTransport {
 		for (const req of this.pendingRowPullRequests.values()) {
 			if (!req.finished) {
 				for (const table of req.tables.keys()) openTables.add(table);
+			}
+			// #1102: a unique-name table a later part of the same pull will ask for
+			// stays open, so its tombstones land before its live rows.
+			for (const part of req.split?.queue ?? []) {
+				for (const { table } of part) {
+					if (ROW_PULL_UNIQUE_NAME_TABLES.has(table)) openTables.add(table);
+				}
 			}
 		}
 		for (const [id, req] of this.pendingRowPullRequests) {

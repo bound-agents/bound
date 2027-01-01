@@ -111,6 +111,7 @@ export interface WsClientConfig {
 				| "markCredentialsSnapshotAcked"
 				| "takeSnapshotRowsRejected"
 				| "getInboundChangelogHead"
+				| "resumeRowPullRequests"
 			>
 		>;
 	logger?: Logger;
@@ -478,6 +479,8 @@ export class WsSyncClient {
 			this.config.wsTransport?.drainDurableWorkSpool(this.config.hubSiteId, "writable");
 		}
 		this.config.wsTransport?.resumeChangelogDrain?.(this.config.hubSiteId);
+		// #1102: row-pull requests the backpressured socket refused.
+		this.config.wsTransport?.resumeRowPullRequests?.(this.config.hubSiteId);
 	}
 
 	/**

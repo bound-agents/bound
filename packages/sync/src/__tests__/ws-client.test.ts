@@ -772,6 +772,45 @@ describe("WsSyncClient", () => {
 			expect(calls).toEqual(["spool:writable", "changelog"]);
 		});
 
+		it("recoverRefusedSends resends refused row-pull requests once the socket accepts writes (#1102)", () => {
+			const calls: string[] = [];
+			const client = new WsSyncClient({
+				hubUrl: "http://localhost:3000",
+				privateKey: spokeKeypair.privateKey,
+				siteId: spokeSiteId,
+				keyManager: spokeKeyManager,
+				hubSiteId,
+				backpressureLimit: 100,
+				wsTransport: {
+					addPeer: () => {},
+					removePeer: () => {},
+					handleChangelogPush: () => {},
+					handleChangelogAck: () => {},
+					drainChangelog: () => {},
+					resumeChangelogDrain: () => {},
+					resumeRowPullRequests: (peerSiteId: string) => {
+						calls.push(peerSiteId);
+					},
+					handleRelayDeliver: () => {},
+					handleRelayAck: () => {},
+					handleSpoolTransfer: () => {},
+					handleSpoolTransferAck: () => {},
+					drainDurableWorkSpool: () => {},
+					applySnapshotChunk: () => 0,
+					applyColumnChunk: () => {},
+				},
+			});
+			clients.push(client);
+			const internal = client as unknown as Internal;
+			internal.ws = fakeWs(200);
+			internal.sendState = "pressured";
+			internal.recoverRefusedSends();
+			expect(calls).toEqual([]);
+			internal.ws = fakeWs(10);
+			internal.recoverRefusedSends();
+			expect(calls).toEqual([hubSiteId]);
+		});
+
 		it("the transport's sendFrame re-polls a drained buffer instead of trusting a stale latch (#637)", () => {
 			// A large spool frame fills the buffer; the next small frame latches
 			// pressured. Once the buffer drains, the spool's backoff retries go
