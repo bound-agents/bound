@@ -244,6 +244,14 @@ export {
 	withdrawExternalWake,
 } from "./external-wake-sends";
 export {
+	type ExternalWakeOutcomeRecord,
+	type ExternalWakeTurnRow,
+	interruptExternalWakeTurn,
+	parseExternalWakeOutcome,
+	readExternalWakeTurn,
+	settleExternalWakeTurn,
+} from "./external-wake-turns";
+export {
 	type HeartbeatOptions,
 	HOST_HEARTBEAT_INTERVAL,
 	startHostHeartbeat,

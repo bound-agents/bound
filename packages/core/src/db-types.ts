@@ -158,6 +158,16 @@ export const BOUND_TABLE_COLUMNS = {
 		created_at: "text",
 		modified_at: "text",
 	},
+	external_wake_turns: {
+		wake_id: "text",
+		thread_id: "text",
+		source_site: "text?",
+		state: "text",
+		turn_id: "text?",
+		outcome: "text?",
+		claimed_at: "text",
+		settled_at: "text?",
+	},
 	files: {
 		id: "text",
 		path: "text",

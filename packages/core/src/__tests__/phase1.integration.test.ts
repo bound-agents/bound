@@ -77,7 +77,7 @@ describe("Phase 1 Integration", async () => {
 			)
 			.all() as Array<{ name: string }>;
 
-		expect(tables.length).toBe(54);
+		expect(tables.length).toBe(55);
 
 		const tableNames = tables.map((t) => t.name);
 		const expectedTables = [
@@ -87,6 +87,7 @@ describe("Phase 1 Integration", async () => {
 			"connector_handles",
 			"daily_summary",
 			"external_wake_sends",
+			"external_wake_turns",
 			"files",
 			"host_meta",
 			"hosts",

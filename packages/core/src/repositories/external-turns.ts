@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import type { ContextDebugInfo, Turn } from "@bound/shared";
 import { insertRow, updateRowIf, withTx } from "../change-log";
+import { finishExternalWakeTurnByTurn, linkExternalWakeTurns } from "../external-wake-turns";
 import type { TurnRecord } from "../metrics-schema";
 import { getOne, queryBuilder } from "../query-builder";
 
@@ -32,9 +33,11 @@ export interface OpenExternalTurnInput {
  * Acknowledge the queued work that triggered an external turn and write its
  * `open` turn record, in one transaction (R-ET143). Returns null, writing
  * nothing, unless the caller still holds every piece of that work under the
- * given claim token (R-ET144). The record has zero usage and no
- * `context_debug`: the context inflation ratio reads that column, so it stays
- * empty until the turn ends.
+ * given claim token (R-ET144), and every acknowledged external wake's link
+ * (`external_wake_turns`) is still `claimed`; those links take the turn ID in the
+ * same transaction, so a crash leaves either no start or a link that prevents
+ * one. The record has zero usage and no `context_debug`: the context inflation
+ * ratio reads that column, so it stays empty until the turn ends.
  */
 export function openExternalTurn(
 	db: Database,
@@ -91,6 +94,7 @@ export function openExternalTurn(
 					deleted: 0,
 				};
 				insertRow(db, "turns", row, siteId);
+				if (!linkExternalWakeTurns(db, [...seen], id)) throw lost;
 			},
 			{ immediate: true },
 		);
@@ -204,6 +208,7 @@ export function endExternalTurn(
 				siteId,
 			);
 			if (!ended) return false;
+			finishExternalWakeTurnByTurn(db, turnId, end.status, new Date().toISOString());
 			const date = row.created_at.split("T")[0];
 			const cost = end.cost_usd ?? 0;
 			const updated = db.run(

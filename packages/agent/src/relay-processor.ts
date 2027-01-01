@@ -40,16 +40,20 @@ import {
 	listPendingDurableWorkForTarget,
 	listProcessingDurableWorkByKinds,
 	parkIntakeAwaitingSync,
+	parseExternalWakeOutcome,
 	REDACTED_CONTENT,
 	readDurablePartsByStreamId,
+	readExternalWakeTurn,
 	recordRelayCycle,
 	releaseDurableWorkClaim,
 	reopenIntakeAwaitingSync,
+	settleExternalWakeTurn,
 	startThreadRun,
 	type ThreadExecutor,
 	type ThreadRun,
 	takeUndeliveredIntake,
 	WATCHED_TURN_INACTIVITY_TIMEOUT_MS,
+	withTx,
 } from "@bound/core";
 import type {
 	DecisionParams,
@@ -2253,6 +2257,62 @@ export class RelayProcessor {
 	private async handleNotifyWakeup(entry: RelayInboxEntry): Promise<null> {
 		const classified = parseNotifyWakeup(entry.payload);
 		if (classified.form === "external" || classified.form === "external-invalid") {
+			// Piece 13 step 3: the claim wrote this wake's link. A repeat (boot recovery,
+			// a hub resend after the inbox row was pruned, a redrive) never starts a second
+			// turn. A settled link sends its recorded answer again. An open link whose turn
+			// is still running is consumed silently: the real outcome follows. An open link
+			// whose turn record already ended is settled from that record. A claimed link
+			// proves no turn was committed, so it is handled as a first claim below.
+			const link = readExternalWakeTurn(this.db, entry.id);
+			if (link && (link.state === "refused" || link.state === "finished")) {
+				const recorded = parseExternalWakeOutcome(link);
+				if (!recorded) {
+					// A settled link is never refused again; an unreadable answer is not resent.
+					this.logger.error("[relay] Repeated external wake has an unreadable recorded outcome", {
+						entryId: entry.id,
+						state: link.state,
+					});
+					throw new PayloadParseError();
+				}
+				this.logger.info("[relay] Repeated external wake answered from its link", {
+					entryId: entry.id,
+					state: link.state,
+				});
+				this.writeResponse(entry, recorded.kind, JSON.stringify(recorded.body));
+				throw new PayloadParseError();
+			}
+			if (link?.state === "open") {
+				const turnId = link.turn_id;
+				const answered = withTx(
+					this.db,
+					() => {
+						const status = turnId
+							? this.db
+									.query<{ status: string | null }, [string]>(
+										"SELECT status FROM turns WHERE id = ?",
+									)
+									.get(turnId)?.status
+							: undefined;
+						// Still running (or its record is not here): change nothing, send nothing.
+						if (!status || status === "open") return null;
+						const body = { wake_id: entry.id, turn_id: turnId, status };
+						const settled = settleExternalWakeTurn(
+							this.db,
+							entry.id,
+							"finished",
+							JSON.stringify({ kind: "result", body }),
+						);
+						return settled ? this.writeResponse(entry, "result", JSON.stringify(body)) : null;
+					},
+					{ immediate: true },
+				);
+				if (answered) emitDurableWorkWritten([answered]);
+				this.logger.info("[relay] Repeated external wake for an open turn", {
+					entryId: entry.id,
+					answered: answered !== null,
+				});
+				throw new PayloadParseError();
+			}
 			// R-ET76: an incomplete external wake is refused, never defaulted. A complete one is
 			// refused too until this host has an external-turn provider, so it can never start
 			// a native turn by accident. Either way the sender learns it was not accepted.
@@ -2261,11 +2321,27 @@ export class RelayProcessor {
 					? "external wake unsupported: no external-turn provider on this host"
 					: `external wake refused: ${classified.error}`;
 			this.logger.warn("[relay] External wake refused", { entryId: entry.id, error });
-			this.writeResponse(
-				entry,
-				"error",
-				JSON.stringify({ error, retriable: false, code: "external_wake_refused" }),
+			const body = { error, retriable: false, code: "external_wake_refused" };
+			// The refusal and the link's record of it commit together, so a repeat sends it again.
+			// A link that cannot take the refusal (gone, or no longer claimed) gets no reply.
+			const refused = withTx(
+				this.db,
+				() => {
+					const settled = settleExternalWakeTurn(
+						this.db,
+						entry.id,
+						"refused",
+						JSON.stringify({ kind: "error", body }),
+					);
+					return settled ? this.writeResponse(entry, "error", JSON.stringify(body)) : null;
+				},
+				{ immediate: true },
 			);
+			if (refused) emitDurableWorkWritten([refused]);
+			else
+				this.logger.warn("[relay] External wake refusal not recorded: link not claimed", {
+					entryId: entry.id,
+				});
 			throw new PayloadParseError();
 		}
 		const payloadResult = parseJsonSafe(notifyWakeupPayloadSchema, entry.payload, entry.kind);

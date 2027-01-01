@@ -729,6 +729,231 @@ describe("RelayProcessor - handleNotifyWakeup", () => {
 		expectRefused(id, emitted, /unsupported/);
 	});
 
+	// Piece 13 step 3: the refusal is recorded on the wake's link and sent again,
+	// unchanged, when the same wake arrives after its inbox row was pruned.
+	it("answers a repeated external wake with the recorded refusal", async () => {
+		const { id, emitted } = await runWake(externalWake());
+		const first = readResponse(db, id, "error");
+		const link = db
+			.query("SELECT state, outcome FROM external_wake_turns WHERE wake_id = ?")
+			.get(id) as { state: string; outcome: string } | null;
+		expect(link?.state).toBe("refused");
+		db.run("DELETE FROM durable_work");
+		const processor = new RelayProcessor(
+			db,
+			SITE,
+			new Map<string, MCPClient>(),
+			makeRouter(),
+			createMockLogger(),
+			createMockEventBus(),
+		);
+		insertDurableRequest(db, {
+			id,
+			kind: "notify_wakeup",
+			payload: JSON.stringify(externalWake()),
+		});
+		const handle = processor.start(10);
+		await waitFor(() => readResponse(db, id, "error") !== null);
+		handle.stop();
+		expect(readResponse(db, id, "error")?.payload).toBe(first?.payload);
+		expectRefused(id, emitted, /unsupported/);
+	});
+
+	// Piece 13 step 3: the handler on links in each state, called directly after a
+	// real claim (which writes the link) so each case is deterministic.
+	async function handleClaimed(
+		id: string,
+		sourceSite = SITE,
+		afterClaim?: () => void,
+		onWritten?: () => void,
+	): Promise<{ error: unknown; written: string[] }> {
+		const core = require("@bound/core");
+		const claimed = core.claimLocalDurableWork(db, SITE, "notify_wakeup");
+		if (claimed?.id !== id) throw new Error("claim missed");
+		afterClaim?.();
+		const written: string[] = [];
+		const bus = createMockEventBus();
+		bus.on("durable_work:written", (e: { id: string }) => {
+			onWritten?.();
+			written.push(e.id);
+		});
+		core.setDurableWorkEventBus(bus);
+		const processor = new RelayProcessor(
+			db,
+			SITE,
+			new Map<string, MCPClient>(),
+			makeRouter(),
+			createMockLogger(),
+			createMockEventBus(),
+		);
+		const entry = {
+			id,
+			source_site_id: sourceSite,
+			kind: "notify_wakeup",
+			ref_id: null,
+			idempotency_key: id,
+			stream_id: null,
+			payload: claimed.payload,
+			expires_at: new Date(Date.now() + 60000).toISOString(),
+			received_at: new Date().toISOString(),
+			processed: 0,
+			trace_context: null,
+		};
+		let error: unknown = null;
+		try {
+			await (
+				processor as unknown as { handleNotifyWakeup: (e: unknown) => Promise<null> }
+			).handleNotifyWakeup(entry);
+		} catch (e) {
+			error = e;
+		} finally {
+			core.setDurableWorkEventBus(null);
+		}
+		return { error, written };
+	}
+
+	function queueWake(id: string): void {
+		insertThread(db, "thread-x");
+		insertDurableRequest(db, {
+			id,
+			kind: "notify_wakeup",
+			payload: JSON.stringify(externalWake()),
+		});
+	}
+
+	function openLink(id: string, turnStatus: string): void {
+		const now = new Date().toISOString();
+		db.run(
+			"INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, turn_id, claimed_at) VALUES (?, 'thread-x', ?, 'open', 't-1', ?)",
+			[id, SITE, now],
+		);
+		db.run(
+			"INSERT INTO turns (id, thread_id, model_id, tokens_in, tokens_out, created_at, status) VALUES ('t-1', 'thread-x', 'm', 0, 0, ?, ?)",
+			[now, turnStatus],
+		);
+	}
+
+	const link = (id: string) =>
+		db.query("SELECT state, outcome FROM external_wake_turns WHERE wake_id = ?").get(id) as {
+			state: string;
+			outcome: string | null;
+		} | null;
+	const responses = (id: string) =>
+		(db.query("SELECT COUNT(*) AS n FROM durable_work WHERE ref_id = ?").get(id) as { n: number })
+			.n;
+
+	it("handles a repeat of a still-claimed link as a first claim, never as interrupted", async () => {
+		const id = randomUUID();
+		queueWake(id);
+		require("@bound/core").claimLocalDurableWork(db, SITE, "notify_wakeup");
+		// Boot recovery re-pends the row; the link stays claimed.
+		require("@bound/core").resetProcessingDurableWork(db, SITE);
+		const { written } = await handleClaimed(id);
+		const body = JSON.parse(readResponse(db, id, "error")?.payload ?? "{}");
+		expect(body.code).toBe("external_wake_refused");
+		expect(readResponse(db, id, "result")).toBeNull();
+		expect(link(id)?.state).toBe("refused");
+		expect(written).toHaveLength(1);
+	});
+
+	it("consumes a repeat for a turn still running: no change, no reply", async () => {
+		const id = randomUUID();
+		queueWake(id);
+		openLink(id, "open");
+		const { error, written } = await handleClaimed(id);
+		expect(error?.constructor?.name).toBe("PayloadParseError");
+		expect(link(id)).toEqual({ state: "open", outcome: null });
+		expect(db.query("SELECT status FROM turns WHERE id = 't-1'").get()).toEqual({ status: "open" });
+		expect(responses(id)).toBe(0);
+		expect(written).toHaveLength(0);
+		expect(db.query("SELECT COUNT(*) AS n FROM messages WHERE role = 'alert'").get()).toEqual({
+			n: 0,
+		});
+	});
+
+	it("settles an open link from a turn record that already ended, and answers from it", async () => {
+		const id = randomUUID();
+		queueWake(id);
+		openLink(id, "ok");
+		const { written } = await handleClaimed(id);
+		expect(link(id)?.state).toBe("finished");
+		const body = JSON.parse(readResponse(db, id, "result")?.payload ?? "{}");
+		expect(body).toEqual({ wake_id: id, turn_id: "t-1", status: "ok" });
+		expect(JSON.parse(link(id)?.outcome ?? "{}")).toEqual({ kind: "result", body });
+		expect(written).toHaveLength(1);
+	});
+
+	it("answers a repeat of a finished link with its recorded outcome", async () => {
+		const id = randomUUID();
+		queueWake(id);
+		const outcome = { kind: "result", body: { wake_id: id, turn_id: "t-9", status: "ok" } };
+		db.run(
+			"INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, turn_id, outcome, claimed_at, settled_at) VALUES (?, 'thread-x', ?, 'finished', 't-9', ?, 'x', 'x')",
+			[id, SITE, JSON.stringify(outcome)],
+		);
+		await handleClaimed(id);
+		expect(JSON.parse(readResponse(db, id, "result")?.payload ?? "{}")).toEqual(outcome.body);
+		expect(link(id)?.state).toBe("finished");
+	});
+
+	it("rolls the refusal back with its reply: a throwing writeResponse leaves no rows, emits nothing", async () => {
+		const id = randomUUID();
+		queueWake(id);
+		// An empty source site makes writeResponse throw inside the transaction.
+		const { error, written } = await handleClaimed(id, "");
+		expect(String(error)).toMatch(/no source_site_id/);
+		expect(link(id)).toEqual({ state: "claimed", outcome: null });
+		expect(responses(id)).toBe(0);
+		expect(written).toHaveLength(0);
+	});
+
+	it("rolls back settling an open link when its reply throws", async () => {
+		const id = randomUUID();
+		queueWake(id);
+		openLink(id, "ok");
+		const { error, written } = await handleClaimed(id, "");
+		expect(String(error)).toMatch(/no source_site_id/);
+		expect(link(id)).toEqual({ state: "open", outcome: null });
+		expect(responses(id)).toBe(0);
+		expect(written).toHaveLength(0);
+	});
+
+	it("writes no refusal when the link cannot take it", async () => {
+		const id = randomUUID();
+		queueWake(id);
+		const { error, written } = await handleClaimed(id, SITE, () =>
+			db.run("DELETE FROM external_wake_turns WHERE wake_id = ?", [id]),
+		);
+		expect(error?.constructor?.name).toBe("PayloadParseError");
+		expect(responses(id)).toBe(0);
+		expect(written).toHaveLength(0);
+	});
+
+	it("consumes a settled link with an unreadable outcome without any reply", async () => {
+		const id = randomUUID();
+		queueWake(id);
+		db.run(
+			"INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, turn_id, outcome, claimed_at, settled_at) VALUES (?, 'thread-x', ?, 'finished', 't-9', 'not json', 'x', 'x')",
+			[id, SITE],
+		);
+		const { error, written } = await handleClaimed(id);
+		expect(error?.constructor?.name).toBe("PayloadParseError");
+		expect(link(id)).toEqual({ state: "finished", outcome: "not json" });
+		expect(responses(id)).toBe(0);
+		expect(written).toHaveLength(0);
+	});
+
+	it("announces the refusal reply only after the link and reply are committed", async () => {
+		const id = randomUUID();
+		queueWake(id);
+		const seen: Array<{ inTx: boolean; state: string | undefined; replies: number }> = [];
+		const { written } = await handleClaimed(id, SITE, undefined, () =>
+			seen.push({ inTx: db.inTransaction, state: link(id)?.state, replies: responses(id) }),
+		);
+		expect(written).toHaveLength(1);
+		expect(seen).toEqual([{ inTx: false, state: "refused", replies: 1 }]);
+	});
+
 	it("refuses an external wake that lacks the owner, without a default", async () => {
 		const wake = externalWake();
 		delete wake.owner_user_id;

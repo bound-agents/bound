@@ -7,6 +7,10 @@ import {
 	validateColumnName,
 } from "./change-log.js";
 import { applyExternalWakeSendsSchema } from "./external-wake-sends";
+import {
+	applyExternalWakeTurnsRetention,
+	applyExternalWakeTurnsSchema,
+} from "./external-wake-turns";
 import { CANONICAL_RELATIONS } from "./memory-relations";
 import { bucketSqlExpression } from "./row-buckets.js";
 
@@ -723,6 +727,8 @@ export function applyDurableWorkSchema(db: Database): void {
 		ON durable_work(expires_at) WHERE expires_at IS NOT NULL`);
 	// The sender's record of each external wake, written with its durable_work row.
 	applyExternalWakeSendsSchema(db);
+	// The route host's link from each external wake it claimed to its turn.
+	applyExternalWakeTurnsSchema(db);
 }
 
 /**
@@ -1784,6 +1790,7 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 	// relay_cycles (retained telemetry) is created unconditionally below.
 
 	applyDurableWorkSchema(db);
+	applyExternalWakeTurnsRetention(db);
 	db.run(`
 		CREATE TABLE IF NOT EXISTS relay_cycles (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -2,6 +2,7 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { PASSIVE_INTAKE_KINDS, RPC_REQUEST_TTL_MS, type TypedEventEmitter } from "@bound/shared";
 import { trace } from "@opentelemetry/api";
+import { recordExternalWakeClaim } from "./external-wake-turns";
 import { withCoreSpan } from "./telemetry";
 
 let durableWorkEventBus: TypedEventEmitter | null = null;
@@ -231,6 +232,8 @@ export function claimLocalDurableWork(
 				 WHERE id = ? AND claim_state = 'pending'`,
 				[token, now, token, row.id],
 			);
+			// Piece 13 step 3: an external wake's link is written with its claim.
+			recordExternalWakeClaim(db, row, now);
 			db.exec("COMMIT");
 			return {
 				...row,
@@ -335,6 +338,7 @@ export function claimDurableWorkByIds(
 					`UPDATE durable_work SET claim_state = 'processing', claim_token = ?, claimed_at = ?, attempt_count = attempt_count + 1 WHERE id = ? AND claim_state = 'pending'`,
 					[token, now, row.id],
 				);
+				recordExternalWakeClaim(db, row, now);
 				claimed.push({
 					...row,
 					claim_state: "processing",
