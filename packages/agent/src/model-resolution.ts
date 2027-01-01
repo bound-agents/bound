@@ -856,7 +856,7 @@ function resolveModelRoute(
 			const unmet = caps
 				? getUnmetCapabilities(caps, requirements)
 				: Object.keys(requirements).filter(
-						(key) => key !== "caller_runs_tools" && key !== "whole_turn",
+						(key) => key !== "caller_runs_tools" && key !== "whole_turn" && key !== "agent_loop",
 					);
 
 			if (unmet.length > 0) {
@@ -1241,7 +1241,7 @@ function describeUnavailableRemoteRoutes(
 /** The requirement fields `turnModeExcludes` reads besides modality. */
 type TurnModeRequirements = Pick<
 	CapabilityRequirements,
-	"tool_use" | "caller_runs_tools" | "whole_turn"
+	"tool_use" | "caller_runs_tools" | "whole_turn" | "agent_loop"
 >;
 
 function turnModeFilter(
@@ -1253,6 +1253,7 @@ function turnModeFilter(
 		tool_use: turn?.tool_use,
 		caller_runs_tools: turn?.caller_runs_tools,
 		whole_turn: turn?.whole_turn,
+		agent_loop: turn?.agent_loop,
 	};
 }
 

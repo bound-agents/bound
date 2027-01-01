@@ -510,6 +510,13 @@ export interface CapabilityRequirements {
 	 * it only on a run's first resolution (`firstResolution`).
 	 */
 	whole_turn?: boolean;
+	/**
+	 * The request is an agent loop's turn, with or without tools. It excludes an
+	 * `external` route unless `whole_turn` is set (R-ET20, R-ET34), so a loop
+	 * without tools never receives an ordinary chat request on one. Not a
+	 * capability: only `turnModeExcludes` reads it, and it never leaves this host.
+	 */
+	agent_loop?: boolean;
 }
 
 /**
@@ -539,7 +546,8 @@ export function turnModeExcludes(
 	if (requirements?.caller_runs_tools === true || requirements?.modality === "decision") {
 		return true;
 	}
-	return requirements?.tool_use === true && requirements.whole_turn !== true;
+	const loopTurn = requirements?.tool_use === true || requirements?.agent_loop === true;
+	return loopTurn && requirements?.whole_turn !== true;
 }
 
 /**

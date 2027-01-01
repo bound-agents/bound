@@ -79,6 +79,7 @@ import {
 	getResolvedModelId,
 	getResolvedRouteId,
 	insertThreadMessage,
+	markAgentLoop,
 	parseContentBlocks,
 	resolveToolAnnotations,
 	serializeAssistantText,
@@ -908,7 +909,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 
 		this.setPhase("ASSEMBLE_CONTEXT");
 		const hasTools = !!(this.config.tools && this.config.tools.length > 0);
-		this.requirements = deriveCapabilityRequirements(this.ctx.db, this.config.threadId, hasTools);
+		// Marked as a loop's turn, not inferred from its tools (S5b, R-ET20).
+		this.requirements = markAgentLoop(
+			deriveCapabilityRequirements(this.ctx.db, this.config.threadId, hasTools),
+			this.config.noTools === true,
+		);
 		// §5.4: a model hint of the form `logical_model@RouteId` hard-pins the route
 		// (failover + substitution disabled). §5.3: an unpinned call resolves
 		// thread-sticky, reusing the thread's last ok route while it is warm+eligible.

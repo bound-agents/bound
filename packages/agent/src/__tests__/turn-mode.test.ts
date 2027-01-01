@@ -11,6 +11,7 @@ import {
 	turnModeExcludes,
 } from "@bound/llm";
 import { hostModelsSchema, type Logger, TypedEventEmitter } from "@bound/shared";
+import { markAgentLoop } from "../agent-loop-utils";
 import { resolveModel } from "../model-resolution";
 import { RelayProcessor } from "../relay-processor";
 import { findAnyRemoteModel, findEligibleHostsByModel } from "../relay-router";
@@ -819,5 +820,124 @@ describe("whole_turn admission flag (D9-1, R-ET20)", () => {
 		expect(first.kind === "error" && first.reason).toBe("transient-unavailable");
 		const alone = resolveModel("m", router([]), db, "local-site", WT);
 		expect(alone.kind === "error" && alone.reason).toBe("capability-mismatch");
+	});
+});
+
+// Step 9 S5b: a loop marks its requirements (`agent_loop`) instead of the
+// exclusion being inferred from its tools, so a loop turn without tools never
+// lands on an external route without `whole_turn` (R-ET20, R-ET34).
+describe("agent_loop mark (S5b)", () => {
+	const LOOP = { agent_loop: true } as const;
+	const FIRST = { firstResolution: true } as const;
+
+	it("markAgentLoop marks every loop and never keeps whole_turn on a run without tools", () => {
+		expect(markAgentLoop(undefined, false)).toEqual({ agent_loop: true });
+		expect(markAgentLoop({ tool_use: true, whole_turn: true }, false)).toEqual({
+			tool_use: true,
+			whole_turn: true,
+			agent_loop: true,
+		});
+		const poke = markAgentLoop({ vision: true, whole_turn: true }, true);
+		expect(poke).toEqual({ vision: true, agent_loop: true });
+		expect(turnModeExcludes("external", poke)).toBe(true);
+	});
+
+	it("turnModeExcludes: the mark excludes an external route unless whole_turn is set", () => {
+		expect(turnModeExcludes("external", LOOP)).toBe(true);
+		expect(turnModeExcludes("external", { ...LOOP, whole_turn: false })).toBe(true);
+		expect(turnModeExcludes("external", { ...LOOP, whole_turn: true })).toBe(false);
+		expect(turnModeExcludes("native", LOOP)).toBe(false);
+		expect(turnModeExcludes("external", {})).toBe(false);
+	});
+
+	it("a loop resolution without tools skips a local external route for a native sibling", () => {
+		const r = router([
+			{ id: "a-ext", turnMode: "external", logicalModel: "shared" },
+			{ id: "b-native", logicalModel: "shared" },
+		]);
+		const res = resolveModel("shared", r, db, "local-site", LOOP);
+		expect(res.kind === "local" && res.modelId).toBe("b-native");
+		const wt = resolveModel("shared", r, db, "local-site", { ...LOOP, whole_turn: true }, FIRST);
+		expect(wt.kind === "local" && wt.modelId).toBe("a-ext");
+	});
+
+	it("a loop resolution without tools skips a remote external route", () => {
+		insertHost("new", [
+			{ id: "m", route_id: "new:test:m", turn_mode: "external", capabilities: CAPS },
+		]);
+		const res = resolveModel("m", router([]), db, "local-site", LOOP);
+		expect(res.kind === "error" && res.reason).toBe("capability-mismatch");
+		expect(findEligibleHostsByModel(db, "m", "local-site", LOOP).ok).toBe(false);
+		expect(findAnyRemoteModel(db, "local-site", LOOP).ok).toBe(false);
+	});
+
+	it("unavailable-route text never names an external route for a loop without tools", () => {
+		const old = new Date(Date.now() - 24 * 3600_000).toISOString();
+		db.run(
+			"INSERT INTO hosts (site_id, host_name, models, online_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, 0)",
+			[
+				"gone",
+				"host-gone",
+				JSON.stringify([{ id: "ext", route_id: "gone:test:ext", capabilities: CAPS }]),
+				old,
+				old,
+			],
+		);
+		const r = router([{ id: "ext", turnMode: "external" }]);
+		r.recordRouteFailure("ext", { errorKind: "server" });
+		const res = resolveModel("ext", r, db, "local-site", LOOP);
+		expect(res.kind === "error" && res.reason).toBe("transient-unavailable");
+		if (res.kind === "error") {
+			expect(res.error).toContain("gone:test:ext");
+			expect(res.error).not.toContain("local-site:test:ext");
+		}
+	});
+
+	it("the mark is not a capability: a backend with no capability record resolves as without it", () => {
+		const solo = chatBackend();
+		const r = new ModelRouter(new Map([["solo", solo]]), "solo");
+		(r as unknown as { effectiveCaps: Map<string, unknown> }).effectiveCaps.delete("solo");
+		const plain = resolveModel("solo", r, db, "local-site", {});
+		expect(resolveModel("solo", r, db, "local-site", LOOP)).toEqual(plain);
+		const tools = resolveModel("solo", r, db, "local-site", { tool_use: true });
+		expect(resolveModel("solo", r, db, "local-site", { ...LOOP, tool_use: true })).toEqual(tools);
+	});
+
+	it("without an external route the mark changes no result, text, reason or recovery", () => {
+		applyMetricsSchema(db);
+		const shapes: Array<Record<string, boolean>> = [{}, { tool_use: true }, { vision: true }];
+		const old = new Date(Date.now() - 24 * 3600_000).toISOString();
+		db.run(
+			"INSERT INTO hosts (site_id, host_name, models, online_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, 0)",
+			[
+				"gone",
+				"host-gone",
+				JSON.stringify([{ id: "off", route_id: "gone:test:off", capabilities: CAPS }]),
+				old,
+				old,
+			],
+		);
+		insertHost("live", [{ id: "rem", route_id: "live:test:rem", capabilities: CAPS }]);
+		const r = router([
+			{ id: "a", logicalModel: "shared" },
+			{ id: "b", logicalModel: "shared" },
+			{ id: "cool" },
+		]);
+		r.recordRouteFailure("cool", { errorKind: "server" });
+		for (const shape of shapes) {
+			for (const hint of [undefined, "shared", "cool", "off", "rem", "nope"]) {
+				for (const prefs of [undefined, { threadId: "t" }, { sameLogicalModelOnly: true }]) {
+					const strip = (x: ReturnType<typeof resolveModel>) => {
+						const { backend: _b, ...rest } = x as { backend?: unknown };
+						return rest;
+					};
+					expect(
+						strip(resolveModel(hint, r, db, "local-site", { ...shape, agent_loop: true }, prefs)),
+					).toEqual(strip(resolveModel(hint, r, db, "local-site", shape, prefs)));
+				}
+			}
+		}
+		expect(r.getEarliestCapableRecovery(LOOP)).toBe(r.getEarliestCapableRecovery({}));
+		expect(r.listEligible(LOOP).map((b) => b.id)).toEqual(r.listEligible({}).map((b) => b.id));
 	});
 });

@@ -316,6 +316,20 @@ export function deriveCapabilityRequirements(
 	return Object.keys(req).length > 0 ? req : undefined;
 }
 
+/**
+ * An agent loop's requirements, marked as a loop's whatever its tools
+ * (R-ET20, R-ET34): an `external` route is excluded unless `whole_turn` is
+ * honoured. A `noTools` run (only cache-warm pokes set it) never keeps `whole_turn`.
+ */
+export function markAgentLoop(
+	requirements: CapabilityRequirements | undefined,
+	noTools: boolean,
+): CapabilityRequirements {
+	const marked: CapabilityRequirements = { ...requirements, agent_loop: true };
+	if (noTools) delete marked.whole_turn;
+	return marked;
+}
+
 export interface DbMessageRow {
 	id: string;
 	thread_id: string;
