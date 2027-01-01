@@ -916,6 +916,12 @@ describe("RelayProcessor - handleNotifyWakeup", () => {
 		return row ? Date.parse(row.expires_at) - Date.parse(row.created_at) : null;
 	};
 	const WEEK = 7 * 24 * 60 * 60 * 1000;
+	// expires_at is computed just before the insert stamps created_at, so the
+	// stored lifetime can be a few milliseconds short, never long.
+	const expectLifetime = (actual: number | null, expected: number) => {
+		expect(actual).toBeLessThanOrEqual(expected);
+		expect(actual).toBeGreaterThan(expected - 1_000);
+	};
 
 	it("sends the answer of a settled link with the 7 day expiry", async () => {
 		const id = randomUUID();
@@ -926,14 +932,14 @@ describe("RelayProcessor - handleNotifyWakeup", () => {
 			[id, SITE, JSON.stringify(outcome)],
 		);
 		await handleClaimed(id);
-		expect(lifetime(id, "result")).toBe(WEEK);
+		expectLifetime(lifetime(id, "result"), WEEK);
 	});
 
 	it("sends a refusal with the 7 day expiry", async () => {
 		const id = randomUUID();
 		queueWake(id);
 		await handleClaimed(id);
-		expect(lifetime(id, "error")).toBe(WEEK);
+		expectLifetime(lifetime(id, "error"), WEEK);
 	});
 
 	it("keeps the 5 minute expiry on a response to any other request", async () => {
@@ -954,7 +960,7 @@ describe("RelayProcessor - handleNotifyWakeup", () => {
 		const handle = processor.start(10);
 		await waitFor(() => readResponse(db, id, "error") !== null);
 		handle.stop();
-		expect(lifetime(id, "error")).toBe(5 * 60 * 1000);
+		expectLifetime(lifetime(id, "error"), 5 * 60 * 1000);
 	});
 
 	it("rolls the refusal back with its reply: a throwing writeResponse leaves no rows, emits nothing", async () => {
