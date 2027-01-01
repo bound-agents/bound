@@ -17,12 +17,14 @@ import {
 	createAgentTools,
 	createBuiltInTools,
 	createCallerFs,
+	deliverPendingAuxNotifications,
 	dispatchAwaitableClientTool,
 	extractAssistantText,
 	hostOperatorUserId,
 	isRelayRequest,
 	MainAgentLoop,
 	resolveClientSessionHost,
+	resolveReadScope,
 	resolveTopologyRole,
 	trackFilePath,
 	WebSearchService,
@@ -49,6 +51,8 @@ import {
 	snapshotWorkspace,
 } from "@bound/sandbox";
 import type { DaemonControl, NetworkPolicyLayer } from "@bound/shared";
+import { createAuxExternalTurn } from "./aux-external-turn.js";
+import type { ExternalTurnDeps } from "./external-turn-deps.js";
 import type { SandboxResult } from "./sandbox.js";
 
 /** Keep the file-to-thread record with the thread that made an edit another writer's save stored. */
@@ -141,6 +145,8 @@ export interface AgentLoopFactory {
 	createAuxLoopRunner(parent: AuxLoopParentContext): NonNullable<ToolContext["auxLoopRunner"]>;
 	/** Process-wide background tool runner (#384) shared by every loop. */
 	backgroundTools: BackgroundToolManager;
+	/** #1085 S5f: the process's external-turn holder, once `initServer` built it. */
+	attachExternalTurnDeps?(deps: ExternalTurnDeps): void;
 }
 
 /**
@@ -253,6 +259,15 @@ function describeWithheldClientTools(withheld: string[]): string {
 	return `This aux identity's tool allowlist withholds these tools that the dispatching client session offers: ${withheld.map((n) => `\`${n}\``).join(", ")}. They are absent by configuration, not by fault. If the errand needs one (for example a host shell to run commands), report that as a tooling boundary rather than working around it.`;
 }
 
+/**
+ * #1085 S5f (Q1): an errand that may have run says so in its error, so a caller (a Yard
+ * program, the parent model) does not retry it blindly.
+ */
+function mayHaveRunText(error: string | undefined, mayHaveRun: boolean): string | undefined {
+	if (error === undefined || !mayHaveRun || /may have run/i.test(error)) return error;
+	return `${error}; it may have run on the route host, so do not run it again blindly`;
+}
+
 function resolveMemoryLimits(appContext: AppContext): ToolContext["memoryLimits"] {
 	const result = appContext.optionalConfig.memory;
 	if (!result?.ok || !result.value) return undefined;
@@ -279,6 +294,8 @@ export function createAgentLoopFactory(
 	webTools?: { resolveVaultKey?: VaultKeyResolver | null; webSearch?: WebSearchService },
 	rolloutHubSiteId?: string | null,
 ): AgentLoopFactory {
+	// #1085 S5f: set by initServer; foreground aux runs hand their turn to it once present.
+	let externalTurnDeps: ExternalTurnDeps | null = null;
 	// #169: one web search service per process so provider affinity and
 	// cooldowns hold across every loop (main and aux).
 	const resolveVaultKey = webTools?.resolveVaultKey ?? null;
@@ -686,6 +703,44 @@ export function createAgentLoopFactory(
 				undefined,
 			);
 
+			// #1085 S5f: a foreground errand's turn, owned by its seed (a background run brings
+			// its own). No deadline: the parent's cancel, timeout or Yard tree stops it.
+			const deps = externalTurnDeps;
+			const seedMessageId = params.seedMessageId;
+			const foreground =
+				!params.externalTurn && deps && seedMessageId
+					? createAuxExternalTurn({
+							deps,
+							db: appContext.db,
+							siteId: appContext.siteId,
+							logger: appContext.logger,
+							seedMessageId,
+							ownerUserId: params.userId,
+							...(params.effort !== undefined && { effort: params.effort }),
+							fileReadScope: () => {
+								const scope = resolveReadScope(appContext.db, {
+									threadId: params.threadId,
+									operatorUserId: webToolCtx.operatorUserId,
+								});
+								return scope === "all" || scope === null ? scope : [...scope].sort();
+							},
+							...(auxAbortSignal && { stopSignal: auxAbortSignal }),
+							stopOnExecutorTimeout: true,
+							triggerMessageIds: [seedMessageId],
+							// #559: the parent's watchdog, fed only on progress during the wait.
+							...(parent.onActivity && { onActivity: parent.onActivity }),
+							deliverNotifications: () =>
+								deliverPendingAuxNotifications({
+									db: appContext.db,
+									siteId: appContext.siteId,
+									hostName: appContext.hostName,
+									threadId: params.threadId,
+									logger: appContext.logger,
+									eventBus: appContext.eventBus,
+								}),
+						})
+					: null;
+			const externalTurn = params.externalTurn ?? foreground?.hook;
 			const auxLoop = new AuxAgentLoop(appContext, auxSandbox, modelRouter, {
 				threadId: params.threadId,
 				userId: params.userId,
@@ -714,10 +769,17 @@ export function createAgentLoopFactory(
 				abortSignal: auxAbortSignal,
 				// #559: aux turns are progress on the parent's behalf.
 				onActivity: parent.onActivity,
-				...(params.externalTurn && { externalTurn: params.externalTurn }),
+				...(externalTurn && { externalTurn }),
 			});
 
 			const loopResult = await auxLoop.run();
+			const end =
+				loopResult.externalTurn !== undefined || loopResult.mayHaveRun === true
+					? {
+							...(loopResult.externalTurn && { externalTurn: loopResult.externalTurn }),
+							...(loopResult.mayHaveRun === true && { mayHaveRun: true }),
+						}
+					: undefined;
 
 			// Extended-thinking and tool-use turns persist a ContentBlock[] transcript
 			// for provider replay. An aux result is its final visible assistant text,
@@ -733,13 +795,15 @@ export function createAgentLoopFactory(
 				// An aborted outcome names its cause (executor deadline, inactivity
 				// watchdog, ...) so the aux tool metadata and an enclosing Yard
 				// failure report it instead of an unexplained abort.
-				error:
+				error: mayHaveRunText(
 					loopResult.outcome === "aborted"
 						? (loopResult.error ??
-							(loopResult.abortReason
-								? `auxiliary agent loop was aborted: ${loopResult.abortReason}`
-								: "auxiliary agent loop was aborted"))
+								(loopResult.abortReason
+									? `auxiliary agent loop was aborted: ${loopResult.abortReason}`
+									: "auxiliary agent loop was aborted"))
 						: loopResult.error,
+					loopResult.mayHaveRun === true,
+				),
 				...(loopResult.refusal !== undefined && { refusal: loopResult.refusal }),
 				// A parent-cancel abort is fatal to an enclosing Yard run: the typed
 				// flag lets the aux tool mark it so Yard stops dispatching waves. An
@@ -752,10 +816,10 @@ export function createAgentLoopFactory(
 				(loopResult.mayHaveRun !== true || loopResult.externalTurn?.kind === "stopped")
 					? { aborted: true, ...(loopResult.mayHaveRun === true && { mayHaveRun: true }) }
 					: {}),
-				...((loopResult.externalTurn !== undefined || loopResult.mayHaveRun === true) && {
-					externalTurnEnd: {
-						...(loopResult.externalTurn && { externalTurn: loopResult.externalTurn }),
-						...(loopResult.mayHaveRun === true && { mayHaveRun: true }),
+				...(end && { externalTurnEnd: end }),
+				...(foreground && {
+					settle: (write: () => void) => {
+						foreground.finish(end ?? {}, write);
 					},
 				}),
 			};
@@ -873,6 +937,9 @@ export function createAgentLoopFactory(
 		});
 	};
 	factory.createAuxLoopRunner = createAuxLoopRunner;
+	factory.attachExternalTurnDeps = (deps: ExternalTurnDeps) => {
+		externalTurnDeps = deps;
+	};
 	factory.backgroundTools = backgroundTools;
 	return factory;
 }

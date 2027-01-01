@@ -7,6 +7,7 @@ import {
 	hasForegroundAuxParentResult,
 	listUnsettledForegroundAuxSeeds,
 	resolveDeferredToolResult,
+	retireRunExternalWakes,
 	withTx,
 	writeMessageMetadata,
 } from "@bound/core";
@@ -62,7 +63,7 @@ export function recoverForegroundAuxErrands(params: {
 	for (const seed of listUnsettledForegroundAuxSeeds(db, siteId)) {
 		try {
 			if (hasForegroundAuxParentResult(db, seed)) {
-				writeMessageMetadata(db, seed.seedMessageId, { foreground_settled: true }, siteId);
+				settleSeed(db, seed.seedMessageId, siteId);
 				outcome.settled++;
 				continue;
 			}
@@ -73,7 +74,7 @@ export function recoverForegroundAuxErrands(params: {
 				parent.agent_id !== null ||
 				(cancelledAt !== null && cancelledAt >= seed.seededAt)
 			) {
-				writeMessageMetadata(db, seed.seedMessageId, { foreground_settled: true }, siteId);
+				settleSeed(db, seed.seedMessageId, siteId);
 				outcome.dropped++;
 				continue;
 			}
@@ -123,4 +124,16 @@ export function recoverForegroundAuxErrands(params: {
 		}
 	}
 	return outcome;
+}
+
+/**
+ * #1085 S5f: a seed marked settled also retires its settled, untaken external wakes in the
+ * same transaction (a cancelled parent, an abort after a drain, a runner that threw), so no
+ * later run resumes them. A wake still running is left for its own waiter.
+ */
+function settleSeed(db: Database, seedMessageId: string, siteId: string): void {
+	withTx(db, () => {
+		retireRunExternalWakes(db, "aux", seedMessageId);
+		writeMessageMetadata(db, seedMessageId, { foreground_settled: true }, siteId);
+	});
 }

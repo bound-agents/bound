@@ -814,6 +814,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		...(deps.externalWakeMinVersion !== undefined && { minVersion: deps.externalWakeMinVersion }),
 	});
 	scanIntervalStops.push(() => externalTurnDeps.close());
+	// #1085 S5f: foreground aux runs take their external turn from the same holder.
+	agentLoopFactory.attachExternalTurnDeps?.(externalTurnDeps);
 	const handleMessageTracker = new HandleMessageTracker();
 	handleMessageTracker.startWatchdog();
 

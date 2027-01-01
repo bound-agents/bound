@@ -500,6 +500,7 @@ async function handleInvoke(
 					instructions: input.instructions,
 					userId: parentInfo.user_id,
 					parentThreadId: ctx.threadId,
+					seedMessageId: messageId,
 					...(dispatchSignal ? { abortSignal: dispatchSignal } : {}),
 				});
 			} catch (error) {
@@ -547,10 +548,13 @@ async function handleInvoke(
 				const reason = result.error ?? "parent loop was aborted";
 				const content = `Error: auxiliary agent '${input.name}' was aborted: ${reason}`;
 				if (recoverable && result.mayHaveRun === true) {
-					settleForegroundSeed(ctx, messageId, {
-						foreground_report: { content, is_error: true },
-					});
-				}
+					settleForegroundSeed(
+						ctx,
+						messageId,
+						{ foreground_report: { content, is_error: true } },
+						result.settle,
+					);
+				} else settleForegroundSeed(ctx, messageId, null, result.settle);
 				return {
 					content,
 					metadata: {
@@ -580,10 +584,13 @@ async function handleInvoke(
 					typeof outcome.content === "string"
 						? outcome.content
 						: extractAssistantText(JSON.stringify(outcome.content));
-				settleForegroundSeed(ctx, messageId, {
-					foreground_report: { content, is_error: content.startsWith("Error:") },
-				});
-			}
+				settleForegroundSeed(
+					ctx,
+					messageId,
+					{ foreground_report: { content, is_error: content.startsWith("Error:") } },
+					result.settle,
+				);
+			} else settleForegroundSeed(ctx, messageId, null, result.settle);
 			return outcome;
 		} finally {
 			ctx.eventBus.emit("aux:completed", {
@@ -597,14 +604,25 @@ async function handleInvoke(
 	return `Invoked auxiliary agent '${input.name}' — thread ${threadId} created and seeded with instructions. Agent ID: ${agent.id}. Parent: ${ctx.threadId}. Loop runner not available — thread is ready for manual execution.`;
 }
 
-/** Record how a foreground errand ended on its seed (#1082). A failed write only loses recovery. */
+/**
+ * Record how a foreground errand ended on its seed (#1082), inside `settle` when the run had an
+ * external turn (#1085 S5f): the report and the mark or retire share one write, so a failed
+ * write marks nothing. Null entries: nothing to store, the turn is still ended. A failed write
+ * only loses recovery.
+ */
 function settleForegroundSeed(
 	ctx: ToolContext,
 	seedMessageId: string,
-	entries: Record<string, unknown>,
+	entries: Record<string, unknown> | null,
+	settle?: (write: () => void) => void,
 ): void {
+	if (!entries && !settle) return;
+	const write = () => {
+		if (entries) writeMessageMetadata(ctx.db, seedMessageId, entries, ctx.siteId);
+	};
 	try {
-		writeMessageMetadata(ctx.db, seedMessageId, entries, ctx.siteId);
+		if (settle) settle(write);
+		else write();
 	} catch (error) {
 		ctx.logger.warn("[aux] Could not record a foreground errand's outcome on its seed", {
 			seedMessageId,

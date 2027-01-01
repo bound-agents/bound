@@ -71,7 +71,9 @@ describe("aux runner: an external turn that may have run (#1085 S5d)", () => {
 		const result = await run();
 		expect(result.aborted).toBeUndefined();
 		expect(result.mayHaveRun).toBeUndefined();
-		expect(result.error).toBe("external turn expired");
+		expect(result.error).toBe(
+			"external turn expired; it may have run on the route host, so do not run it again blindly",
+		);
 		expect(result.notStarted).toBeUndefined();
 		db.close();
 	});
@@ -103,7 +105,10 @@ describe("aux runner: an external turn that may have run (#1085 S5d)", () => {
 		const result = await run();
 		expect(result.aborted).toBe(true);
 		expect(result.mayHaveRun).toBe(true);
-		expect(result.error).toBe("auxiliary agent loop was aborted: external turn stopped");
+		// Q1: the text says it may have run, so a caller never retries it blindly.
+		expect(result.error).toBe(
+			"auxiliary agent loop was aborted: external turn stopped; it may have run on the route host, so do not run it again blindly",
+		);
 		db.close();
 	});
 

@@ -7,6 +7,7 @@ import {
 } from "@bound/agent";
 import {
 	ExecutorTimeoutError,
+	findHostRoutingRowById,
 	findRunExternalWake,
 	markExternalWakeOutcomeTaken,
 	retireRunExternalWakes,
@@ -39,7 +40,7 @@ export function createAuxExternalTurn(options: {
 	 * The native run's read scope (`resolveReadScope` for the aux thread, inherited from
 	 * its parent's caller identity). Never wider: a null scope reads shared files only.
 	 */
-	fileReadScope?: "all" | readonly string[] | null;
+	fileReadScope?: ReadScope | (() => ReadScope);
 	/** The run's own limit (epoch ms). */
 	deadline?: number;
 	/**
@@ -47,6 +48,11 @@ export function createAuxExternalTurn(options: {
 	 * timeout does not (the waiter enforces `deadline` and asks the route host itself).
 	 */
 	stopSignal?: AbortSignal;
+	/**
+	 * Foreground runs: the signal is the parent's, and the run has no limit of its own, so
+	 * the parent's executor timeout stops the turn too (nothing else would end its wait).
+	 */
+	stopOnExecutorTimeout?: boolean;
 	/**
 	 * Delivers the aux thread's pending notifications as rows and returns their message
 	 * ids (`deliverPendingAuxNotifications`). Called before the first assemble and again
@@ -58,6 +64,12 @@ export function createAuxExternalTurn(options: {
 	 * absent: the seed.
 	 */
 	triggerMessageIds?: readonly string[];
+	/**
+	 * The parent's inactivity watchdog (#559). Fed only on evidence of progress during the
+	 * wait: a wake queued or changing state, a new heartbeat from its route host, or the
+	 * route host's answer that the turn is running. Idle time alone never feeds it.
+	 */
+	onActivity?: () => void;
 }): {
 	hook: ExternalTurnHook;
 	/**
@@ -74,9 +86,12 @@ export function createAuxExternalTurn(options: {
 	external(): boolean;
 } {
 	const { deps, db, siteId, seedMessageId } = options;
-	const userStop = userStopOf(options.stopSignal);
+	const userStop = options.stopOnExecutorTimeout
+		? options.stopSignal
+		: userStopOf(options.stopSignal);
 	const run = deps.forRun({ ...(userStop && { stopSignal: userStop }) });
 	const deliver = options.deliverNotifications ?? (() => []);
+	const progress = options.onActivity ? watchProgress(db, seedMessageId, options.onActivity) : null;
 	const signals = {
 		db,
 		siteId,
@@ -88,8 +103,8 @@ export function createAuxExternalTurn(options: {
 		...(run.stopSignal && { stopSignal: run.stopSignal }),
 		releaseSignal: run.releaseSignal,
 		requestStop: run.requestStop,
-		probe: run.probe,
-		routeWatch: run.routeWatch,
+		probe: progress ? progress.probe(run.probe) : run.probe,
+		routeWatch: progress ? progress.watch(run.routeWatch) : run.routeWatch,
 	};
 	let external = false;
 	/** S5f: the resume's read found nothing, so a native finish needs no second read. */
@@ -122,8 +137,7 @@ export function createAuxExternalTurn(options: {
 							triggers,
 							triggerCount: triggers.length,
 							ownerUserId: options.ownerUserId,
-							fileReadScope:
-								options.fileReadScope === "all" ? "all" : [...(options.fileReadScope ?? [])],
+							fileReadScope: wakeReadScope(options.fileReadScope),
 							thinkingLevel: isReasoningEffortLevel(options.effort) ? options.effort : "high",
 						}),
 					redirected: input.redirected,
@@ -175,6 +189,69 @@ export function createAuxExternalTurn(options: {
 		return true;
 	};
 	return { hook, finish, external: () => external };
+}
+
+type ReadScope = "all" | readonly string[] | null;
+
+type RouteWatch = ReturnType<ExternalTurnDeps["forRun"]>["routeWatch"];
+type Probe = ReturnType<ExternalTurnDeps["forRun"]>["probe"];
+
+/**
+ * #1085 S5f (#559): progress evidence during an external wait. The waiter asks the route
+ * watch once per poll; each ask reads the owner's record and the route host's row, and
+ * reports only a change: a wake queued or moved to another state, or a heartbeat newer
+ * than the last one seen (the first read is the baseline). The route host's beat is its
+ * `hosts.modified_at ?? online_at`, so any update to that host's row counts as liveness
+ * evidence, not strictly a heartbeat alone. A probe answer of `running` is progress too.
+ * Nothing here runs on a timer of its own.
+ */
+function watchProgress(db: Database, seedMessageId: string, onActivity: () => void) {
+	let lastWake: string | null = null;
+	const beats = new Map<string, string | null>();
+	const fire = () => {
+		try {
+			onActivity();
+		} catch {
+			// The watchdog's feed never breaks the wait.
+		}
+	};
+	const observe = (routeSiteId: string | null) => {
+		const record = findRunExternalWake(db, "aux", seedMessageId);
+		const wake = record ? `${record.wake_id}:${record.state}` : null;
+		let moved = wake !== null && wake !== lastWake;
+		lastWake = wake;
+		if (routeSiteId) {
+			const row = findHostRoutingRowById(db, routeSiteId);
+			const beat = row ? (row.modified_at ?? row.online_at) : null;
+			if (beats.has(routeSiteId) && beat !== null && beat !== beats.get(routeSiteId)) moved = true;
+			beats.set(routeSiteId, beat);
+		}
+		if (moved) fire();
+	};
+	return {
+		watch(watch: RouteWatch): RouteWatch {
+			const leaderLive = watch.leaderLive.bind(watch);
+			watch.leaderLive = (routeSiteId, now) => {
+				const live = leaderLive(routeSiteId, now);
+				observe(routeSiteId);
+				return live;
+			};
+			return watch;
+		},
+		probe(probe: Probe): Probe {
+			return async (target) => {
+				const answer = await probe(target);
+				if (answer === "running") fire();
+				return answer;
+			};
+		},
+	};
+}
+
+/** The wake's read scope; a thunk is read only when a wake is built (native runs never pay). */
+function wakeReadScope(scope: ReadScope | (() => ReadScope) | undefined): "all" | string[] {
+	const value = typeof scope === "function" ? scope() : scope;
+	return value === "all" ? "all" : [...(value ?? [])];
 }
 
 /** The executor's signal without its own timeout: only a user's cancel stops the turn. */

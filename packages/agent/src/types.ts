@@ -171,6 +171,8 @@ export interface ToolContext {
 		abortSignal?: AbortSignal;
 		/** #1085 S5f: the run's external-turn hook (background aux runs). */
 		externalTurn?: import("./external-turn-runner").ExternalTurnHook;
+		/** #1085 S5f: a foreground errand's seed, which owns its external turn. */
+		seedMessageId?: string;
 	}) => Promise<{
 		summary: string;
 		error?: string;
@@ -192,6 +194,11 @@ export interface ToolContext {
 			externalTurn?: { kind: string; take: string | null };
 			mayHaveRun?: boolean;
 		};
+		/**
+		 * #1085 S5f: a foreground run's end. Runs `write` (the stored report, or nothing) and
+		 * marks or retires the external turn in one transaction; a release writes nothing.
+		 */
+		settle?: (write: () => void) => void;
 	}>;
 	/**
 	 * Yard: lazy accessor for the unified tool registry the current loop
