@@ -72,6 +72,7 @@ import {
 	isBackgroundToolWake,
 	isHostReachable,
 	isMessageQueuedBefore,
+	LOCAL_WORK_TARGET,
 	listClientSessionSiteIdsByThreadId,
 	listThreadsWithPendingDispatch,
 	parkClaimsAwaitingThread,
@@ -381,27 +382,64 @@ const THREAD_CANCEL_FORWARD_TIMEOUT_MS = 15_000;
  * (one delivered late could stop a later turn) and is reported `unreachable`, except a
  * session-only host, which is skipped: an old session row says nothing about a running turn.
  * Only the cancel route calls this; a forwarded stop is applied locally and never forwarded.
+ * Piece 13 step 7 (R-ET73): with a `scope`, the only candidate is `scope.targetSiteId` (the
+ * wake's route host, treated as strong) and the payload carries `wake_id`, so that host stops
+ * that wake and nothing else on the thread. Without one, candidates and payload are unchanged.
  */
-function createThreadCancelForwarder(
+export function createThreadCancelForwarder(
 	deps: Pick<AppContext, "db" | "siteId" | "optionalConfig" | "logger">,
-	options: { timeoutMs?: number } = {},
+	options: {
+		timeoutMs?: number;
+		/** Review item 1: the route side for a wake this host routes to itself (no relay row). */
+		stopOwnExternalWake?: (
+			wakeId: string,
+			threadId: string,
+		) => Promise<import("@bound/shared").ThreadCancelAnswer>;
+	} = {},
 ): (
 	threadId: string,
 	boundary?: { client_id: string; last_seq: number },
+	scope?: { wakeId: string; targetSiteId: string },
 ) => Promise<ForwardedCancelReport[]> {
 	const timeoutMs = options.timeoutMs ?? THREAD_CANCEL_FORWARD_TIMEOUT_MS;
-	return async (threadId, boundary) => {
+	return async (threadId, boundary, scope) => {
 		const { db, siteId } = deps;
+		if (scope && (scope.targetSiteId === siteId || scope.targetSiteId === LOCAL_WORK_TARGET)) {
+			const target = scope.targetSiteId;
+			const host = findHostRoutingRowById(db, siteId)?.host_name ?? target;
+			if (!options.stopOwnExternalWake) return [{ site_id: target, host, status: "failed" }];
+			try {
+				const answer = await options.stopOwnExternalWake(scope.wakeId, threadId);
+				if (answer.status !== "applied") return [{ site_id: target, host, status: "failed" }];
+				return [
+					{
+						site_id: target,
+						host,
+						status: "answered",
+						run_stopped: answer.run_stopped,
+						stopped: answer.stopped,
+					},
+				];
+			} catch {
+				return [{ site_id: target, host, status: "failed" }];
+			}
+		}
 		const strong = new Set<string>();
-		const latest = findLatestTurnHostForThread(db, threadId);
-		if (latest) strong.add(latest);
-		if (findThreadAgentIdById(db, threadId)?.agent_id) {
-			const seed = findBackgroundAuxSeed(db, threadId);
-			if (seed) strong.add(seed.hostOrigin);
+		if (scope) {
+			strong.add(scope.targetSiteId);
+		} else {
+			const latest = findLatestTurnHostForThread(db, threadId);
+			if (latest) strong.add(latest);
+			if (findThreadAgentIdById(db, threadId)?.agent_id) {
+				const seed = findBackgroundAuxSeed(db, threadId);
+				if (seed) strong.add(seed.hostOrigin);
+			}
 		}
 		const candidates = new Set(strong);
-		for (const { site_id } of listClientSessionSiteIdsByThreadId(db, threadId)) {
-			candidates.add(site_id);
+		if (!scope) {
+			for (const { site_id } of listClientSessionSiteIdsByThreadId(db, threadId)) {
+				candidates.add(site_id);
+			}
 		}
 		candidates.delete(siteId);
 		if (candidates.size === 0) return [];
@@ -413,6 +451,7 @@ function createThreadCancelForwarder(
 			cancel_id: cancelId,
 			thread_id: threadId,
 			...(boundary && { boundary }),
+			...(scope && { wake_id: scope.wakeId }),
 			issued_at: new Date(issuedAt).toISOString(),
 			deadline: new Date(deadline).toISOString(),
 		});
@@ -557,6 +596,10 @@ export interface ServerDeps {
 		setThreadExecutor(executor: ThreadExecutor): void;
 		setWsRegistry(registry: ClientToolResolver): void;
 		setThreadCancelConsumer?(consumer: import("@bound/agent").ThreadCancelConsumer): void;
+		stopOwnExternalWake?(
+			wakeId: string,
+			threadId: string,
+		): Promise<import("@bound/shared").ThreadCancelAnswer>;
 		satelliteTransfers?: import("@bound/agent").RelayProcessor["satelliteTransfers"];
 	};
 	/**
@@ -873,6 +916,12 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			forwardThreadCancel: createThreadCancelForwarder(appContext, {
 				...(deps.threadCancelForwardTimeoutMs !== undefined && {
 					timeoutMs: deps.threadCancelForwardTimeoutMs,
+				}),
+				// R-ET73: a wake routed to this host is stopped here, through the route-side path.
+				...(relayProcessor.stopOwnExternalWake && {
+					stopOwnExternalWake: (wakeId: string, threadId: string) =>
+						relayProcessor.stopOwnExternalWake?.(wakeId, threadId) ??
+						Promise.resolve({ status: "failed" as const, error: "not wired" }),
 				}),
 			}),
 			reportCancelledErrand: (threadId, boundary, queuedBefore) => {

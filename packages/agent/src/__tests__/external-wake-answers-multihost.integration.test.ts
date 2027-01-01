@@ -14,6 +14,7 @@ import {
 	ExternalWakeMessageSweep,
 	endExternalTurn,
 	externalTurnInterruptedNoticeId,
+	insertDurableWork,
 	insertMessageRow,
 	openExternalTurn,
 	queueExternalWake,
@@ -594,3 +595,99 @@ async function online(hub: Hub, node: Node): Promise<void> {
 		...WAIT,
 	});
 }
+
+/** A thread_cancel for one wake, as the scoped forwarder writes it, delivered to `node`. */
+function deliverStop(node: Node, sender: string, wakeId: string): string {
+	const id = `stop-${Math.random().toString(36).slice(2)}`;
+	insertDurableWork(node.db, {
+		id,
+		target_site_id: node.siteId,
+		kind: "thread_cancel",
+		payload: JSON.stringify({
+			cancel_id: id,
+			thread_id: "t-1",
+			wake_id: wakeId,
+			issued_at: new Date().toISOString(),
+			deadline: new Date(Date.now() + 15_000).toISOString(),
+		}),
+		idempotency_key: `thread-cancel:${id}:${node.siteId}`,
+		source_site: sender,
+		expires_at: new Date(Date.now() + 60_000).toISOString(),
+		received_at: new Date().toISOString(),
+	});
+	node.eventBus.emit("relay:inbox", { ref_id: id, kind: "thread_cancel" });
+	return id;
+}
+
+const stopAnswer = (db: Database, id: string) => {
+	const row = db
+		.query("SELECT payload FROM durable_work WHERE ref_id = ? AND kind = 'result'")
+		.get(id) as { payload: string } | null;
+	return row ? JSON.parse(JSON.parse(row.payload).stdout) : null;
+};
+
+// Piece 13 step 7 (R-ET73): a stop for one external wake across connected hosts.
+describe("a stop for one external wake across connected hosts (step 7)", () => {
+	it("a stop while the wake waits on the hub: the wake arrives and no turn starts", async () => {
+		const { hub, origin, route } = await start();
+		run(origin);
+		await offline(hub, route);
+		queue(hub, origin, route, "task");
+		await waitFor({
+			description: "the starting host to record the wake accepted by the hub",
+			observe: () => sendState(origin.db),
+			isReady: (state) => state === "accepted",
+			...WAIT,
+		});
+		expect(route.db.query("SELECT 1 FROM durable_work WHERE id = ?").get(WAKE)).toBeNull();
+		run(route);
+		const stopId = deliverStop(route, origin.siteId, WAKE);
+		await waitFor({
+			description: "the route host to confirm the stop",
+			observe: () => stopAnswer(route.db, stopId),
+			isReady: (answer) => answer !== null,
+			...WAIT,
+		});
+		expect(stopAnswer(route.db, stopId)).toMatchObject({ status: "applied", run_stopped: true });
+		await online(hub, route);
+		await waitFor({
+			description: "the wake to reach the route host and be refused",
+			observe: () =>
+				route.db.query("SELECT claim_state FROM durable_work WHERE id = ?").get(WAKE) as {
+					claim_state: string;
+				} | null,
+			isReady: (row) => row?.claim_state === "consumed",
+			...WAIT,
+		});
+		expect(readExternalWakeTurn(route.db, WAKE)).toMatchObject({
+			state: "refused",
+			source_site: origin.siteId,
+		});
+		expect(turns(route.db)).toBe(0);
+	}, 30_000);
+
+	it("another turn on the same thread keeps running after a stop", async () => {
+		const { hub, route, origin } = await start();
+		run(route);
+		const now = new Date().toISOString();
+		route.db.run(
+			"INSERT INTO turns (id, thread_id, model_id, tokens_in, tokens_out, created_at, host_origin, deleted, status) VALUES ('native-1', 't-1', 'm', 1, 1, ?, ?, 0, 'open')",
+			[now, route.siteId],
+		);
+		const stopId = deliverStop(route, origin.siteId, WAKE);
+		// The route host is online: its answer may already have moved on to the hub or the sender.
+		const anywhere = () =>
+			stopAnswer(route.db, stopId) ?? stopAnswer(hub.db, stopId) ?? stopAnswer(origin.db, stopId);
+		await waitFor({
+			description: "the route host to confirm the stop",
+			observe: anywhere,
+			isReady: (answer) => answer !== null,
+			...WAIT,
+		});
+		expect(anywhere()).toMatchObject({ status: "applied", run_stopped: true });
+		expect(route.db.query("SELECT status FROM turns WHERE id = 'native-1'").get()).toEqual({
+			status: "open",
+		});
+		expect(readExternalWakeTurn(route.db, WAKE)?.state).toBe("refused");
+	}, 30_000);
+});

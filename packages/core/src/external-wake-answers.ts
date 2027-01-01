@@ -271,12 +271,20 @@ export async function awaitExternalWakeOutcome(
 
 async function awaitFinalMessage(
 	db: Database,
-	entry: { turn_id: string | null; answer_status: string | null; final_message_id: string | null },
+	entry: {
+		turn_id: string | null;
+		answer_status: string | null;
+		final_message_id: string | null;
+		modified_at: string;
+	},
 	messageWaitMs: number,
 	pollMs: number,
 	signal: AbortSignal | undefined,
 ): Promise<ExternalWakeWaitOutcome> {
-	const deadline = Date.now() + messageWaitMs;
+	// R-ET171: the window runs from the answer's acceptance (the record's last write), so a
+	// waiter started again (after the run's limit aborted the first one) never gets a new one.
+	const acceptedAt = Date.parse(entry.modified_at);
+	const deadline = (Number.isFinite(acceptedAt) ? acceptedAt : Date.now()) + messageWaitMs;
 	let message = readFinalMessage(db, entry.final_message_id);
 	while (!message && Date.now() < deadline && !signal?.aborted) {
 		await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())), signal);
@@ -290,4 +298,193 @@ async function awaitFinalMessage(
 		status: entry.answer_status,
 		message,
 	};
+}
+
+/**
+ * R-ET73: how long the starting host waits for the route host's answer to a stop. The
+ * thread_cancel forwarder (THREAD_CANCEL_FORWARD_TIMEOUT_MS in the cli, 15 s) starts its own
+ * deadline slightly after this wait starts, so this is that deadline plus a margin: an answer
+ * the forwarder still accepts is never cut off here. It only guards an adapter that never
+ * settles.
+ */
+export const EXTERNAL_WAKE_STOP_WAIT_MS = 15_000 + 2_000;
+
+export type ExternalWakeRunOutcome = ExternalWakeWaitOutcome | { outcome: "timed_out" };
+
+export interface ExternalWakeRunOptions extends Omit<ExternalWakeWaitOptions, "signal"> {
+	/** The run's own time limit (epoch ms); none for a message turn, which has no limit. */
+	deadline?: number;
+	/** The caller's stop (a cancelled task, a shutdown that ends the run): stops the turn. */
+	stopSignal?: AbortSignal;
+	/** Releases the waiter only (a restart of this host): the turn is still wanted, never stopped. */
+	releaseSignal?: AbortSignal;
+	/**
+	 * Ask the route host to stop the turn through thread_cancel (#1077). True only when the
+	 * route host confirmed it applied the stop; anything else (no answer, expired, failed,
+	 * unreachable, a throw) is unconfirmed.
+	 */
+	requestStop: (target: {
+		threadId: string;
+		routeSiteId: string | null;
+		wakeId: string;
+	}) => Promise<boolean>;
+	stopWaitMs?: number;
+}
+
+/** One line of the thread_cancel forwarder's report (#1077), as the adapter reads it. */
+export interface ExternalWakeStopForwardReport {
+	site_id: string;
+	status: "answered" | "expired" | "failed" | "no_answer" | "unreachable" | "unsupported";
+	run_stopped?: boolean;
+}
+
+/**
+ * Step 7 item 3, starting host: the `requestStop` for {@link awaitExternalWakeRun}, built on
+ * the existing thread_cancel forwarder. It asks only the wake's route host, with the wake_id
+ * (so the route host stops that wake and nothing else on the thread), and is true only when
+ * that host answered with `run_stopped`. No route host, any other report, or a throw: false.
+ * Not wired into task or aux runs (step 9).
+ */
+export function createExternalWakeStopRequest(
+	forward: (
+		threadId: string,
+		boundary: undefined,
+		scope: { wakeId: string; targetSiteId: string },
+	) => Promise<ExternalWakeStopForwardReport[]>,
+): ExternalWakeRunOptions["requestStop"] {
+	return async ({ threadId, routeSiteId, wakeId }) => {
+		if (!routeSiteId) return false;
+		try {
+			const reports = await forward(threadId, undefined, { wakeId, targetSiteId: routeSiteId });
+			return reports.some(
+				(r) => r.site_id === routeSiteId && r.status === "answered" && r.run_stopped === true,
+			);
+		} catch {
+			return false;
+		}
+	};
+}
+
+async function confirmStop(
+	requestStop: ExternalWakeRunOptions["requestStop"],
+	target: { threadId: string; routeSiteId: string | null; wakeId: string },
+	waitMs: number,
+): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			requestStop(target).then((confirmed) => confirmed === true),
+			new Promise<boolean>((resolve) => {
+				timer = setTimeout(() => resolve(false), waitMs);
+			}),
+		]);
+	} catch {
+		return false;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+function settleExternalWakeStopped(db: Database, wakeId: string, from: string): boolean {
+	return (
+		db
+			.query(
+				`UPDATE external_wake_sends SET state = 'stopped', transfer_token = NULL, modified_at = ?
+				 WHERE wake_id = ? AND state = ? RETURNING wake_id`,
+			)
+			.get(new Date().toISOString(), wakeId, from) !== null
+	);
+}
+
+/**
+ * Step 7 (R-ET73), starting host: {@link awaitExternalWakeOutcome} under the run's own
+ * time limit. When the limit passes, or `stopSignal` fires, and no answer has been
+ * accepted, the route host is asked to stop the turn (`requestStop`, thread_cancel) and
+ * its answer is awaited for at most `stopWaitMs`. An answer accepted meanwhile wins. A
+ * confirmed stop settles the record `stopped` (reported `timed_out` for the limit,
+ * `stopped` for the caller's stop); an unconfirmed one settles it `interrupted` with the
+ * R-ET168 notice. Each settle is one CAS, so the record settles once; settled records
+ * are never sent again. A `queued` wake never left, so it settles `stopped` without a
+ * request. An answer accepted before the limit (final message still syncing) is never
+ * stopped. `releaseSignal` ends the wait with `aborted` and leaves the turn running. A
+ * message turn has no limit: deadline and stopSignal are ignored.
+ */
+export async function awaitExternalWakeRun(
+	db: Database,
+	wakeId: string,
+	siteId: string,
+	logger: ExternalWakeAnswerLogger,
+	options: ExternalWakeRunOptions,
+): Promise<ExternalWakeRunOutcome> {
+	const { deadline, stopSignal, releaseSignal, requestStop, stopWaitMs, ...wait } = options;
+	const release = { ...wait, signal: releaseSignal };
+	const first = readExternalWakeSend(db, wakeId);
+	if (first?.turn_kind === "message")
+		return awaitExternalWakeOutcome(db, wakeId, siteId, logger, release);
+
+	const limit = new AbortController();
+	let timedOut = false;
+	const timer =
+		deadline === undefined
+			? undefined
+			: setTimeout(
+					() => {
+						timedOut = true;
+						limit.abort();
+					},
+					Math.max(0, deadline - Date.now()),
+				);
+	const onStop = () => limit.abort();
+	const onRelease = () => limit.abort();
+	stopSignal?.addEventListener("abort", onStop, { once: true });
+	releaseSignal?.addEventListener("abort", onRelease, { once: true });
+	if (stopSignal?.aborted || releaseSignal?.aborted) limit.abort();
+	try {
+		const outcome = await awaitExternalWakeOutcome(db, wakeId, siteId, logger, {
+			...wait,
+			signal: limit.signal,
+		});
+		if (outcome.outcome !== "aborted" || releaseSignal?.aborted) return outcome;
+	} finally {
+		clearTimeout(timer);
+		stopSignal?.removeEventListener("abort", onStop);
+		releaseSignal?.removeEventListener("abort", onRelease);
+	}
+
+	const stoppedAs = timedOut ? { outcome: "timed_out" as const } : { outcome: "stopped" as const };
+	let asked: boolean | null = null;
+	for (;;) {
+		consumeExternalWakeAnswers(db, siteId, logger, wakeId);
+		const entry = readExternalWakeSend(db, wakeId);
+		// Answered (or settled) already: the answer wins, with no limit left on it. The one
+		// exception is the `aborted` answer of the turn this host asked to stop: that is the
+		// stop itself, whichever of the answer and the confirmation came first.
+		if (!entry || !INTERRUPTIBLE.has(entry.state)) {
+			if (
+				asked === true &&
+				entry?.state === "result_received" &&
+				entry.answer_kind === "result" &&
+				entry.answer_status === "aborted"
+			)
+				return stoppedAs;
+			return awaitExternalWakeOutcome(db, wakeId, siteId, logger, release);
+		}
+		if (entry.state === "queued") {
+			if (settleExternalWakeStopped(db, wakeId, "queued")) return stoppedAs;
+			continue;
+		}
+		asked ??= await confirmStop(
+			requestStop,
+			{ threadId: entry.thread_id, routeSiteId: entry.route_site_id, wakeId },
+			stopWaitMs ?? EXTERNAL_WAKE_STOP_WAIT_MS,
+		);
+		consumeExternalWakeAnswers(db, siteId, logger, wakeId);
+		const now = readExternalWakeSend(db, wakeId);
+		if (!now || !INTERRUPTIBLE.has(now.state)) continue;
+		if (asked) {
+			if (settleExternalWakeStopped(db, wakeId, now.state)) return stoppedAs;
+		} else if (interruptExternalWake(db, wakeId, now.state, siteId)) {
+			return { outcome: "interrupted" };
+		}
+	}
 }

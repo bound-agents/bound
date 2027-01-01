@@ -262,6 +262,158 @@ export function refuseErasedExternalWake(
 	return reply ?? null;
 }
 
+/** Step 7 (R-ET73): the refusal a stopped wake keeps on its link and sends to any repeat. */
+export const EXTERNAL_WAKE_STOPPED_ERROR = "external wake refused: stopped by its starting host";
+/**
+ * Step 7: the same refusal for a stop recorded before the wake arrived. Before arrival the
+ * wake's real starting host is unknown, so the link keeps every sender in `stop_senders`
+ * (beside the refusal, no duplicates); `source_site` stays the first sender's. See
+ * {@link reclaimExternalWakeStoppedByOtherHost}.
+ */
+export const EXTERNAL_WAKE_STOPPED_UNSEEN_ERROR =
+	"external wake refused: stopped by its starting host before it arrived";
+
+export type ExternalWakeStopResult =
+	{ kind: "confirmed" } | { kind: "running"; turnId: string } | { kind: "wrong_sender" };
+
+const stoppedOutcome = (error: string, stopSenders?: string[]) =>
+	JSON.stringify({
+		kind: "error",
+		body: { error, retriable: false, code: "external_wake_refused" },
+		...(stopSenders && { stop_senders: stopSenders }),
+	});
+
+/** The senders of a stop recorded before arrival, or null for any other link. */
+function unseenStopSenders(link: ExternalWakeTurnRow): string[] | null {
+	if (link.state !== "refused" || !link.outcome) return null;
+	try {
+		const parsed = JSON.parse(link.outcome) as {
+			body?: { error?: unknown };
+			stop_senders?: unknown;
+		};
+		if (parsed.body?.error !== EXTERNAL_WAKE_STOPPED_UNSEEN_ERROR) return null;
+		// Only stopExternalWake writes this refusal, always with `stop_senders`.
+		if (!Array.isArray(parsed.stop_senders)) return null;
+		return parsed.stop_senders.filter((s): s is string => typeof s === "string");
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Step 7 (decision), route host, inside the claim of a wake: a link written by stops before
+ * the wake arrived keeps every sender. When the wake's `source_site` is among them, the stop
+ * holds: null, nothing changes, and the claim is refused from the link. When it is not, every
+ * stop came from a host that did not start the wake, so they are void: the link becomes a
+ * first claim (`claimed`, the wake's source, no outcome) and the senders are returned for the
+ * caller to log. A stop recorded after the wake was seen, or a wake without a source: null.
+ */
+export function reclaimExternalWakeStoppedByOtherHost(
+	db: Database,
+	wakeId: string,
+	source: string | null,
+	now = new Date().toISOString(),
+): { stopSenders: string[] } | null {
+	if (!source) return null;
+	return withTx(
+		db,
+		() => {
+			const link = readExternalWakeTurn(db, wakeId);
+			if (!link) return null;
+			const stopSenders = unseenStopSenders(link);
+			if (!stopSenders || stopSenders.includes(source)) return null;
+			const moved = db.run(
+				`UPDATE external_wake_turns SET state = 'claimed', source_site = ?, outcome = NULL, settled_at = NULL, claimed_at = ?
+				 WHERE wake_id = ? AND state = 'refused'`,
+				[source, now, wakeId],
+			).changes;
+			return moved === 1 ? { stopSenders } : null;
+		},
+		{ immediate: true },
+	);
+}
+
+/**
+ * Step 7 (R-ET73), route host: a stop for one external wake, never the rest of its thread.
+ * One immediate transaction, so a claim or openExternalTurn racing it either commits
+ * first (the stop then sees `claimed`/`open`) or after (the claim keeps the stopped link,
+ * ON CONFLICT DO NOTHING, and openExternalTurn finds it not `claimed` and writes nothing).
+ * - no link: written `refused` with the sender as `source_site` and in `stop_senders`, so
+ *   the wake (still on the hub, or resent after a prune or restart) is refused at claim
+ *   and never starts, unless it comes from a host that sent no stop.
+ * - a link written by stops before arrival: the sender is added to `stop_senders` (once)
+ *   and confirmed; `source_site` is never overwritten.
+ * - `claimed`: settled `refused` (no turn was committed).
+ * - `open` with an open turn record: `running`; only the provider can stop it.
+ * - `open` with an ended or missing record, `finished`, `refused`: confirmed, unchanged.
+ * Once the wake was seen, the sender must be the link's `source_site` (the wake's starting
+ * host); otherwise `wrong_sender` and nothing changes. Writes no answer: the starting host
+ * settles its record from the confirmed stop, and a later repeat's resent refusal is
+ * dropped there as `settled` (no alert).
+ */
+export function stopExternalWake(
+	db: Database,
+	input: { wakeId: string; threadId: string; senderSite: string; siteId: string; now?: string },
+): ExternalWakeStopResult {
+	const now = input.now ?? new Date().toISOString();
+	const outcome = stoppedOutcome(EXTERNAL_WAKE_STOPPED_ERROR);
+	return withTx(
+		db,
+		(): ExternalWakeStopResult => {
+			const link = readExternalWakeTurn(db, input.wakeId);
+			if (!link) {
+				db.run(
+					`INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, outcome, claimed_at, settled_at)
+					 VALUES (?, ?, ?, 'refused', ?, ?, ?)`,
+					[
+						input.wakeId,
+						input.threadId,
+						input.senderSite,
+						stoppedOutcome(EXTERNAL_WAKE_STOPPED_UNSEEN_ERROR, [input.senderSite]),
+						now,
+						now,
+					],
+				);
+				return { kind: "confirmed" };
+			}
+			const stopSenders = unseenStopSenders(link);
+			if (stopSenders) {
+				if (stopSenders.includes(input.senderSite)) return { kind: "confirmed" };
+				const moved = db.run(
+					"UPDATE external_wake_turns SET outcome = ? WHERE wake_id = ? AND state = 'refused' AND outcome = ?",
+					[
+						stoppedOutcome(EXTERNAL_WAKE_STOPPED_UNSEEN_ERROR, [...stopSenders, input.senderSite]),
+						input.wakeId,
+						link.outcome,
+					],
+				).changes;
+				if (moved !== 1) throw new Error("external wake link changed inside its transaction");
+				return { kind: "confirmed" };
+			}
+			// A link with no source (a wake queued without one) or with the loopback target can only
+			// have been queued on this host, so only this host may stop it; never another sender.
+			const owner =
+				link.source_site === null || link.source_site === LOCAL_WORK_TARGET
+					? input.siteId
+					: link.source_site;
+			if (owner !== input.senderSite) return { kind: "wrong_sender" };
+			if (link.state === "claimed") {
+				if (!settleExternalWakeTurn(db, input.wakeId, "refused", outcome, now))
+					throw new Error("external wake link changed inside its transaction");
+				return { kind: "confirmed" };
+			}
+			if (link.state === "open" && link.turn_id) {
+				const status = db
+					.query<{ status: string | null }, [string]>("SELECT status FROM turns WHERE id = ?")
+					.get(link.turn_id)?.status;
+				if (status === "open") return { kind: "running", turnId: link.turn_id };
+			}
+			return { kind: "confirmed" };
+		},
+		{ immediate: true },
+	);
+}
+
 /** R-ET168: the fixed text of the interruption notice, the same on every host. */
 export const EXTERNAL_TURN_INTERRUPTED_TEXT =
 	"An external turn for this thread was interrupted: its outcome is unknown and it will not be started again.";

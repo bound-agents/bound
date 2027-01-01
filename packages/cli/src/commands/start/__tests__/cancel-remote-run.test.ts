@@ -11,14 +11,17 @@ import { BackgroundToolManager, RelayProcessor } from "@bound/agent";
 import {
 	applyMetricsSchema,
 	applySchema,
+	createExternalWakeStopRequest,
 	enqueueMessage,
 	hasPending,
 	insertDurableWork,
 	insertRow,
+	LOCAL_WORK_TARGET,
+	readExternalWakeTurn,
 } from "@bound/core";
 import { type LLMBackend, ModelRouter } from "@bound/llm";
 import { TypedEventEmitter } from "@bound/shared";
-import { initServer } from "../server.js";
+import { createThreadCancelForwarder, initServer } from "../server.js";
 
 const A = "site-a";
 const B = "site-b";
@@ -666,5 +669,148 @@ describe("a forwarded stop on the host that runs the turn (#1077)", () => {
 		expect(result).toMatchObject({ status: "applied" });
 		expect(stateOf(older)).toBe("consumed");
 		expect(stateOf(newer)).not.toBe("consumed");
+	}, 20_000);
+});
+
+// Piece 13 step 7 (R-ET73): a stop for one external wake, sent only to its route host.
+describe("a thread stop scoped to one external wake", () => {
+	const C = "site-c";
+	/** A's view: the latest turn ran on B, and C holds a client session on the thread. */
+	const starter = () => {
+		const db = new Database(":memory:");
+		applySchema(db);
+		applyMetricsSchema(db);
+		seed(db, {});
+		const now = new Date().toISOString();
+		db.run(
+			"INSERT INTO hosts (site_id, host_name, version, platforms, work_spool_capable, online_at, modified_at, deleted) VALUES (?, 'host-c', '0.0.385', '[]', 1, ?, ?, 0)",
+			[C, now, now],
+		);
+		db.run(
+			"INSERT INTO client_sessions (id, connection_id, thread_id, site_id, created_at, deleted, modified_at) VALUES ('s1', 'c1', ?, ?, ?, 0, ?)",
+			[THREAD, C, now, now],
+		);
+		recordTurnOn(db, B);
+		cleanups.push(() => db.close());
+		return db;
+	};
+	const sent = (db: Database) =>
+		(
+			db
+				.query(
+					"SELECT target_site_id, payload FROM durable_work WHERE kind = 'thread_cancel' ORDER BY target_site_id",
+				)
+				.all() as Array<{ target_site_id: string; payload: string }>
+		).map((row) => ({ target: row.target_site_id, payload: JSON.parse(row.payload) }));
+
+	it("without a scope, its candidates and payload are as before", async () => {
+		const db = starter();
+		const forward = createThreadCancelForwarder(
+			{ db, siteId: A, optionalConfig: {}, logger } as never,
+			{ timeoutMs: 200 },
+		);
+		const reports = await forward(THREAD);
+		expect(reports.map((r) => r.site_id).sort()).toEqual([B, C]);
+		const rows = sent(db);
+		expect(rows.map((r) => r.target)).toEqual([B, C]);
+		for (const row of rows) {
+			expect(Object.keys(row.payload).sort()).toEqual([
+				"cancel_id",
+				"deadline",
+				"issued_at",
+				"thread_id",
+			]);
+		}
+	}, 20_000);
+
+	it("with a scope, asks only the wake's host and names the wake", async () => {
+		const db = starter();
+		const forward = createThreadCancelForwarder(
+			{ db, siteId: A, optionalConfig: {}, logger } as never,
+			{ timeoutMs: 200 },
+		);
+		const reports = await forward(THREAD, undefined, { wakeId: "w1", targetSiteId: C });
+		expect(reports).toEqual([{ site_id: C, host: "host-c", status: "no_answer" }]);
+		const rows = sent(db);
+		expect(rows.map((r) => r.target)).toEqual([C]);
+		expect(rows[0]?.payload).toMatchObject({ thread_id: THREAD, wake_id: "w1" });
+	}, 20_000);
+
+	it("with a scope, a host holding only a client session is not asked", async () => {
+		const db = starter();
+		const forward = createThreadCancelForwarder(
+			{ db, siteId: A, optionalConfig: {}, logger } as never,
+			{ timeoutMs: 200 },
+		);
+		const reports = await forward(THREAD, undefined, { wakeId: "w1", targetSiteId: B });
+		expect(reports).toEqual([{ site_id: B, host: "host-b", status: "no_answer" }]);
+		expect(sent(db).map((r) => r.target)).toEqual([B]);
+	}, 20_000);
+
+	it("a scoped stop to an unreachable host writes nothing and is reported unreachable", async () => {
+		const db = starter();
+		const stale = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+		db.run("UPDATE hosts SET online_at = ?, modified_at = ? WHERE site_id = ?", [stale, stale, C]);
+		const forward = createThreadCancelForwarder(
+			{ db, siteId: A, optionalConfig: {}, logger } as never,
+			{ timeoutMs: 200 },
+		);
+		const reports = await forward(THREAD, undefined, { wakeId: "w1", targetSiteId: C });
+		expect(reports).toEqual([{ site_id: C, host: "host-c", status: "unreachable" }]);
+		expect(sent(db)).toEqual([]);
+	}, 20_000);
+
+	for (const self of [A, LOCAL_WORK_TARGET]) {
+		it(`a scoped stop whose target is this host (${self === A ? "own site" : "LOCAL_WORK_TARGET"}) is applied in process`, async () => {
+			const db = starter();
+			const local: Array<{ wakeId: string; threadId: string }> = [];
+			const forward = createThreadCancelForwarder(
+				{ db, siteId: A, optionalConfig: {}, logger } as never,
+				{
+					timeoutMs: 200,
+					stopOwnExternalWake: async (wakeId, threadId) => {
+						local.push({ wakeId, threadId });
+						return { status: "applied", run_stopped: true, stopped: [wakeId] };
+					},
+				},
+			);
+			const reports = await forward(THREAD, undefined, { wakeId: "w1", targetSiteId: self });
+			expect(reports).toEqual([
+				expect.objectContaining({ site_id: self, status: "answered", run_stopped: true }),
+			]);
+			expect(local).toEqual([{ wakeId: "w1", threadId: THREAD }]);
+			expect(sent(db)).toEqual([]);
+			const requestStop = createExternalWakeStopRequest(forward as never);
+			expect(await requestStop({ threadId: THREAD, routeSiteId: self, wakeId: "w1" })).toBe(true);
+		}, 20_000);
+	}
+
+	it("a scoped stop to this host that the route side does not confirm is failed", async () => {
+		const db = starter();
+		const forward = createThreadCancelForwarder(
+			{ db, siteId: A, optionalConfig: {}, logger } as never,
+			{
+				timeoutMs: 200,
+				stopOwnExternalWake: async () => ({ status: "failed", error: "no provider" }),
+			},
+		);
+		const reports = await forward(THREAD, undefined, { wakeId: "w1", targetSiteId: A });
+		expect(reports).toEqual([expect.objectContaining({ site_id: A, status: "failed" })]);
+	}, 20_000);
+
+	it("through createExternalWakeStopRequest, the route host records the stop and confirms it", async () => {
+		const { a, b } = await cluster();
+		send(b, 1);
+		await until(() => b.runs.length === 1, "B's turn started");
+		const forward = createThreadCancelForwarder(
+			{ db: a.db, siteId: A, optionalConfig: {}, logger } as never,
+			{},
+		);
+		const requestStop = createExternalWakeStopRequest(forward as never);
+		expect(await requestStop({ threadId: THREAD, routeSiteId: B, wakeId: "w1" })).toBe(true);
+		expect(readExternalWakeTurn(b.db, "w1")).toMatchObject({ state: "refused", source_site: A });
+		// The other turn on the thread keeps running, and B wrote no stop notice.
+		expect(b.runs[0]?.signal.aborted).toBe(false);
+		expect(notices(b)).toBe(0);
 	}, 20_000);
 });

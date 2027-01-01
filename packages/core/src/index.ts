@@ -236,10 +236,16 @@ export {
 } from "./durable-work";
 export {
 	awaitExternalWakeOutcome,
+	awaitExternalWakeRun,
 	consumeExternalWakeAnswers,
+	createExternalWakeStopRequest,
 	EXTERNAL_WAKE_FINAL_MESSAGE_WAIT_MS,
+	EXTERNAL_WAKE_STOP_WAIT_MS,
 	type ExternalWakeFinalMessage,
 	ExternalWakeMessageSweep,
+	type ExternalWakeRunOptions,
+	type ExternalWakeRunOutcome,
+	type ExternalWakeStopForwardReport,
 	type ExternalWakeWaitOptions,
 	type ExternalWakeWaitOutcome,
 } from "./external-wake-answers";
@@ -272,14 +278,19 @@ export {
 	EXTERNAL_WAKE_ANSWER_TTL_MS,
 	EXTERNAL_WAKE_ERASED_REASON,
 	EXTERNAL_WAKE_STALE_REASON,
+	EXTERNAL_WAKE_STOPPED_ERROR,
+	EXTERNAL_WAKE_STOPPED_UNSEEN_ERROR,
 	type ExternalWakeOutcomeRecord,
+	type ExternalWakeStopResult,
 	type ExternalWakeTurnRow,
 	externalTurnInterruptedNoticeId,
 	interruptExternalWakeTurn,
 	parseExternalWakeOutcome,
 	readExternalWakeTurn,
+	reclaimExternalWakeStoppedByOtherHost,
 	refuseErasedExternalWake,
 	settleExternalWakeTurn,
+	stopExternalWake,
 } from "./external-wake-turns";
 export {
 	type HeartbeatOptions,

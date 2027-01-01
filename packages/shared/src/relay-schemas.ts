@@ -207,6 +207,12 @@ export const threadCancelPayloadSchema = z.object({
 		.optional(),
 	issued_at: z.string().datetime().optional(),
 	deadline: z.string().datetime(),
+	/**
+	 * Piece 13 step 7 (R-ET73): stop only this external wake's turn, never the rest of the
+	 * thread. An older receiver strips the field and stops the whole thread, so a sender may
+	 * set it only for a route host at or above EXTERNAL_WAKE_MIN_VERSION.
+	 */
+	wake_id: z.string().min(1).max(200).optional(),
 });
 export type ThreadCancelPayload = z.infer<typeof threadCancelPayloadSchema>;
 

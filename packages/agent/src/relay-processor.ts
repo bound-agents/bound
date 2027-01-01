@@ -22,6 +22,7 @@ import {
 	type ExecutorRunResult,
 	ExternalWakeMessageSweep,
 	emitDurableWorkWritten,
+	endExternalTurn,
 	enqueueClientToolCall,
 	enqueueMessage,
 	expireClientToolCallIfInFlight,
@@ -51,10 +52,12 @@ import {
 	REDACTED_CONTENT,
 	readDurablePartsByStreamId,
 	readExternalWakeTurn,
+	reclaimExternalWakeStoppedByOtherHost,
 	recordRelayCycle,
 	releaseDurableWorkClaim,
 	reopenIntakeAwaitingSync,
 	startThreadRun,
+	stopExternalWake,
 	stubExternalWakeText,
 	type ThreadExecutor,
 	type ThreadRun,
@@ -486,6 +489,15 @@ export interface OAuthCallbackConsumer {
  * retired. Never forwards. `run_spared` says a newer run was left running, which is not the
  * same as no run at all.
  */
+/**
+ * Step 7 (R-ET73): the external-turn provider's stop for one running turn. Resolves true
+ * only once the turn has stopped and will write nothing more; anything else leaves the
+ * turn running and the stop unconfirmed. No provider exists yet, so nothing sets it.
+ */
+export interface ExternalTurnStopper {
+	stop(target: { wakeId: string; turnId: string }): Promise<boolean>;
+}
+
 export interface ThreadCancelConsumer {
 	cancel(request: {
 		threadId: string;
@@ -2307,6 +2319,20 @@ export class RelayProcessor {
 			// is still running is consumed silently: the real outcome follows. An open link
 			// whose turn record already ended is settled from that record. A claimed link
 			// proves no turn was committed, so it is handled as a first claim below.
+			// Step 7 (decision): a stop recorded before this wake arrived by a host other than the
+			// wake's own source is void; the wake is handled as a first claim. Logged without text.
+			const voided = reclaimExternalWakeStoppedByOtherHost(
+				this.db,
+				entry.id,
+				entry.source_site_id || null,
+			);
+			if (voided) {
+				this.logger.warn("[relay] External wake stop from a host that did not start it, ignored", {
+					wakeId: entry.id,
+					source: entry.source_site_id,
+					stopSenders: voided.stopSenders,
+				});
+			}
 			const link = readExternalWakeTurn(this.db, entry.id);
 			if (link && (link.state === "refused" || link.state === "finished")) {
 				const recorded = parseExternalWakeOutcome(link);
@@ -2551,6 +2577,15 @@ export class RelayProcessor {
 		};
 		const kept = this.threadCancelAnswers.get(p.cancel_id);
 		if (kept) return respond(kept.answer);
+		// Step 7 (R-ET73): a stop for one external wake. It never reaches cancelThread, so no
+		// other run, queued work, client call or background tool on the thread is touched.
+		// Handled past the deadline too: recording the stop or confirming a settled wake is
+		// always safe, and a late stop must still keep an unstarted wake from starting.
+		if (p.wake_id) {
+			const answer = await this.stopExternalWakeTurn(p.wake_id, p.thread_id, entry.source_site_id);
+			this.threadCancelAnswers.set(p.cancel_id, { answer, until: Math.max(localDeadline, now) });
+			return respond(answer);
+		}
 		if (!(now <= localDeadline)) return respond({ status: "expired" });
 		let answer: ThreadCancelAnswer;
 		if (!this.threadCancelConsumer) {
@@ -2576,6 +2611,65 @@ export class RelayProcessor {
 		}
 		this.threadCancelAnswers.set(p.cancel_id, { answer, until: localDeadline });
 		return respond(answer);
+	}
+
+	/**
+	 * Step 7 (R-ET73), route host: stop one external wake. Confirmed (`applied`, run_stopped)
+	 * when the wake can no longer run here: recorded as stopped before it starts, or already
+	 * ended/refused. A running turn is stopped only through the injected provider hook, and
+	 * is ended (once, through endExternalTurn) only after the hook confirms; with no hook, a
+	 * hook that does not confirm or throws, or a sender that is not the wake's starting host,
+	 * the answer is `failed` (unconfirmed) and nothing changes.
+	 */
+	/**
+	 * Review item 1 (R-ET73): a stop for a wake whose route host is this host, asked by this
+	 * host's own forwarder. No relay row: it runs the same route-side path in process, with
+	 * this host as the sender (the provider hook included).
+	 */
+	stopOwnExternalWake(wakeId: string, threadId: string): Promise<ThreadCancelAnswer> {
+		return this.stopExternalWakeTurn(wakeId, threadId, this.siteId);
+	}
+
+	private async stopExternalWakeTurn(
+		wakeId: string,
+		threadId: string,
+		senderSite: string,
+	): Promise<ThreadCancelAnswer> {
+		const confirmed: ThreadCancelAnswer = {
+			status: "applied",
+			run_stopped: true,
+			stopped: [wakeId],
+		};
+		const result = stopExternalWake(this.db, { wakeId, threadId, senderSite, siteId: this.siteId });
+		if (result.kind === "confirmed") return confirmed;
+		if (result.kind === "wrong_sender") {
+			this.logger.warn("[relay] External wake stop from a host that did not start it", {
+				wakeId,
+				senderSite,
+			});
+			return { status: "failed", error: `wake ${wakeId} was not started by ${senderSite}` };
+		}
+		if (!this.externalTurnStopper)
+			return { status: "failed", error: `no external-turn provider on ${this.siteId}` };
+		let stopped = false;
+		try {
+			stopped = (await this.externalTurnStopper.stop({ wakeId, turnId: result.turnId })) === true;
+		} catch (err) {
+			return { status: "failed", error: err instanceof Error ? err.message : String(err) };
+		}
+		if (!stopped)
+			return { status: "failed", error: `turn ${result.turnId} did not confirm a stop` };
+		// The provider confirmed the turn stopped: end it through the one end path. A turn that
+		// ended meanwhile keeps its own end (endExternalTurn returns false and writes nothing).
+		endExternalTurn(this.db, result.turnId, { status: "aborted", prompts: [] }, this.siteId);
+		return confirmed;
+	}
+
+	private externalTurnStopper: ExternalTurnStopper | null = null;
+
+	/** Step 7 (R-ET73): inject the provider's stop for a running external turn. */
+	setExternalTurnStopper(stopper: ExternalTurnStopper | null): void {
+		this.externalTurnStopper = stopper;
 	}
 
 	/** Directory `log_search` reads; defaults to the daemon's own `<cwd>/logs`. */
