@@ -17,7 +17,10 @@ let notified = 0;
 const ready = new Promise((r) => onHighlighterReady(() => { notified++; r(); }));
 const cold = highlightToTokens("const x = 1;", "typescript");
 out.codeFallbackUncolored = cold.length === 1 && cold[0].every((t) => t.color === undefined);
-await Promise.race([ready, new Promise((_, rej) => setTimeout(() => rej(new Error("ready timeout")), 20000))]);
+let readyTimer;
+await Promise.race([ready, new Promise((_, rej) => { readyTimer = setTimeout(() => rej(new Error("ready timeout")), 20000); })]);
+// A pending guard timer keeps the probe alive for its full 20 s after ready.
+clearTimeout(readyTimer);
 out.notified = notified;
 out.warmAfterReady = getHighlighterSync() !== null;
 out.warmColored = highlightToTokens("const x = 1;", "typescript")[0].some((t) => typeof t.color === "string");
@@ -29,6 +32,7 @@ console.log(JSON.stringify(out));
 
 describe("lazy highlighter init (#668)", () => {
 	it("starts Oniguruma only when non-plaintext code is tokenized, then notifies listeners", async () => {
+		const started = performance.now();
 		const proc = Bun.spawn([process.execPath, "-e", PROBE], {
 			stdout: "pipe",
 			stderr: "pipe",
@@ -38,8 +42,11 @@ describe("lazy highlighter init (#668)", () => {
 			new Response(proc.stderr).text(),
 			proc.exited,
 		]);
+		const elapsedMs = performance.now() - started;
 		expect(stderr).toBe("");
 		expect(code).toBe(0);
+		// The probe exits once its checks finish instead of idling on the ready guard.
+		expect(elapsedMs).toBeLessThan(15_000);
 		const out = JSON.parse(stdout.trim().split("\n").at(-1) ?? "{}");
 		expect(out).toEqual({
 			coldAtImport: true,
