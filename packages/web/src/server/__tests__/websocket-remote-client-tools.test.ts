@@ -201,4 +201,68 @@ describe("satellite tools for a thread with no satellite of its own (#805)", () 
 		seedSatellite("theirs", "bound@MSI", ["boundless_read"]);
 		expect(handler.registry.getClientToolsForThread("web").size).toBe(0);
 	});
+
+	// #1110: a system-owned connector thread advertises the batch sender's
+	// satellites, matching its roster and `target` routing.
+	describe("connector thread attached by the operator (#1110)", () => {
+		function seedConnectorThread(senders: string[]): void {
+			const now = new Date().toISOString();
+			for (const [id, discord] of [
+				["u", "u-discord"],
+				["other", "other-discord"],
+			]) {
+				db.run(
+					"INSERT INTO users (id, display_name, platform_ids, first_seen_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, 0)",
+					[id, id, JSON.stringify({ discord }), now, now],
+				);
+			}
+			seedThread("dc", "system");
+			db.run(
+				"INSERT INTO tasks (id, type, status, trigger_spec, created_at, modified_at, deleted, thread_id, owner_user_id, allow_fallback) VALUES ('t-dc', 'event', 'pending', 'connector:event:h', ?, ?, 0, 'dc', 'system', 0)",
+				[now, now],
+			);
+			db.run(
+				"INSERT INTO connector_handles (id, server_name, event_name, event_args, delivery_mode, task_id, created_at, deleted, modified_at) VALUES ('h', 'discord', 'message.received', '{}', 'push', 't-dc', ?, 0, ?)",
+				[now, now],
+			);
+			db.run(
+				"INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin, deleted, metadata) VALUES ('w', 'dc', 'developer', 'x', ?, ?, ?, 0, ?)",
+				[
+					now,
+					now,
+					LOCAL,
+					JSON.stringify({
+						source: "scheduler",
+						connector_senders: senders.map((id) => ({ platform: "discord", id })),
+					}),
+				],
+			);
+			seedThread("tui", "u");
+			seedThread("sched", "system");
+			seedSatellite("tui", "GitHub@MSI", ["boundless_read"]);
+			seedSatellite("sched", "bound@WIN", ["boundless_shell"]);
+		}
+
+		it("offers the mapped sender's satellite tools, not the system owner's", () => {
+			seedConnectorThread(["u-discord"]);
+			expect([...handler.registry.getClientToolsForThread("dc").keys()]).toEqual([
+				"boundless_read",
+			]);
+		});
+
+		it("offers nothing to an unmapped sender or a mixed batch", () => {
+			seedConnectorThread(["guild-member"]);
+			expect(handler.registry.getClientToolsForThread("dc").size).toBe(0);
+			db.run("UPDATE messages SET metadata = ? WHERE id = 'w'", [
+				JSON.stringify({
+					source: "scheduler",
+					connector_senders: [
+						{ platform: "discord", id: "u-discord" },
+						{ platform: "discord", id: "other-discord" },
+					],
+				}),
+			]);
+			expect(handler.registry.getClientToolsForThread("dc").size).toBe(0);
+		});
+	});
 });

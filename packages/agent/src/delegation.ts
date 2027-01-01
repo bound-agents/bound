@@ -2,7 +2,6 @@ import type { Database } from "bun:sqlite";
 import {
 	CLIENT_SESSION_HOST_STALE_MS,
 	findHostRoutingRowById,
-	findLiveThreadById,
 	findThreadWorkspaceBinding,
 	hostReachability,
 	isHostFresh,
@@ -14,6 +13,7 @@ import {
 } from "@bound/core";
 import { isClientToolInterface } from "@bound/shared";
 import type { EligibleHost } from "./relay-router";
+import { resolveSatelliteUserIds } from "./satellite-principal";
 
 /**
  * True when the thread has at least one live (non-deleted) client session on
@@ -264,11 +264,11 @@ export type SatelliteSessionLocation =
  * Every satellite reachable from `threadIds` (the thread and, for an aux
  * thread, its parent). A `target` names a satellite, not a thread binding
  * (#673), so the roster covers satellite sessions bound to any thread owned
- * by the same user, and every live workspace advertisement. Another user's
- * sessions never appear (#805): a satellite is reached through the user who
- * runs it. When one ref has several sessions, a live session bound to
- * `threadIds` wins, then the freshest live one. One entry per ref, in
- * code-unit ref order.
+ * by the user the thread acts for (`resolveSatelliteUserIds`: its owner, or
+ * a connector thread's batch sender, #1110), and every live workspace
+ * advertisement for that user. Another user's sessions never appear (#805).
+ * When one ref has several sessions, a live session bound to `threadIds`
+ * wins, then the freshest live one. One entry per ref, in code-unit ref order.
  */
 export function listThreadSatellites(
 	db: Database,
@@ -289,12 +289,7 @@ export function listThreadSatellites(
 	for (const session of listSatelliteSessionsForThreads(db, threadIds, staleMs, nowMs)) {
 		consider(session);
 	}
-	const userIds = new Set(
-		threadIds.flatMap((id) => {
-			const userId = findLiveThreadById(db, id)?.user_id;
-			return userId ? [userId] : [];
-		}),
-	);
+	const userIds = resolveSatelliteUserIds(db, threadIds);
 	for (const userId of userIds) {
 		for (const session of listSatelliteSessionsForUser(db, userId, staleMs, nowMs)) {
 			consider(session);

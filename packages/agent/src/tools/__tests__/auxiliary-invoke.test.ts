@@ -280,7 +280,10 @@ describe("Native Aux Tool (invoke slice)", () => {
 				)
 				.all() as Array<{ content: string; metadata: string }>;
 			const byContent = new Map(rows.map((r) => [r.content, JSON.parse(r.metadata)]));
-			expect(byContent.get("first")).toEqual({ sender_role: "main" });
+			expect(byContent.get("first")).toEqual({
+				sender_role: "main",
+				satellite_principal: "user-123",
+			});
 			expect(byContent.get("second")?.user_name).toBe("Polaris");
 		});
 

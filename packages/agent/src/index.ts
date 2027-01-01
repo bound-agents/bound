@@ -197,6 +197,7 @@ export {
 	type RelayMetadataRef,
 	relayHostRouteKey,
 } from "./relay-stream$";
+export { resolveSatelliteUserIds } from "./satellite-principal";
 export { Scheduler, type SchedulerClientToolResolution } from "./scheduler";
 export { seedBundledSkills } from "./seed-skills";
 export { extractSummaryAndMemories } from "./summary-extraction";

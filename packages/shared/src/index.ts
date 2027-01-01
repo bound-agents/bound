@@ -12,6 +12,7 @@ export * from "./cluster-network-policy.js";
 export * from "./cmd-analysis.js";
 export * from "./code-intel.js";
 export * from "./config-schemas.js";
+export * from "./connector-senders.js";
 export * from "./credentials.js";
 export * from "./daemon-control.js";
 export * from "./durations.js";

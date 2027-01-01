@@ -31,6 +31,7 @@ export * from "./cluster-mcp";
 export * from "./cluster-mcp-bms";
 export * from "./cluster-network-policy";
 export * from "./connector-handles";
+export * from "./connector-senders";
 export * from "./create-webhook-binding";
 export * from "./credentials";
 export * from "./database-health";

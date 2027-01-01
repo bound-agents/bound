@@ -16,6 +16,7 @@ import { type Agent, REASONING_EFFORT_LEVELS } from "@bound/shared";
 import { z } from "zod";
 import { extractAssistantText } from "../agent-loop-utils";
 import { loadAgentName } from "../agent-name";
+import { resolveThreadSatelliteUserId } from "../satellite-principal";
 import type {
 	DeferredToolResult,
 	RegisteredTool,
@@ -399,6 +400,10 @@ async function handleInvoke(
 		// The invocation effort rides the durable seed so a background run (or
 		// its post-restart recovery) applies the same value the caller asked for.
 		...(input.effort !== undefined ? { effort: input.effort } : {}),
+		// #1110: the user whose satellites the errand reaches, fixed now. A background errand
+		// outlives the parent's turn, and a connector parent's next batch may come from someone
+		// else. Null pins nobody; an aux parent passes on its own pin.
+		satellite_principal: resolveThreadSatelliteUserId(ctx.db, parentThreadId),
 	};
 	if (input.background && callId) {
 		seedMetadata.background_parent = {

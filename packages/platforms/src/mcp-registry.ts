@@ -16,6 +16,7 @@ import {
 import type { ToolDefinition } from "@bound/llm";
 import {
 	compareSemver,
+	connectorEventSenderId,
 	counter,
 	type EventMap,
 	histogram,
@@ -2000,7 +2001,13 @@ export class PlatformMcpRegistry {
 				host_origin: this.deps.siteId,
 				deleted: 0,
 				exit_code: null,
-				metadata: null,
+				// #1110: the hub decides this thread's satellite access from the
+				// sender of the events it is handling.
+				metadata: JSON.stringify({
+					connector_senders: [
+						{ platform: subscription.serverName, id: connectorEventSenderId(eventData) },
+					],
+				}),
 			},
 			this.deps.siteId,
 		);

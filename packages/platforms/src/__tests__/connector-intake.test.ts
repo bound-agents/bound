@@ -378,6 +378,32 @@ describe("connector intake producer flip (deliverBatch, spoke leader)", () => {
 		expect(db.query("SELECT COUNT(*) AS count FROM messages").get()).toEqual({ count: 1 });
 	});
 
+	it("stamps the forwarded event's sender on the message the hub handles (#1110)", () => {
+		const { threadId, taskId, handleId, deliver } = setup(() => true);
+		const sub: ActiveSubscription = {
+			handleId,
+			serverName: "discord",
+			eventName: "x",
+			params: {},
+			taskId,
+			threadId,
+			buffer: [],
+			flushTimer: null,
+			deduplicationSet: new Set(),
+		};
+		deliver.deliverBatch(sub, [
+			{ ...makeSpokeEvent("dm-1"), data: { author: { id: "kara-discord" }, content: "hi" } },
+			{ ...makeSpokeEvent("sys-1"), data: { content: "no author" } },
+		]);
+		const metas = (
+			db.query("SELECT metadata FROM messages ORDER BY content").all() as Array<{
+				metadata: string;
+			}>
+		).map((r) => JSON.parse(r.metadata).connector_senders);
+		expect(metas).toContainEqual([{ platform: "discord", id: "kara-discord" }]);
+		expect(metas).toContainEqual([{ platform: "discord", id: "" }]);
+	});
+
 	it("a spoke's connector image belongs to the delivery thread's user (#865)", () => {
 		const { threadId, taskId, handleId, deliver } = setup(() => true);
 		const data = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");

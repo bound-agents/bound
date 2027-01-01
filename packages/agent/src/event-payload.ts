@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
 	acknowledgeDurableWork,
 	claimDurableWorkByIds,
+	findActiveConnectorServerNameByThreadId,
 	findFileIdContentDeletedByPath,
 	findThreadOwnerId,
 	insertMessageRow,
@@ -12,7 +13,12 @@ import {
 } from "@bound/core";
 import type { ContentBlock } from "@bound/llm";
 import type { Task } from "@bound/shared";
-import { countTokens, escapeXmlAttr } from "@bound/shared";
+import {
+	type ConnectorSender,
+	connectorBatchSenders,
+	countTokens,
+	escapeXmlAttr,
+} from "@bound/shared";
 import {
 	buildTaskWakeupContent,
 	buildTaskWakeupMetadata,
@@ -59,6 +65,12 @@ export interface EventWakeupContent {
 	 * held no pending intake rows for the thread.
 	 */
 	durableClaims: DurableWakeupClaim[];
+	/**
+	 * #1110: who sent each folded `connector_intake` event, in fold order.
+	 * Stamped on the wakeup row as `metadata.connector_senders`. Empty when no
+	 * connector event was folded.
+	 */
+	connectorSenders: ConnectorSender[];
 }
 
 interface IntakeEntry {
@@ -355,7 +367,7 @@ export function buildEventWakeupContent(
 	const budget = Math.max(0, Math.floor(options.budgetTokens));
 
 	if (task.type !== "event" || !task.thread_id) {
-		return { content: fallback, durableClaims: [], images: [] };
+		return { content: fallback, durableClaims: [], images: [], connectorSenders: [] };
 	}
 	const threadId = task.thread_id;
 
@@ -375,7 +387,7 @@ export function buildEventWakeupContent(
 	}
 
 	if (merged.length === 0) {
-		return { content: fallback, durableClaims: [], images: [] };
+		return { content: fallback, durableClaims: [], images: [], connectorSenders: [] };
 	}
 
 	// Oldest-first by received time.
@@ -411,7 +423,7 @@ export function buildEventWakeupContent(
 	const folded = selected.filter((entry) => claimTokenById.has(entry.durableId));
 
 	if (folded.length === 0) {
-		return { content: fallback, durableClaims: [], images: [] };
+		return { content: fallback, durableClaims: [], images: [], connectorSenders: [] };
 	}
 
 	const triggerSpec = task.trigger_spec || "(unspecified)";
@@ -467,10 +479,22 @@ export function buildEventWakeupContent(
 		token: claimTokenById.get(entry.durableId) as string,
 	}));
 
+	// #1110: record who sent the folded connector events, so this thread's
+	// satellite access follows the batch's sender rather than its owner.
+	const connectorEntries = folded.filter((entry) => entry.kind === "connector_intake");
+	const platform =
+		connectorEntries.length > 0
+			? (findActiveConnectorServerNameByThreadId(db, threadId) ?? "")
+			: "";
+	const connectorSenders = connectorEntries.flatMap((entry) =>
+		connectorBatchSenders(platform, entry.payload),
+	);
+
 	return {
 		content: `${envelope}${standing}`,
 		durableClaims,
 		images,
+		connectorSenders,
 	};
 }
 
@@ -521,7 +545,12 @@ export function foldEventWakeup(
 			host_origin: siteId,
 			deleted: 0,
 			exit_code: null,
-			metadata: JSON.stringify(buildTaskWakeupMetadata(params.attrs)),
+			metadata: JSON.stringify({
+				...buildTaskWakeupMetadata(params.attrs),
+				...(folded.connectorSenders.length > 0 && {
+					connector_senders: folded.connectorSenders,
+				}),
+			}),
 		},
 		siteId,
 	);

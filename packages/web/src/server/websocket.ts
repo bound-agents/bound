@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { persistImageBlocksAsFileRefs } from "@bound/agent";
+import { persistImageBlocksAsFileRefs, resolveSatelliteUserIds } from "@bound/agent";
 import {
 	acknowledgeClientToolCall,
 	advertiseWorkspaceSession,
@@ -2781,12 +2781,17 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			// A workspace-bound thread keeps to its binding (#342): an unserved
 			// binding offers nothing rather than another satellite's tools.
 			if (candidates.some((id) => findThreadWorkspaceBinding(db, id) !== null)) return sorted();
-			const userId = findLiveThreadById(db, threadId)?.user_id;
-			if (!userId) return sorted();
+			// #1110: the user is the one the thread acts for — its owner, or a
+			// connector thread's batch sender — the same answer the roster and
+			// `target` routing use.
+			const userIds = resolveSatelliteUserIds(db, candidates);
+			if (userIds.size === 0) return sorted();
 			const raws = [
-				...listLiveSatelliteClientToolsForUser(db, userId, siteId),
+				...[...userIds].flatMap((userId) =>
+					listLiveSatelliteClientToolsForUser(db, userId, siteId),
+				),
 				...listLiveWorkspaceSessionAdvertisements(db, siteId)
-					.filter((ad) => ad.userId === userId)
+					.filter((ad) => ad.userId !== undefined && userIds.has(ad.userId))
 					.map((ad) => ad.clientTools),
 			];
 			for (const raw of raws) {
