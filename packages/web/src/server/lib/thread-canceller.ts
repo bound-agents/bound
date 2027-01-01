@@ -175,7 +175,7 @@ export function createThreadCanceller(
 			const later = boundary && attempt("queued_work", () => findLaterTurn(db, threadId, boundary));
 			if (boundary && later) {
 				const dropped = attempt("queued_work", () =>
-					cancelWorkBefore(db, threadId, boundary, later),
+					cancelWorkBefore(db, threadId, boundary, later, options?.othersQueuedBefore),
 				);
 				const stoppedTool = attempt("abort", () =>
 					cancelBeforeTurn?.(threadId, boundary, later.background),

@@ -1500,6 +1500,44 @@ export function readTransferringDurableWork(db: Database, targetSiteId?: string)
 const EXPIRED_LAST_ERROR = "expired";
 
 /**
+ * Retire the platform `intake` rows of a thread that could still start a turn here or on a
+ * peer: waiting, being handled, in transfer, or dead-lettered in a way that
+ * {@link reopenIntakeAwaitingSync} or {@link takeUndeliveredIntake} would run again (#1006).
+ * A cancel calls this, so a message relayed before it starts no turn after it. The message
+ * stays in the thread. With `receivedBefore` (this host's clock, which stamps `created_at`),
+ * a row that reached this host at or after it is newer than the stop and is left alone. A row
+ * that failed for another reason stays for the operator. Returns how many were retired.
+ */
+export function retireIntakeForThread(
+	db: Database,
+	threadId: string,
+	receivedBefore?: string,
+	now = new Date().toISOString(),
+): number {
+	return instrument(
+		"retire-intake",
+		"intake",
+		() =>
+			db.run(
+				`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL
+			 WHERE kind = 'intake' AND json_extract(payload, '$.thread_id') = ?
+			   AND (claim_state IN ('pending', 'processing', 'transferring')
+			     OR (claim_state = 'dead_letter' AND last_error IN (?, ?, ?)))${
+							receivedBefore === undefined ? "" : " AND created_at < ?"
+						}`,
+				[
+					now,
+					threadId,
+					EXPIRED_LAST_ERROR,
+					TRANSFER_EXHAUSTED_LAST_ERROR,
+					INTAKE_AWAITING_SYNC_LAST_ERROR,
+					...(receivedBefore === undefined ? [] : [receivedBefore]),
+				],
+			).changes,
+	);
+}
+
+/**
  * Peer-targeted rows of `kind` this host still holds as sender and never
  * handed off: `pending` (not yet sent), `transferring` (sent, unacknowledged),
  * or dead-lettered by the terminal expiry sweep at or after `expiredSince`.

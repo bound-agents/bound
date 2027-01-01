@@ -1,6 +1,7 @@
 /** #995: which relayed platform messages the sending host may take back and run itself. */
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { cancelQueuedWork, cancelWorkBefore } from "../dispatch";
 import {
 	acknowledgeDurableWorkTransfer,
 	beginDurableWorkTransfer,
@@ -265,5 +266,79 @@ describe("takeUndeliveredIntake", () => {
 		expect(claimLocalDurableWork(db, PEER, "intake", ["first"])).toBeNull();
 		expect(getDurableWork(db, "first")).toMatchObject({ claim_state: "pending", attempt_count: 0 });
 		expect(claimLocalDurableWork(db, PEER, "intake")?.id).toBe("first");
+	});
+});
+
+describe("a cancel and relayed intake (#1006)", () => {
+	const LATER = "2026-01-01T01:00:10.000Z";
+	const state = (id: string) => getDurableWork(db, id)?.claim_state;
+
+	it("retires intake that reached this host before the cancel, in every state that can still run", () => {
+		seed("pending", { expiresAt: LATER });
+		seed("sending", { state: "transferring", expiresAt: LATER });
+		seed("processing", { state: "processing" });
+		seed("parked", { ...dead(INTAKE_AWAITING_SYNC_LAST_ERROR), sentAt: null });
+		seed("expired", dead("expired"));
+		seed("failed", dead("handler threw"));
+		seed("tool", { kind: "tool_call", expiresAt: LATER });
+
+		expect(cancelQueuedWork(db, "t").queued).toBe(5);
+		for (const id of ["pending", "sending", "processing", "parked", "expired"]) {
+			expect(state(id)).toBe("consumed");
+		}
+		expect(state("failed")).toBe("dead_letter");
+		expect(state("tool")).toBe("pending");
+
+		// Neither the sync wake nor the relay recovery brings one back.
+		db.run(
+			`INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin, deleted)
+			 VALUES ('m-parked', 't', 'developer', '[]', ?, ?, 'here', 0)`,
+			[NOW, NOW],
+		);
+		expect(reopenIntakeAwaitingSync(db, ["parked"], NOW)).toBe(0);
+		expect(take("2026-01-01T01:05:00.000Z")).toEqual([]);
+		expect(claimLocalDurableWork(db, PEER, "intake")).toBeNull();
+	});
+
+	it("leaves intake of other threads and intake that arrived after a forwarded stop", () => {
+		seed("before", { createdAt: ago(2), expiresAt: LATER });
+		seed("after", { createdAt: ago(0), expiresAt: LATER });
+		seed("other", { expiresAt: LATER });
+		db.run(
+			"UPDATE durable_work SET payload = json_set(payload, '$.thread_id', 'other') WHERE id = 'other'",
+		);
+
+		expect(cancelQueuedWork(db, "t", undefined, [], ago(1)).queued).toBe(1);
+		expect(state("before")).toBe("consumed");
+		expect(state("after")).toBe("pending");
+		expect(state("other")).toBe("pending");
+	});
+
+	it("leaves another client's intake that arrived after a forwarded stop with a boundary", () => {
+		seed("before", { createdAt: ago(2), expiresAt: LATER });
+		seed("after", { createdAt: ago(0), expiresAt: LATER });
+		cancelQueuedWork(db, "t", { client_id: "c", last_seq: 1 }, [], undefined, ago(1));
+		expect(state("before")).toBe("consumed");
+		expect(state("after")).toBe("pending");
+	});
+
+	it("retires it also when a later message has overtaken the cancel", () => {
+		seed("pending", { expiresAt: LATER });
+		seed("parked", { ...dead(INTAKE_AWAITING_SYNC_LAST_ERROR), sentAt: null });
+		const boundary = { client_id: "c", last_seq: 1 };
+		expect(cancelWorkBefore(db, "t", boundary, { rows: [], background: [] }).queued).toBe(2);
+		expect(state("pending")).toBe("consumed");
+		expect(state("parked")).toBe("consumed");
+	});
+
+	it("leaves intake that arrived after a forwarded stop that a later message overtook", () => {
+		seed("before", { createdAt: ago(2), expiresAt: LATER });
+		seed("after", { createdAt: ago(0), expiresAt: LATER });
+		const boundary = { client_id: "c", last_seq: 1 };
+		const older = { rows: [], background: [] };
+		expect(cancelWorkBefore(db, "t", boundary, older, ago(1)).queued).toBe(1);
+		expect(state("before")).toBe("consumed");
+		expect(state("after")).toBe("pending");
+		expect(claimLocalDurableWork(db, PEER, "intake")?.id).toBe("after");
 	});
 });

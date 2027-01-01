@@ -18,6 +18,7 @@ import {
 	emitDurableWorkWritten,
 	insertDurableWork,
 	LOCAL_WORK_TARGET,
+	retireIntakeForThread,
 } from "./durable-work";
 import { readExternalWakeSend, settleErasedExternalWake } from "./external-wake-sends";
 import {
@@ -1876,7 +1877,11 @@ export function cancelQueuedWork(
 			cancelled,
 		);
 		const claimed = retireMessages(db, threadId, "processing", where, params, cancelled);
-		return { queued, claimed, cancelled };
+		// A platform message relayed before the cancel would start a turn once its row is
+		// claimed, reopened after its thread syncs, or taken back from a peer (#1006). It has no
+		// client number, so only its arrival here orders it against the stop.
+		const intake = retireIntakeForThread(db, threadId, othersQueuedBefore ?? queuedBefore, now);
+		return { queued: queued + intake, claimed, cancelled };
 	});
 }
 
@@ -2215,13 +2220,16 @@ export function findLaterTurn(
  * turn, which goes on. What the thread was doing before that turn cannot wake it any more:
  * the client calls queued before it, the results of those calls and of background tools
  * started before it, and the client's own earlier messages, also those the turn has claimed.
- * Everything newer is left alone. Returns the calls to stop on their clients.
+ * Everything newer is left alone. Relayed platform intake has no client number, so with
+ * `receivedBefore` (this host's clock) intake that reached this host at or after it is left
+ * too. Returns the calls to stop on their clients.
  */
 export function cancelWorkBefore(
 	db: Database,
 	threadId: string,
 	boundary: CancelBoundary,
 	older: OlderWork,
+	receivedBefore?: string,
 ): {
 	calls: DispatchEntry[];
 	/** A turn was waiting for one of these calls, or for its result to be taken. */
@@ -2272,12 +2280,15 @@ export function cancelWorkBefore(
 		const params = [boundary.client_id, boundary.last_seq];
 		const queued = retireMessages(db, threadId, "pending", own, params, cancelled);
 		retireMessages(db, threadId, "processing", own, params, cancelled);
+		// Relayed platform messages have no client number, and the later turn did not take them,
+		// so they would start a turn after it (#1006).
+		const intake = retireIntakeForThread(db, threadId, receivedBefore);
 		return {
 			calls,
 			waitingTurn:
 				calls.some((call) => !call.inline_owned && !call.relay_owned) ||
 				results.some((result) => result.background !== 1),
-			queued,
+			queued: queued + intake,
 			cancelled,
 		};
 	});
