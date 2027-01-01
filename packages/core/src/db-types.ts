@@ -169,6 +169,7 @@ export const BOUND_TABLE_COLUMNS = {
 		turn_id: "text?",
 		answer_status: "text?",
 		final_message_id: "text?",
+		expires_at: "text?",
 		created_at: "text",
 		modified_at: "text",
 	},

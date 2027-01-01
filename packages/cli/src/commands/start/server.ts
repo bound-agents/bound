@@ -41,6 +41,7 @@ import {
 	acknowledgeBatch,
 	claimPending,
 	countBackgroundToolCallsByThread,
+	createExternalWakeUnstartedProbe,
 	DEFAULT_MODEL_HINT,
 	type DispatchEntry,
 	type ExecutorRunResult,
@@ -394,12 +395,13 @@ export function createThreadCancelForwarder(
 		stopOwnExternalWake?: (
 			wakeId: string,
 			threadId: string,
+			onlyIfUnstarted?: boolean,
 		) => Promise<import("@bound/shared").ThreadCancelAnswer>;
 	} = {},
 ): (
 	threadId: string,
 	boundary?: { client_id: string; last_seq: number },
-	scope?: { wakeId: string; targetSiteId: string },
+	scope?: { wakeId: string; targetSiteId: string; onlyIfUnstarted?: boolean },
 ) => Promise<ForwardedCancelReport[]> {
 	const timeoutMs = options.timeoutMs ?? THREAD_CANCEL_FORWARD_TIMEOUT_MS;
 	return async (threadId, boundary, scope) => {
@@ -409,7 +411,11 @@ export function createThreadCancelForwarder(
 			const host = findHostRoutingRowById(db, siteId)?.host_name ?? target;
 			if (!options.stopOwnExternalWake) return [{ site_id: target, host, status: "failed" }];
 			try {
-				const answer = await options.stopOwnExternalWake(scope.wakeId, threadId);
+				const answer = await options.stopOwnExternalWake(
+					scope.wakeId,
+					threadId,
+					scope.onlyIfUnstarted === true,
+				);
 				if (answer.status !== "applied") return [{ site_id: target, host, status: "failed" }];
 				return [
 					{
@@ -418,6 +424,7 @@ export function createThreadCancelForwarder(
 						status: "answered",
 						run_stopped: answer.run_stopped,
 						stopped: answer.stopped,
+						...(answer.wake && { wake: answer.wake }),
 					},
 				];
 			} catch {
@@ -452,6 +459,7 @@ export function createThreadCancelForwarder(
 			thread_id: threadId,
 			...(boundary && { boundary }),
 			...(scope && { wake_id: scope.wakeId }),
+			...(scope?.onlyIfUnstarted && { only_if_unstarted: true }),
 			issued_at: new Date(issuedAt).toISOString(),
 			deadline: new Date(deadline).toISOString(),
 		});
@@ -511,6 +519,7 @@ export function createThreadCancelForwarder(
 				run_stopped: answer.run_stopped,
 				...(answer.run_spared && { run_spared: true }),
 				stopped: answer.stopped,
+				...(answer.wake && { wake: answer.wake }),
 			});
 		};
 
@@ -599,8 +608,12 @@ export interface ServerDeps {
 		stopOwnExternalWake?(
 			wakeId: string,
 			threadId: string,
+			onlyIfUnstarted?: boolean,
 		): Promise<import("@bound/shared").ThreadCancelAnswer>;
 		satelliteTransfers?: import("@bound/agent").RelayProcessor["satelliteTransfers"];
+		setExternalWakeUnstartedProbe?(
+			probe: import("@bound/core").ExternalWakeUnstartedProbe | null,
+		): void;
 	};
 	/**
 	 * The resolving host's in-process MCP OAuth resolver bridge (slice 3.5,
@@ -919,8 +932,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				}),
 				// R-ET73: a wake routed to this host is stopped here, through the route-side path.
 				...(relayProcessor.stopOwnExternalWake && {
-					stopOwnExternalWake: (wakeId: string, threadId: string) =>
-						relayProcessor.stopOwnExternalWake?.(wakeId, threadId) ??
+					stopOwnExternalWake: (wakeId: string, threadId: string, onlyIfUnstarted?: boolean) =>
+						relayProcessor.stopOwnExternalWake?.(wakeId, threadId, onlyIfUnstarted) ??
 						Promise.resolve({ status: "failed" as const, error: "not wired" }),
 				}),
 			}),
@@ -998,6 +1011,19 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			terminalSessions,
 		});
 		await webServer.start();
+		// Message sweep (R-ET82): asks a route host, only if not started, about an expired wake.
+		// Called only for an expired `accepted` message-turn record, so it costs nothing otherwise.
+		relayProcessor.setExternalWakeUnstartedProbe?.(
+			createExternalWakeUnstartedProbe(
+				createThreadCancelForwarder(appContext, {
+					...(relayProcessor.stopOwnExternalWake && {
+						stopOwnExternalWake: (wakeId: string, threadId: string, onlyIfUnstarted?: boolean) =>
+							relayProcessor.stopOwnExternalWake?.(wakeId, threadId, onlyIfUnstarted) ??
+							Promise.resolve({ status: "failed" as const, error: "not wired" }),
+					}),
+				}),
+			),
+		);
 		const cancelThread = webServer.cancelThread;
 		if (cancelThread) {
 			// A stop forwarded from another host runs this host's own cancel (#1077).

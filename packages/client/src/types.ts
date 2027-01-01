@@ -435,6 +435,8 @@ export interface HostCancelReport {
 	/** A turn newer than the stop was left running there. */
 	run_spared?: boolean;
 	stopped?: string[];
+	/** Answer to a stop sent only if the wake had not started (external wakes). */
+	wake?: "void" | "ended" | "refused" | "running";
 }
 
 /** Launch defaults a BMS MCP bundle's `manifest.json` proposes (#589). */

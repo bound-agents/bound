@@ -736,6 +736,21 @@ describe("a thread stop scoped to one external wake", () => {
 		expect(rows[0]?.payload).toMatchObject({ thread_id: THREAD, wake_id: "w1" });
 	}, 20_000);
 
+	it("with a scope only if not started, the payload carries only_if_unstarted", async () => {
+		const db = starter();
+		const forward = createThreadCancelForwarder(
+			{ db, siteId: A, optionalConfig: {}, logger } as never,
+			{ timeoutMs: 200 },
+		);
+		await forward(THREAD, undefined, { wakeId: "w1", targetSiteId: C, onlyIfUnstarted: true });
+		await forward(THREAD, undefined, { wakeId: "w2", targetSiteId: C });
+		// Both rows go to C, so find each by its wake, not by row order.
+		const byWake = (w: string) => sent(db).find((r) => r.payload.wake_id === w)?.payload;
+		expect(byWake("w1")).toMatchObject({ wake_id: "w1", only_if_unstarted: true });
+		expect(byWake("w2")).toMatchObject({ wake_id: "w2" });
+		expect(byWake("w2")).not.toHaveProperty("only_if_unstarted");
+	}, 20_000);
+
 	it("with a scope, a host holding only a client session is not asked", async () => {
 		const db = starter();
 		const forward = createThreadCancelForwarder(

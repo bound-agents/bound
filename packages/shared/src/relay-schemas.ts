@@ -213,6 +213,14 @@ export const threadCancelPayloadSchema = z.object({
 	 * set it only for a route host at or above EXTERNAL_WAKE_MIN_VERSION.
 	 */
 	wake_id: z.string().min(1).max(200).optional(),
+	/**
+	 * With `wake_id`: void the wake only if it has not started; a running turn is left alone
+	 * and reported `run_stopped: false` with `wake: "running"`. A receiver that predates the
+	 * field strips it and applies a full stop of that wake (its provider hook included), so a
+	 * sender may set it only for a route host at or above EXTERNAL_WAKE_MIN_VERSION, which
+	 * must name a release containing this field.
+	 */
+	only_if_unstarted: z.boolean().optional(),
 });
 export type ThreadCancelPayload = z.infer<typeof threadCancelPayloadSchema>;
 
@@ -224,6 +232,8 @@ export const threadCancelAnswerSchema = z.discriminatedUnion("status", [
 		/** A run that began after the stop was left running: a turn still runs there. */
 		run_spared: z.boolean().optional(),
 		stopped: z.array(z.string()),
+		/** Answer to `only_if_unstarted`: what the wake is on the route host. */
+		wake: z.enum(["void", "ended", "refused", "running"]).optional(),
 	}),
 	z.object({ status: z.literal("expired") }),
 	z.object({ status: z.literal("failed"), error: z.string() }),

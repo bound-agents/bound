@@ -273,8 +273,28 @@ export const EXTERNAL_WAKE_STOPPED_ERROR = "external wake refused: stopped by it
 export const EXTERNAL_WAKE_STOPPED_UNSEEN_ERROR =
 	"external wake refused: stopped by its starting host before it arrived";
 
+/**
+ * `wake` is set only for a stop with `onlyIfUnstarted`: `void` means the wake can never
+ * start here (recorded stopped before arrival or at claim); `ended` means its turn ran and
+ * ended (its answer was or will be written); `refused` means it was refused at claim for
+ * another reason (that refusal is its answer).
+ */
 export type ExternalWakeStopResult =
-	{ kind: "confirmed" } | { kind: "running"; turnId: string } | { kind: "wrong_sender" };
+	| { kind: "confirmed"; wake?: "void" | "ended" | "refused" }
+	| { kind: "running"; turnId: string }
+	| { kind: "wrong_sender" }
+	| { kind: "thread_deleted" };
+
+/** True for a `refused` link whose outcome is a stop (before or after arrival). */
+function stoppedLink(link: ExternalWakeTurnRow): boolean {
+	if (link.state !== "refused" || !link.outcome) return false;
+	try {
+		const error = (JSON.parse(link.outcome) as { body?: { error?: unknown } }).body?.error;
+		return error === EXTERNAL_WAKE_STOPPED_ERROR || error === EXTERNAL_WAKE_STOPPED_UNSEEN_ERROR;
+	} catch {
+		return false;
+	}
+}
 
 const stoppedOutcome = (error: string, stopSenders?: string[]) =>
 	JSON.stringify({
@@ -353,14 +373,36 @@ export function reclaimExternalWakeStoppedByOtherHost(
  */
 export function stopExternalWake(
 	db: Database,
-	input: { wakeId: string; threadId: string; senderSite: string; siteId: string; now?: string },
+	input: {
+		wakeId: string;
+		threadId: string;
+		senderSite: string;
+		siteId: string;
+		now?: string;
+		/**
+		 * Message sweep: void the wake only if it has not started. A running turn is left
+		 * alone (`running`, no provider call by the caller); the answer names what the wake is.
+		 */
+		onlyIfUnstarted?: boolean;
+	},
 ): ExternalWakeStopResult {
 	const now = input.now ?? new Date().toISOString();
 	const outcome = stoppedOutcome(EXTERNAL_WAKE_STOPPED_ERROR);
+	const probe = input.onlyIfUnstarted === true;
+	const confirmed = (wake: "void" | "ended" | "refused"): ExternalWakeStopResult =>
+		probe ? { kind: "confirmed", wake } : { kind: "confirmed" };
 	return withTx(
 		db,
 		(): ExternalWakeStopResult => {
 			const link = readExternalWakeTurn(db, input.wakeId);
+			if (!link && probe) {
+				// A question about a thread soft-deleted here inserts no link (nothing would remove
+				// it) and is never answered void; the starting host's record goes with the deletion.
+				const deleted = db
+					.query<{ n: number }, [string]>("SELECT 1 AS n FROM threads WHERE id = ? AND deleted = 1")
+					.get(input.threadId);
+				if (deleted) return { kind: "thread_deleted" };
+			}
 			if (!link) {
 				db.run(
 					`INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, outcome, claimed_at, settled_at)
@@ -374,11 +416,11 @@ export function stopExternalWake(
 						now,
 					],
 				);
-				return { kind: "confirmed" };
+				return confirmed("void");
 			}
 			const stopSenders = unseenStopSenders(link);
 			if (stopSenders) {
-				if (stopSenders.includes(input.senderSite)) return { kind: "confirmed" };
+				if (stopSenders.includes(input.senderSite)) return confirmed("void");
 				const moved = db.run(
 					"UPDATE external_wake_turns SET outcome = ? WHERE wake_id = ? AND state = 'refused' AND outcome = ?",
 					[
@@ -388,7 +430,7 @@ export function stopExternalWake(
 					],
 				).changes;
 				if (moved !== 1) throw new Error("external wake link changed inside its transaction");
-				return { kind: "confirmed" };
+				return confirmed("void");
 			}
 			// A link with no source (a wake queued without one) or with the loopback target can only
 			// have been queued on this host, so only this host may stop it; never another sender.
@@ -400,7 +442,7 @@ export function stopExternalWake(
 			if (link.state === "claimed") {
 				if (!settleExternalWakeTurn(db, input.wakeId, "refused", outcome, now))
 					throw new Error("external wake link changed inside its transaction");
-				return { kind: "confirmed" };
+				return confirmed("void");
 			}
 			if (link.state === "open" && link.turn_id) {
 				const status = db
@@ -408,7 +450,8 @@ export function stopExternalWake(
 					.get(link.turn_id)?.status;
 				if (status === "open") return { kind: "running", turnId: link.turn_id };
 			}
-			return { kind: "confirmed" };
+			if (link.state === "refused") return confirmed(stoppedLink(link) ? "void" : "refused");
+			return confirmed("ended");
 		},
 		{ immediate: true },
 	);

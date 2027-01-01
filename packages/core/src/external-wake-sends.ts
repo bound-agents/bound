@@ -17,7 +17,10 @@ import { findHostNameAndVersionById } from "./repositories/hosts";
  * (Antigravity piece 13, R-ET70, D6). Null until set on purpose: no release
  * qualifies, so {@link externalWakePathSupported} refuses every host. Set it only
  * to a published release that contains route-host deduplication by wake ID
- * (step 3) and R-ET113 erasure on the hub and the route host (step 4).
+ * (step 3), R-ET113 erasure on the hub and the route host (step 4), and the
+ * `only_if_unstarted` field of thread_cancel (the message sweep's question about an
+ * expired wake). An older route host strips that field and applies a full stop of the
+ * wake, provider hook included, so it must never be asked.
  */
 export const EXTERNAL_WAKE_MIN_VERSION: string | null = null;
 
@@ -65,6 +68,12 @@ export interface ExternalWakeSendRow {
 	turn_id: string | null;
 	answer_status: string | null;
 	final_message_id: string | null;
+	/**
+	 * The wake's `durable_work` expiry, kept after the next hop acknowledged (its row is
+	 * gone then). Null for a wake queued without one and for an entry from before this
+	 * column: the message sweep never asks the route host about such a record.
+	 */
+	expires_at: string | null;
 	created_at: string;
 	modified_at: string;
 }
@@ -93,6 +102,7 @@ const externalWakeSendsTable = (name: string) => `
 			turn_id TEXT,
 			answer_status TEXT,
 			final_message_id TEXT,
+			expires_at TEXT,
 			created_at TEXT NOT NULL,
 			modified_at TEXT NOT NULL
 		) STRICT`;
@@ -116,7 +126,7 @@ export function applyExternalWakeSendsSchema(db: Database): void {
 		db.run(externalWakeSendsTable("external_wake_sends"));
 		return;
 	}
-	if (existing.sql.includes("final_message_id")) return;
+	if (existing.sql.includes("expires_at")) return;
 	db.transaction(() => {
 		db.run("CREATE TABLE external_wake_sends_previous AS SELECT * FROM external_wake_sends");
 		const columns = db
@@ -375,9 +385,18 @@ export function queueExternalWake(
 		const now = new Date().toISOString();
 		db.run(
 			`INSERT INTO external_wake_sends
-			 (wake_id, thread_id, turn_kind, owner_id, state, transfer_token, left_host, route_site_id, created_at, modified_at)
-			 VALUES (?, ?, ?, ?, 'queued', NULL, 0, ?, ?, ?)`,
-			[row.id, send.thread_id, send.turn_kind, send.owner_id, row.target_site_id, now, now],
+			 (wake_id, thread_id, turn_kind, owner_id, state, transfer_token, left_host, route_site_id, expires_at, created_at, modified_at)
+			 VALUES (?, ?, ?, ?, 'queued', NULL, 0, ?, ?, ?, ?)`,
+			[
+				row.id,
+				send.thread_id,
+				send.turn_kind,
+				send.owner_id,
+				row.target_site_id,
+				row.expires_at ?? null,
+				now,
+				now,
+			],
 		);
 		// Step 4 (D7): the keys outlive the durable_work row, so an erasure that
 		// arrives after the next hop acknowledged still finds this record.

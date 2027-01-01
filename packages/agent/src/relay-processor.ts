@@ -21,6 +21,7 @@ import {
 	type ExecutorRunPolicy,
 	type ExecutorRunResult,
 	ExternalWakeMessageSweep,
+	type ExternalWakeUnstartedProbe,
 	emitDurableWorkWritten,
 	endExternalTurn,
 	enqueueClientToolCall,
@@ -41,6 +42,7 @@ import {
 	hasDurableCancelForRequest,
 	INTAKE_AWAITING_SYNC_LAST_ERROR,
 	INTAKE_MAX_AGE_MS,
+	interruptExternalWakeTurn,
 	isHostFresh,
 	isMcpToolDisabled,
 	LOCAL_WORK_TARGET,
@@ -859,7 +861,13 @@ export class RelayProcessor {
 		const sub = new Subscription();
 		// Step 6 (R-ET82): message turns whose route host is gone, or whose outcome is
 		// uncertain, are settled interrupted; one pass at start, then on the election's cadence.
-		const messageSweep = new ExternalWakeMessageSweep(this.db, this.siteId, this.logger);
+		const messageSweep = new ExternalWakeMessageSweep(
+			this.db,
+			this.siteId,
+			this.logger,
+			undefined,
+			{ probe: () => this.externalWakeUnstartedProbe },
+		);
 		const runMessageSweep = () => {
 			try {
 				messageSweep.run();
@@ -2348,54 +2356,11 @@ export class RelayProcessor {
 					entryId: entry.id,
 					state: link.state,
 				});
-				// Step 5: a late resend of an erased or stale wake keeps no text here. The reply
-				// and the stub commit together; the reply is announced only after the commit.
-				const reason = recorded.kind === "error" ? recorded.body.reason : undefined;
-				const textless =
-					reason === EXTERNAL_WAKE_ERASED_REASON || reason === EXTERNAL_WAKE_STALE_REASON;
-				const resent = withTx(
-					this.db,
-					() => {
-						const written = this.writeResponse(
-							entry,
-							recorded.kind,
-							JSON.stringify(recorded.body),
-							EXTERNAL_WAKE_ANSWER_TTL_MS,
-						);
-						if (textless) stubExternalWakeText(this.db, entry.id);
-						return written;
-					},
-					{ immediate: true },
-				);
-				if (resent) emitDurableWorkWritten([resent]);
+				this.resendRecordedExternalAnswer(entry, recorded);
 				throw new PayloadParseError();
 			}
 			if (link?.state === "open") {
-				const turnId = link.turn_id;
-				const answered = withTx(
-					this.db,
-					() => {
-						const status = turnId
-							? this.db
-									.query<{ status: string | null }, [string]>(
-										"SELECT status FROM turns WHERE id = ?",
-									)
-									.get(turnId)?.status
-							: undefined;
-						// Still running (or its record is not here): change nothing, send nothing.
-						if (!status || status === "open") return null;
-						const body = { wake_id: entry.id, turn_id: turnId, status, final_message_id: null };
-						return answerExternalWake(this.db, {
-							wakeId: entry.id,
-							state: "finished",
-							outcome: { kind: "result", body },
-							siteId: this.siteId,
-							write: this.externalAnswerWriter(entry),
-						});
-					},
-					{ immediate: true },
-				);
-				if (answered?.reply) emitDurableWorkWritten([answered.reply]);
+				const answered = this.settleEndedExternalWakeLink(entry, link.turn_id);
 				this.logger.info("[relay] Repeated external wake for an open turn", {
 					entryId: entry.id,
 					answered: answered !== null,
@@ -2582,7 +2547,13 @@ export class RelayProcessor {
 		// Handled past the deadline too: recording the stop or confirming a settled wake is
 		// always safe, and a late stop must still keep an unstarted wake from starting.
 		if (p.wake_id) {
-			const answer = await this.stopExternalWakeTurn(p.wake_id, p.thread_id, entry.source_site_id);
+			const answer = await this.stopExternalWakeTurn(
+				p.wake_id,
+				p.thread_id,
+				entry.source_site_id,
+				p.only_if_unstarted === true,
+				p.cancel_id,
+			);
 			this.threadCancelAnswers.set(p.cancel_id, { answer, until: Math.max(localDeadline, now) });
 			return respond(answer);
 		}
@@ -2626,22 +2597,58 @@ export class RelayProcessor {
 	 * host's own forwarder. No relay row: it runs the same route-side path in process, with
 	 * this host as the sender (the provider hook included).
 	 */
-	stopOwnExternalWake(wakeId: string, threadId: string): Promise<ThreadCancelAnswer> {
-		return this.stopExternalWakeTurn(wakeId, threadId, this.siteId);
+	stopOwnExternalWake(
+		wakeId: string,
+		threadId: string,
+		onlyIfUnstarted = false,
+	): Promise<ThreadCancelAnswer> {
+		return this.stopExternalWakeTurn(
+			wakeId,
+			threadId,
+			this.siteId,
+			onlyIfUnstarted,
+			crypto.randomUUID(),
+		);
 	}
 
 	private async stopExternalWakeTurn(
 		wakeId: string,
 		threadId: string,
 		senderSite: string,
+		onlyIfUnstarted = false,
+		questionId?: string,
 	): Promise<ThreadCancelAnswer> {
 		const confirmed: ThreadCancelAnswer = {
 			status: "applied",
 			run_stopped: true,
 			stopped: [wakeId],
 		};
-		const result = stopExternalWake(this.db, { wakeId, threadId, senderSite, siteId: this.siteId });
-		if (result.kind === "confirmed") return confirmed;
+		const result = stopExternalWake(this.db, {
+			wakeId,
+			threadId,
+			senderSite,
+			siteId: this.siteId,
+			...(onlyIfUnstarted && { onlyIfUnstarted: true }),
+		});
+		if (result.kind === "thread_deleted")
+			return { status: "applied", run_stopped: false, stopped: [] };
+		if (result.kind === "confirmed") {
+			if (result.wake === "ended" || result.wake === "refused") {
+				try {
+					this.answerEndedExternalWakeAgain(
+						wakeId,
+						senderSite,
+						`response:${wakeId}:${questionId ?? crypto.randomUUID()}`,
+					);
+				} catch (error) {
+					this.logger.warn("[relay] Could not answer an expired external wake again", {
+						wakeId,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
+			return result.wake ? { ...confirmed, wake: result.wake } : confirmed;
+		}
 		if (result.kind === "wrong_sender") {
 			this.logger.warn("[relay] External wake stop from a host that did not start it", {
 				wakeId,
@@ -2649,6 +2656,9 @@ export class RelayProcessor {
 			});
 			return { status: "failed", error: `wake ${wakeId} was not started by ${senderSite}` };
 		}
+		// Only if not started: a running turn is left alone and the provider is never asked.
+		if (onlyIfUnstarted)
+			return { status: "applied", run_stopped: false, stopped: [], wake: "running" };
 		if (!this.externalTurnStopper)
 			return { status: "failed", error: `no external-turn provider on ${this.siteId}` };
 		let stopped = false;
@@ -2666,6 +2676,13 @@ export class RelayProcessor {
 	}
 
 	private externalTurnStopper: ExternalTurnStopper | null = null;
+
+	private externalWakeUnstartedProbe: ExternalWakeUnstartedProbe | null = null;
+
+	/** Message sweep: how this host asks a route host whether an expired wake started. */
+	setExternalWakeUnstartedProbe(probe: ExternalWakeUnstartedProbe | null): void {
+		this.externalWakeUnstartedProbe = probe;
+	}
 
 	/** Step 7 (R-ET73): inject the provider's stop for a running external turn. */
 	setExternalTurnStopper(stopper: ExternalTurnStopper | null): void {
@@ -3891,9 +3908,125 @@ export class RelayProcessor {
 	/** Step 6: writes an external wake's single answer through writeResponse, with the long external expiry. */
 	private externalAnswerWriter(
 		requestEntry: RelayInboxEntry,
+		idempotencyKey?: string,
 	): NonNullable<Parameters<typeof answerExternalWake>[1]["write"]> {
 		return (_db, _wakeId, _source, _site, kind, body) =>
-			this.writeResponse(requestEntry, kind, JSON.stringify(body), EXTERNAL_WAKE_ANSWER_TTL_MS);
+			this.writeResponse(
+				requestEntry,
+				kind,
+				JSON.stringify(body),
+				EXTERNAL_WAKE_ANSWER_TTL_MS,
+				idempotencyKey,
+			);
+	}
+
+	/**
+	 * The repeat-answer path: a settled link's recorded answer is written again (same body,
+	 * EXTERNAL_WAKE_ANSWER_TTL_MS) to `entry.source_site_id`, under `idempotencyKey` (default
+	 * `response:<wake id>`, whose fence keeps a repeated wake's copy single). An erased or
+	 * stale wake keeps no text here: the reply and the stub commit together, announced after.
+	 */
+	private resendRecordedExternalAnswer(
+		entry: RelayInboxEntry,
+		recorded: { kind: "result" | "error"; body: Record<string, unknown> },
+		idempotencyKey?: string,
+	): void {
+		const reason = recorded.kind === "error" ? recorded.body.reason : undefined;
+		const textless =
+			reason === EXTERNAL_WAKE_ERASED_REASON || reason === EXTERNAL_WAKE_STALE_REASON;
+		const resent = withTx(
+			this.db,
+			() => {
+				const written = this.writeResponse(
+					entry,
+					recorded.kind,
+					JSON.stringify(recorded.body),
+					EXTERNAL_WAKE_ANSWER_TTL_MS,
+					idempotencyKey,
+				);
+				if (textless) stubExternalWakeText(this.db, entry.id);
+				return written;
+			},
+			{ immediate: true },
+		);
+		if (resent) emitDurableWorkWritten([resent]);
+	}
+
+	/**
+	 * An open link whose turn record ended is settled from that record and answered once.
+	 * Null when the turn still runs or its record is not here: nothing changes, nothing is sent.
+	 */
+	private settleEndedExternalWakeLink(
+		entry: RelayInboxEntry,
+		turnId: string | null,
+		idempotencyKey?: string,
+	): ReturnType<typeof answerExternalWake> {
+		const answered = withTx(
+			this.db,
+			() => {
+				const status = turnId
+					? this.db
+							.query<{ status: string | null }, [string]>("SELECT status FROM turns WHERE id = ?")
+							.get(turnId)?.status
+					: undefined;
+				if (!status || status === "open") return null;
+				const body = { wake_id: entry.id, turn_id: turnId, status, final_message_id: null };
+				return answerExternalWake(this.db, {
+					wakeId: entry.id,
+					state: "finished",
+					outcome: { kind: "result", body },
+					siteId: this.siteId,
+					write: this.externalAnswerWriter(entry, idempotencyKey),
+				});
+			},
+			{ immediate: true },
+		);
+		if (answered?.reply) emitDurableWorkWritten([answered.reply]);
+		return answered;
+	}
+
+	/**
+	 * Item 1 (decision): the only_if_unstarted question found a wake that ended or was refused.
+	 * Its stored answer goes again to the wake's starting host only (`starter`, the stop's
+	 * verified sender), under the question's own key, so no older copy on any host fences it.
+	 * No turn, no notice; an open link whose turn ended is settled, as a repeated wake would
+	 * settle it, and one whose turn record is missing here is settled interrupted (R-ET82).
+	 */
+	private answerEndedExternalWakeAgain(wakeId: string, starter: string, key: string): void {
+		const link = readExternalWakeTurn(this.db, wakeId);
+		if (!link) return;
+		const entry = {
+			id: wakeId,
+			source_site_id: starter,
+			kind: "notify_wakeup",
+			ref_id: null,
+			idempotency_key: `notify:${wakeId}`,
+			stream_id: null,
+			payload: "{}",
+			expires_at: null,
+			received_at: new Date().toISOString(),
+			processed: 0,
+			trace_context: null,
+		} as unknown as RelayInboxEntry;
+		if (link.state === "open") {
+			const status = link.turn_id
+				? this.db
+						.query<{ status: string | null }, [string]>("SELECT status FROM turns WHERE id = ?")
+						.get(link.turn_id)?.status
+				: undefined;
+			if (!status) interruptExternalWakeTurn(this.db, wakeId, this.siteId);
+			else this.settleEndedExternalWakeLink(entry, link.turn_id, key);
+			return;
+		}
+		const recorded = parseExternalWakeOutcome(link);
+		if (!recorded) {
+			this.logger.error("[relay] Expired external wake has an unreadable recorded outcome", {
+				wakeId,
+				state: link.state,
+			});
+			return;
+		}
+		this.resendRecordedExternalAnswer(entry, recorded, key);
 	}
 
 	private writeResponse(
@@ -3901,6 +4034,7 @@ export class RelayProcessor {
 		kind: "result" | "error",
 		payload: string,
 		timeoutMs = 5 * 60 * 1000,
+		idempotencyKey = `response:${requestEntry.id}`,
 	): { id: string; target_site_id: string } | null {
 		const targetSiteId = requestEntry.source_site_id;
 		if (!targetSiteId) {
@@ -3914,7 +4048,7 @@ export class RelayProcessor {
 			sourceSiteId: this.siteId,
 			kind,
 			refId: requestEntry.id,
-			idempotencyKey: `response:${requestEntry.id}`,
+			idempotencyKey,
 			streamId: requestEntry.stream_id ?? undefined,
 			payload,
 			timeoutMs,

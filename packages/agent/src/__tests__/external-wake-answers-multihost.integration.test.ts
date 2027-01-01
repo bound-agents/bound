@@ -691,3 +691,177 @@ describe("a stop for one external wake across connected hosts (step 7)", () => {
 		expect(readExternalWakeTurn(route.db, WAKE)?.state).toBe("refused");
 	}, 30_000);
 });
+
+// Piece 13 (expired message turns): the sweep asks the route host, only if not started.
+describe("an expired message wake across connected hosts", () => {
+	function ask(hub: Hub, origin: Node, route: Node) {
+		return async () => {
+			const id = `ask-${Math.random().toString(36).slice(2)}`;
+			insertDurableWork(route.db, {
+				id,
+				target_site_id: route.siteId,
+				kind: "thread_cancel",
+				payload: JSON.stringify({
+					cancel_id: id,
+					thread_id: "t-1",
+					wake_id: WAKE,
+					only_if_unstarted: true,
+					issued_at: new Date().toISOString(),
+					deadline: new Date(Date.now() + 15_000).toISOString(),
+				}),
+				idempotency_key: `thread-cancel:${id}:${route.siteId}`,
+				source_site: origin.siteId,
+				expires_at: new Date(Date.now() + 60_000).toISOString(),
+				received_at: new Date().toISOString(),
+			});
+			route.eventBus.emit("relay:inbox", { ref_id: id, kind: "thread_cancel" });
+			const anywhere = () =>
+				stopAnswer(route.db, id) ?? stopAnswer(hub.db, id) ?? stopAnswer(origin.db, id);
+			await waitFor({
+				description: "the route host to answer the question",
+				observe: anywhere,
+				isReady: (a) => a !== null,
+				...WAIT,
+			});
+			return (anywhere() as { wake?: "void" | "ended" | "refused" | "running" }).wake ?? null;
+		};
+	}
+	const expire = (origin: Node) =>
+		origin.db.run("UPDATE external_wake_sends SET expires_at = ? WHERE wake_id = ?", [
+			new Date(Date.now() - 1_000).toISOString(),
+			WAKE,
+		]);
+
+	it("the hub dead-letters the wake: the route host voids it, one notice everywhere, a late copy starts nothing", async () => {
+		const { hub, origin, route } = await start();
+		run(origin);
+		await offline(hub, route);
+		queue(hub, origin, route, "message");
+		await waitFor({
+			description: "the hub to acknowledge the wake",
+			observe: () => sendState(origin.db),
+			isReady: (s) => s === "accepted",
+			...WAIT,
+		});
+		hub.db.run(
+			"UPDATE durable_work SET claim_state = 'dead_letter', last_error = 'expired' WHERE id = ?",
+			[WAKE],
+		);
+		expire(origin);
+		run(route);
+		const sweep = new ExternalWakeMessageSweep(origin.db, origin.siteId, logger, undefined, {
+			probe: () => ask(hub, origin, route),
+			probeEveryMs: 0,
+		});
+		sweep.run(Date.now());
+		await waitFor({
+			description: "the starting host to settle the wake interrupted",
+			observe: () => sendState(origin.db),
+			isReady: (s) => s === "interrupted",
+			...WAIT,
+		});
+		expect(readExternalWakeTurn(route.db, WAKE)?.state).toBe("refused");
+		await online(hub, route);
+		for (const db of [origin.db, hub.db, route.db])
+			await waitFor({
+				description: "one notice on every host",
+				observe: () => visibleNotices(db),
+				isReady: (n) => n === 1,
+				...WAIT,
+			});
+		// A late copy of the wake is refused as stopped: no turn.
+		insertDurableWork(route.db, {
+			id: WAKE,
+			target_site_id: route.siteId,
+			kind: "notify_wakeup",
+			payload: JSON.stringify({
+				thread_id: "t-1",
+				route_id: "route:agy:m",
+				triggers: [{ message_id: "m-1" }],
+				trigger_count: 1,
+				repeated: { known: true, keys: [] },
+				context: { history_sources: [] },
+			}),
+			idempotency_key: `notify:${WAKE}`,
+			source_site: origin.siteId,
+			expires_at: new Date(Date.now() + 60_000).toISOString(),
+		});
+		route.eventBus.emit("relay:inbox", { ref_id: WAKE, kind: "notify_wakeup" });
+		await waitFor({
+			description: "the late copy to be handled",
+			observe: () =>
+				route.db.query("SELECT claim_state FROM durable_work WHERE id = ?").get(WAKE) as {
+					claim_state: string;
+				} | null,
+			isReady: (row) => row?.claim_state === "consumed",
+			...WAIT,
+		});
+		expect(turns(route.db)).toBe(0);
+		expect(visibleNotices(origin.db)).toBe(1);
+		expect(sendState(origin.db)).toBe("interrupted");
+	}, 30_000);
+
+	it("the turn ended and its answer was lost: the question recovers it", async () => {
+		const { hub, origin, route } = await start();
+		run(origin);
+		const turnId = await openTurn(hub, origin, route, "message");
+		await offline(hub, route);
+		expect(
+			endExternalTurn(
+				route.db,
+				turnId,
+				{ status: "ok", prompts, final_message_id: null },
+				route.siteId,
+			),
+		).toBe(true);
+		route.db.run("DELETE FROM durable_work WHERE ref_id = ? AND kind IN ('result', 'error')", [
+			WAKE,
+		]);
+		// Item 1: the hub holds a dead-lettered, expired copy under the old key response:<wake id>.
+		// One transaction, so the copy is never announced and delivered while still pending.
+		hub.db.transaction(() => {
+			insertDurableWork(hub.db, {
+				id: "dead-copy",
+				target_site_id: origin.siteId,
+				kind: "result",
+				payload: JSON.stringify({ wake_id: WAKE, turn_id: turnId, status: "ok" }),
+				idempotency_key: `response:${WAKE}`,
+				ref_id: WAKE,
+				source_site: route.siteId,
+			});
+			hub.db.run(
+				"UPDATE durable_work SET claim_state = 'dead_letter', last_error = 'expired' WHERE id = 'dead-copy'",
+			);
+		})();
+		expire(origin);
+		await online(hub, route);
+		run(route);
+		// Nothing has answered yet: only the question can recover the answer.
+		await waitFor({
+			description: "the starting host to hold an accepted, unanswered record",
+			observe: () => sendState(origin.db),
+			isReady: (state) => state === "accepted",
+			...WAIT,
+		});
+		expect(
+			hub.db.query("SELECT claim_state FROM durable_work WHERE id = 'dead-copy'").get(),
+		).toEqual({ claim_state: "dead_letter" });
+		const sweep = new ExternalWakeMessageSweep(origin.db, origin.siteId, logger, undefined, {
+			probe: () => ask(hub, origin, route),
+			probeEveryMs: 0,
+		});
+		sweep.run(Date.now());
+		await waitFor({
+			description: "the starting host to accept the recovered answer",
+			observe: () => readExternalWakeSend(origin.db, WAKE),
+			isReady: (e) => e?.state === "result_received",
+			...WAIT,
+		});
+		expect(readExternalWakeSend(origin.db, WAKE)).toMatchObject({
+			turn_id: turnId,
+			answer_status: "ok",
+		});
+		expect(visibleNotices(origin.db)).toBe(0);
+		expect(turns(route.db)).toBe(1);
+	}, 30_000);
+});

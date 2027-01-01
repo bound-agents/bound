@@ -112,6 +112,57 @@ function interruptExternalWake(
 const LATE_PASS_MULTIPLE = 1.5;
 
 /**
+ * Asks a wake's route host, through thread_cancel with `only_if_unstarted`, what the wake is
+ * there: `void` (it can never start: recorded stopped), `ended`, `refused` or `running`. Null
+ * when the host did not answer, was unreachable or answered anything else.
+ */
+export type ExternalWakeUnstartedProbe = (target: {
+	wakeId: string;
+	routeSiteId: string | null;
+	threadId: string;
+}) => Promise<"void" | "ended" | "refused" | "running" | null>;
+
+/** Shortest gap between two questions about one wake (R-ET82 sweep, expired message turns). */
+const EXTERNAL_WAKE_PROBE_EVERY_MS = 5 * 60 * 1000;
+
+export interface ExternalWakeMessageSweepOptions {
+	/** Read at each pass, so the forwarder can be wired after the sweep starts. */
+	probe?: () => ExternalWakeUnstartedProbe | null;
+	probeEveryMs?: number;
+}
+
+/**
+ * The probe for {@link ExternalWakeMessageSweep}, built on the thread_cancel forwarder: only the
+ * wake's route host is asked, with `only_if_unstarted`, so a running turn is never stopped and
+ * the provider is never called. Any report other than that host's `answered` with a `wake`: null.
+ */
+export function createExternalWakeUnstartedProbe(
+	forward: (
+		threadId: string,
+		boundary: undefined,
+		scope: { wakeId: string; targetSiteId: string; onlyIfUnstarted: true },
+	) => Promise<Array<ExternalWakeStopForwardReport & { wake?: string }>>,
+): ExternalWakeUnstartedProbe {
+	return async ({ threadId, routeSiteId, wakeId }) => {
+		if (!routeSiteId) return null;
+		try {
+			const reports = await forward(threadId, undefined, {
+				wakeId,
+				targetSiteId: routeSiteId,
+				onlyIfUnstarted: true,
+			});
+			const mine = reports.find((r) => r.site_id === routeSiteId && r.status === "answered");
+			const wake = mine?.wake;
+			return wake === "void" || wake === "ended" || wake === "refused" || wake === "running"
+				? wake
+				: null;
+		} catch {
+			return null;
+		}
+	};
+}
+
+/**
  * Step 6 (R-ET37, R-ET82), starting host: settle message-turn records that can
  * no longer be answered. Message turns have no waiter and no time limit, so a
  * record in `sending`/`accepted` is interrupted only when its route host is gone
@@ -122,17 +173,28 @@ const LATE_PASS_MULTIPLE = 1.5;
  * heartbeat as a dead host. An `uncertain` record is interrupted at any pass.
  * Pending answers for the wake are consumed first. Nothing is ever sent or
  * redirected. With no message-turn record a pass is one indexed read.
+ *
+ * An `accepted` record whose wake has expired (its `expires_at`, kept from the queue) may
+ * have been dead-lettered by the hub, which tells no one. Its route host is then asked,
+ * through the probe, whether the wake started; only a confirmed `void` settles it
+ * (`interrupted`, one R-ET168 notice), after consuming any pending answer. `running`,
+ * `ended`, `refused`, no answer or a throw change nothing and the wake is asked again after
+ * `probeEveryMs`; one question per wake is in flight at a time and the pass never waits for
+ * it. Age alone never interrupts. A record with no expiry is never asked about.
  */
 export class ExternalWakeMessageSweep {
 	readonly intervalMs: number;
 	private firstRunAt: number | null = null;
 	private lastRunAt: number | null = null;
+	private readonly askedAt = new Map<string, number>();
+	private readonly inFlight = new Set<string>();
 
 	constructor(
 		private readonly db: Database,
 		private readonly siteId: string,
 		private readonly logger: ExternalWakeAnswerLogger,
 		private readonly staleMs: number = PLATFORM_HOST_STALE_THRESHOLD_MS,
+		private readonly options: ExternalWakeMessageSweepOptions = {},
 	) {
 		this.intervalMs = Math.floor(staleMs / 3);
 	}
@@ -164,9 +226,64 @@ export class ExternalWakeMessageSweep {
 			if (!entry || !INTERRUPTIBLE.has(entry.state) || entry.state === "queued") continue;
 			const gone =
 				entry.state === "uncertain" || (judge && !this.routeLive(entry.route_site_id, now));
-			if (gone && interruptExternalWake(this.db, wake_id, entry.state, this.siteId)) interrupted++;
+			if (gone && interruptExternalWake(this.db, wake_id, entry.state, this.siteId)) {
+				interrupted++;
+				continue;
+			}
+			if (
+				!gone &&
+				entry.state === "accepted" &&
+				// Kept for the type: Date.parse needs a string (null would parse as NaN and never match).
+				entry.expires_at !== null &&
+				Date.parse(entry.expires_at) <= now
+			)
+				this.askRouteHost(entry, now);
 		}
 		return interrupted;
+	}
+
+	/** One question per wake in flight, at most one per `probeEveryMs`; never awaited by the pass. */
+	private askRouteHost(
+		entry: { wake_id: string; thread_id: string; route_site_id: string | null },
+		now: number,
+	): void {
+		const probe = this.options.probe?.() ?? null;
+		if (!probe) return;
+		const wakeId = entry.wake_id;
+		if (this.inFlight.has(wakeId)) return;
+		const last = this.askedAt.get(wakeId);
+		const every = this.options.probeEveryMs ?? EXTERNAL_WAKE_PROBE_EVERY_MS;
+		if (last !== undefined && now - last < every) return;
+		this.askedAt.set(wakeId, now);
+		this.inFlight.add(wakeId);
+		let asked: Promise<"void" | "ended" | "refused" | "running" | null>;
+		try {
+			asked = Promise.resolve(
+				probe({ wakeId, routeSiteId: entry.route_site_id, threadId: entry.thread_id }),
+			);
+		} catch {
+			asked = Promise.resolve(null);
+		}
+		asked
+			.then((answer) => {
+				if (answer === "ended" || answer === "refused") {
+					// The route host wrote its stored answer again under this question's own key, so
+					// no older copy fences it; take it if it is already here.
+					consumeExternalWakeAnswers(this.db, this.siteId, this.logger, wakeId);
+					return;
+				}
+				if (answer !== "void") return;
+				// An answer stored meanwhile wins over the void.
+				consumeExternalWakeAnswers(this.db, this.siteId, this.logger, wakeId);
+				if (readExternalWakeSend(this.db, wakeId)?.state !== "accepted") return;
+				interruptExternalWake(this.db, wakeId, "accepted", this.siteId);
+			})
+			.catch(() => {})
+			.finally(() => {
+				this.inFlight.delete(wakeId);
+				if (readExternalWakeSend(this.db, wakeId)?.state !== "accepted")
+					this.askedAt.delete(wakeId);
+			});
 	}
 
 	/**
