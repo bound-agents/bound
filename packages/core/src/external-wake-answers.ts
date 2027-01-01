@@ -125,6 +125,73 @@ export type ExternalWakeUnstartedProbe = (target: {
 /** Shortest gap between two questions about one wake (R-ET82 sweep, expired message turns). */
 const EXTERNAL_WAKE_PROBE_EVERY_MS = 5 * 60 * 1000;
 
+/**
+ * Asks a wake's route host whether an expired, `accepted` wake ever started (the hub may have
+ * dead-lettered it and tells no one). At most one question per wake per `everyMs`, one in
+ * flight at a time, never awaited by the caller. Only a confirmed `void` settles the record
+ * (`interrupted`, one R-ET168 notice) after consuming any pending answer, which wins.
+ * `ended`/`refused` consume the stored answer; `running`, no answer or a throw change nothing.
+ * Used by the message sweep and by task and aux waiters (step 9 S3).
+ */
+export class ExternalWakeUnstartedAsker {
+	private readonly askedAt = new Map<string, number>();
+	private readonly inFlight = new Set<string>();
+
+	constructor(
+		private readonly db: Database,
+		private readonly siteId: string,
+		private readonly logger: ExternalWakeAnswerLogger,
+		private readonly everyMs: number = EXTERNAL_WAKE_PROBE_EVERY_MS,
+	) {}
+
+	ask(
+		probe: ExternalWakeUnstartedProbe,
+		entry: { wake_id: string; thread_id: string; route_site_id: string | null },
+		now: number = Date.now(),
+	): void {
+		const wakeId = entry.wake_id;
+		if (this.inFlight.has(wakeId)) return;
+		const last = this.askedAt.get(wakeId);
+		if (last !== undefined && now - last < this.everyMs) return;
+		this.askedAt.set(wakeId, now);
+		this.inFlight.add(wakeId);
+		let asked: Promise<"void" | "ended" | "refused" | "running" | null>;
+		try {
+			asked = Promise.resolve(
+				probe({ wakeId, routeSiteId: entry.route_site_id, threadId: entry.thread_id }),
+			);
+		} catch {
+			asked = Promise.resolve(null);
+		}
+		asked
+			.then((answer) => {
+				if (answer === "ended" || answer === "refused") {
+					// The route host wrote its stored answer again under this question's own key, so
+					// no older copy fences it; take it if it is already here.
+					consumeExternalWakeAnswers(this.db, this.siteId, this.logger, wakeId);
+					return;
+				}
+				if (answer !== "void") return;
+				// An answer stored meanwhile wins over the void.
+				consumeExternalWakeAnswers(this.db, this.siteId, this.logger, wakeId);
+				if (readExternalWakeSend(this.db, wakeId)?.state !== "accepted") return;
+				interruptExternalWake(this.db, wakeId, "accepted", this.siteId);
+			})
+			.catch(() => {})
+			.finally(() => {
+				this.inFlight.delete(wakeId);
+				// The waiter or host may have closed the database while the question was out.
+				let state: string | undefined;
+				try {
+					state = readExternalWakeSend(this.db, wakeId)?.state;
+				} catch {
+					return;
+				}
+				if (state !== "accepted") this.askedAt.delete(wakeId);
+			});
+	}
+}
+
 export interface ExternalWakeMessageSweepOptions {
 	/** Read at each pass, so the forwarder can be wired after the sweep starts. */
 	probe?: () => ExternalWakeUnstartedProbe | null;
@@ -186,8 +253,7 @@ export class ExternalWakeMessageSweep {
 	readonly intervalMs: number;
 	private firstRunAt: number | null = null;
 	private lastRunAt: number | null = null;
-	private readonly askedAt = new Map<string, number>();
-	private readonly inFlight = new Set<string>();
+	private readonly asker: ExternalWakeUnstartedAsker;
 
 	constructor(
 		private readonly db: Database,
@@ -197,6 +263,7 @@ export class ExternalWakeMessageSweep {
 		private readonly options: ExternalWakeMessageSweepOptions = {},
 	) {
 		this.intervalMs = Math.floor(staleMs / 3);
+		this.asker = new ExternalWakeUnstartedAsker(db, siteId, logger, options.probeEveryMs);
 	}
 
 	/** One pass; returns how many records it interrupted. */
@@ -249,41 +316,7 @@ export class ExternalWakeMessageSweep {
 	): void {
 		const probe = this.options.probe?.() ?? null;
 		if (!probe) return;
-		const wakeId = entry.wake_id;
-		if (this.inFlight.has(wakeId)) return;
-		const last = this.askedAt.get(wakeId);
-		const every = this.options.probeEveryMs ?? EXTERNAL_WAKE_PROBE_EVERY_MS;
-		if (last !== undefined && now - last < every) return;
-		this.askedAt.set(wakeId, now);
-		this.inFlight.add(wakeId);
-		let asked: Promise<"void" | "ended" | "refused" | "running" | null>;
-		try {
-			asked = Promise.resolve(
-				probe({ wakeId, routeSiteId: entry.route_site_id, threadId: entry.thread_id }),
-			);
-		} catch {
-			asked = Promise.resolve(null);
-		}
-		asked
-			.then((answer) => {
-				if (answer === "ended" || answer === "refused") {
-					// The route host wrote its stored answer again under this question's own key, so
-					// no older copy fences it; take it if it is already here.
-					consumeExternalWakeAnswers(this.db, this.siteId, this.logger, wakeId);
-					return;
-				}
-				if (answer !== "void") return;
-				// An answer stored meanwhile wins over the void.
-				consumeExternalWakeAnswers(this.db, this.siteId, this.logger, wakeId);
-				if (readExternalWakeSend(this.db, wakeId)?.state !== "accepted") return;
-				interruptExternalWake(this.db, wakeId, "accepted", this.siteId);
-			})
-			.catch(() => {})
-			.finally(() => {
-				this.inFlight.delete(wakeId);
-				if (readExternalWakeSend(this.db, wakeId)?.state !== "accepted")
-					this.askedAt.delete(wakeId);
-			});
+		this.asker.ask(probe, entry, now);
 	}
 
 	/**

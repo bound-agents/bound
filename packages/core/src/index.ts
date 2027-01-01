@@ -257,6 +257,11 @@ export {
 } from "./external-wake-erasures";
 export { ExternalWakeRouteWatch } from "./external-wake-route-watch";
 export {
+	awaitRunExternalWake,
+	type RunExternalWakeWaitOptions,
+	startOrResumeRunExternalWake,
+} from "./external-wake-run-resume";
+export {
 	acceptExternalWakeAnswer,
 	classifyExternalWake,
 	EXTERNAL_WAKE_MIN_VERSION,
@@ -269,9 +274,12 @@ export {
 	type ExternalWakeSendState,
 	type ExternalWakeTurnKind,
 	externalWakePathSupported,
+	findRunExternalWake,
+	markExternalWakeOutcomeTaken,
 	queueExternalWake,
 	readExternalWakeSend,
 	recordExternalWakeRefusal,
+	retireRunExternalWakes,
 	withdrawExternalWake,
 } from "./external-wake-sends";
 export {

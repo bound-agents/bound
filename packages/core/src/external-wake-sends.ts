@@ -74,6 +74,18 @@ export interface ExternalWakeSendRow {
 	 * column: the message sweep never asks the route host about such a record.
 	 */
 	expires_at: string | null;
+	/**
+	 * Step 9 S3 (R-ET73, O4): the run's own time limit, kept here so a restarted waiter
+	 * gets the same one. Null for a message turn, a scheduled task (no limit, as native)
+	 * and an entry from before this column.
+	 */
+	run_deadline_at: string | null;
+	/**
+	 * Step 9 S3: when the owning run took this record's outcome and ended. A task or aux
+	 * run started again finds only records without it, so a later occurrence of the same
+	 * task never takes an outcome an earlier one already used.
+	 */
+	outcome_taken_at: string | null;
 	created_at: string;
 	modified_at: string;
 }
@@ -83,6 +95,8 @@ export interface ExternalWakeSend {
 	turn_kind: ExternalWakeTurnKind;
 	/** Task or aux run id that owns the turn; null for a message turn. */
 	owner_id: string | null;
+	/** The run's deadline (ISO); omitted or null when the run has none. */
+	run_deadline_at?: string | null;
 }
 
 const EXTERNAL_WAKE_SENDS_STATES =
@@ -103,6 +117,8 @@ const externalWakeSendsTable = (name: string) => `
 			answer_status TEXT,
 			final_message_id TEXT,
 			expires_at TEXT,
+			run_deadline_at TEXT,
+			outcome_taken_at TEXT,
 			created_at TEXT NOT NULL,
 			modified_at TEXT NOT NULL
 		) STRICT`;
@@ -117,6 +133,13 @@ const externalWakeSendsTable = (name: string) => `
  * dropped one.
  */
 export function applyExternalWakeSendsSchema(db: Database): void {
+	rebuildExternalWakeSends(db);
+	db.run(
+		"CREATE INDEX IF NOT EXISTS idx_external_wake_sends_owner ON external_wake_sends(owner_id) WHERE owner_id IS NOT NULL",
+	);
+}
+
+function rebuildExternalWakeSends(db: Database): void {
 	const existing = db
 		.query<{ sql: string }, []>(
 			"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'external_wake_sends'",
@@ -126,7 +149,7 @@ export function applyExternalWakeSendsSchema(db: Database): void {
 		db.run(externalWakeSendsTable("external_wake_sends"));
 		return;
 	}
-	if (existing.sql.includes("expires_at")) return;
+	if (existing.sql.includes("outcome_taken_at")) return;
 	db.transaction(() => {
 		db.run("CREATE TABLE external_wake_sends_previous AS SELECT * FROM external_wake_sends");
 		const columns = db
@@ -140,6 +163,14 @@ export function applyExternalWakeSendsSchema(db: Database): void {
 			`INSERT INTO external_wake_sends (${columns}) SELECT ${columns} FROM external_wake_sends_previous`,
 		);
 		db.run("DROP TABLE external_wake_sends_previous");
+		// The drop took the keys table's delete trigger with it; put it back here so the
+		// rebuild never depends on the caller applying the keys schema afterwards.
+		const keys = db
+			.query<{ name: string }, []>(
+				"SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'external_wake_send_keys'",
+			)
+			.get();
+		if (keys) applyExternalWakeSendKeysSchema(db);
 	})();
 }
 
@@ -370,6 +401,15 @@ export interface ExternalWakeGate {
  * (as {@link insertDurableWork} does). Inside a caller's transaction the caller
  * emits with `emitDurableWorkWritten` after its commit, so a frame never leaves
  * for a row an outer rollback erases.
+ *
+ * Step 9 S3: when `owner_id` is set, the same transaction retires every older settled record
+ * of that owner and turn kind whose outcome no run took (a refused wake before a redirect, a
+ * stale one before a rebuild), so once the new record's outcome is taken no older one
+ * resurfaces for a later occurrence. An older unsettled record is left alone: a run that
+ * goes through {@link findRunExternalWake} first resumes it instead of queueing, so one
+ * exists here only when a caller skipped that guard; its turn may still be running on the
+ * route host, so it keeps its answer and is retired once it settles (by the next queue or
+ * by {@link retireRunExternalWakes}).
  */
 export function queueExternalWake(
 	db: Database,
@@ -385,8 +425,8 @@ export function queueExternalWake(
 		const now = new Date().toISOString();
 		db.run(
 			`INSERT INTO external_wake_sends
-			 (wake_id, thread_id, turn_kind, owner_id, state, transfer_token, left_host, route_site_id, expires_at, created_at, modified_at)
-			 VALUES (?, ?, ?, ?, 'queued', NULL, 0, ?, ?, ?, ?)`,
+			 (wake_id, thread_id, turn_kind, owner_id, state, transfer_token, left_host, route_site_id, expires_at, run_deadline_at, created_at, modified_at)
+			 VALUES (?, ?, ?, ?, 'queued', NULL, 0, ?, ?, ?, ?, ?)`,
 			[
 				row.id,
 				send.thread_id,
@@ -394,6 +434,7 @@ export function queueExternalWake(
 				send.owner_id,
 				row.target_site_id,
 				row.expires_at ?? null,
+				send.run_deadline_at ?? null,
 				now,
 				now,
 			],
@@ -406,11 +447,103 @@ export function queueExternalWake(
 				[row.id, kind, sourceId],
 			);
 		}
+		if (send.owner_id !== null)
+			retireSettledRunWakes(db, send.turn_kind, send.owner_id, now, row.id);
 		return true;
 	})();
 	if (inserted && !outer)
 		emitDurableWorkWritten([{ id: row.id, target_site_id: row.target_site_id }]);
 	return inserted;
+}
+
+/** Settled states: an answer or a final settle was recorded; nothing more happens to the wake. */
+const SETTLED_SEND_STATES =
+	"'withdrawn', 'refused', 'result_received', 'stopped', 'erased', 'stale', 'interrupted'";
+
+/**
+ * Step 9 S3: the wake a task or aux run already queued, settled or not, whose outcome no
+ * run has taken yet. Matched by turn kind and owner (task ID, aux seed message ID). A run
+ * started again after a restart waits on it, or takes its outcome, instead of building a
+ * second wake. Once a run took the outcome ({@link markExternalWakeOutcomeTaken}) the
+ * record no longer matches, so a later occurrence of the same task starts fresh. With no
+ * send record this is one read on the partial owner index.
+ */
+export function findRunExternalWake(
+	db: Database,
+	turnKind: "task" | "aux",
+	ownerId: string,
+): ExternalWakeSendRow | null {
+	return (
+		db
+			.query<ExternalWakeSendRow, [string, string]>(
+				`SELECT * FROM external_wake_sends
+				 WHERE owner_id = ? AND turn_kind = ? AND outcome_taken_at IS NULL
+				 ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+			)
+			.get(ownerId, turnKind) ?? null
+	);
+}
+
+/** Step 9 S3: the owning run took this settled record's outcome. One CAS; false if unsettled or taken. */
+export function markExternalWakeOutcomeTaken(
+	db: Database,
+	wakeId: string,
+	now = new Date().toISOString(),
+): boolean {
+	return (
+		db
+			.query(
+				`UPDATE external_wake_sends SET outcome_taken_at = ?, modified_at = modified_at
+				 WHERE wake_id = ? AND outcome_taken_at IS NULL AND state IN (${SETTLED_SEND_STATES})
+				 RETURNING wake_id`,
+			)
+			.get(now, wakeId) !== null
+	);
+}
+
+function retireSettledRunWakes(
+	db: Database,
+	turnKind: ExternalWakeTurnKind,
+	ownerId: string,
+	now: string,
+	keepWakeId: string | null,
+): number {
+	return db
+		.query(
+			`UPDATE external_wake_sends SET outcome_taken_at = ?, modified_at = modified_at
+			 WHERE owner_id = ? AND turn_kind = ? AND wake_id IS NOT ? AND outcome_taken_at IS NULL
+			   AND state IN (${SETTLED_SEND_STATES})
+			 RETURNING wake_id`,
+		)
+		.all(now, ownerId, turnKind, keepWakeId).length;
+}
+
+/**
+ * Step 9 S3: a task or aux run that ends without taking an outcome (cancelled, failed,
+ * abandoned) calls this inside its finishing transaction, so no later occurrence of the same
+ * task resumes what it left. Marks every settled, untaken record of the owner taken and
+ * returns how many, plus the wake IDs still unsettled. The caller must not end the run over
+ * an unsettled one: it stops that wake first (awaitRunExternalWake with `stopSignal` settles
+ * it `stopped` or `interrupted`) and then retires again. A record left unsettled because the
+ * host went away before that is resumed by the next run through the guard, never doubled: its
+ * turn may still be running on the route host.
+ */
+export function retireRunExternalWakes(
+	db: Database,
+	turnKind: "task" | "aux",
+	ownerId: string,
+	now = new Date().toISOString(),
+): { retired: number; unsettled: string[] } {
+	const retired = retireSettledRunWakes(db, turnKind, ownerId, now, null);
+	const unsettled = db
+		.query<{ wake_id: string }, [string, string]>(
+			`SELECT wake_id FROM external_wake_sends
+			 WHERE owner_id = ? AND turn_kind = ? AND outcome_taken_at IS NULL
+			 ORDER BY created_at, rowid`,
+		)
+		.all(ownerId, turnKind)
+		.map((r) => r.wake_id);
+	return { retired, unsettled };
 }
 
 export function readExternalWakeSend(db: Database, wakeId: string): ExternalWakeSendRow | null {

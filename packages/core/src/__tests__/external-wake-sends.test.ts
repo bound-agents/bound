@@ -422,6 +422,72 @@ describe("step 4: state constraint on an existing table", () => {
 	});
 });
 
+describe("step 9 S3: the run's deadline on the send record", () => {
+	it("writes the caller's deadline when the wake is queued, and null without one", () => {
+		const w = wake("with");
+		const deadline = "2027-01-01T14:00:00.000Z";
+		expect(
+			queueExternalWake(
+				db,
+				w.row,
+				{ thread_id: "t-1", turn_kind: "aux", owner_id: "seed-1", run_deadline_at: deadline },
+				GATE,
+			),
+		).toBe(true);
+		expect(readExternalWakeSend(db, "with")?.run_deadline_at).toBe(deadline);
+		queue("without");
+		expect(readExternalWakeSend(db, "without")?.run_deadline_at).toBeNull();
+	});
+
+	it("rebuilds a table from before the column, keeping rows, key rows and triggers", () => {
+		db.run("PRAGMA legacy_alter_table = OFF");
+		db.run("DROP TABLE external_wake_sends");
+		db.run(`CREATE TABLE external_wake_sends (
+			wake_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
+			turn_kind TEXT NOT NULL CHECK (turn_kind IN ('message', 'task', 'event', 'aux')),
+			owner_id TEXT,
+			state TEXT NOT NULL CHECK (state IN ('queued', 'sending', 'accepted', 'withdrawn', 'uncertain', 'refused', 'result_received', 'stopped', 'erased', 'stale', 'interrupted')),
+			transfer_token TEXT, left_host INTEGER NOT NULL DEFAULT 0, route_site_id TEXT,
+			answer_kind TEXT, turn_id TEXT, answer_status TEXT, final_message_id TEXT, expires_at TEXT,
+			created_at TEXT NOT NULL, modified_at TEXT NOT NULL) STRICT`);
+		db.run(
+			"INSERT INTO external_wake_sends (wake_id, thread_id, turn_kind, owner_id, state, left_host, route_site_id, expires_at, created_at, modified_at) VALUES ('old', 't', 'task', 'task-1', 'accepted', 0, 'r', 'e', 'c', 'm')",
+		);
+		db.run(
+			"INSERT INTO external_wake_send_keys (wake_id, kind, source_id) VALUES ('old', 'message', 'm-1')",
+		);
+		applyExternalWakeSendsSchema(db);
+		applyExternalWakeSendsSchema(db);
+		expect(readExternalWakeSend(db, "old")).toMatchObject({
+			state: "accepted",
+			owner_id: "task-1",
+			expires_at: "e",
+			run_deadline_at: null,
+		});
+		expect(
+			db.query("SELECT COUNT(*) AS n FROM external_wake_send_keys WHERE wake_id = 'old'").get(),
+		).toEqual({ n: 1 });
+		const triggers = db
+			.query<{ name: string }, []>(
+				"SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'external_wake_send%' ORDER BY name",
+			)
+			.all()
+			.map((t) => t.name);
+		expect(triggers).toEqual([
+			"external_wake_send_keys_entry_deleted",
+			"external_wake_sends_thread_deleted",
+		]);
+		// Both still work: a settled entry goes with its thread, and its keys with it.
+		db.run("UPDATE external_wake_sends SET state = 'stopped' WHERE wake_id = 'old'");
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, color, created_at, last_message_at, modified_at, deleted) VALUES ('t', 'u', 'web', 'A', 0, 'x', 'x', 'x', 0)",
+		);
+		db.run("UPDATE threads SET deleted = 1 WHERE id = 't'");
+		expect(readExternalWakeSend(db, "old")).toBeNull();
+		expect(db.query("SELECT COUNT(*) AS n FROM external_wake_send_keys").get()).toEqual({ n: 0 });
+	});
+});
+
 describe("step 4: ledger retention", () => {
 	const thread = () =>
 		db.run(
