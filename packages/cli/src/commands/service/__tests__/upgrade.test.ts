@@ -9,6 +9,8 @@ import {
 	renameSync,
 	rmSync,
 	statSync,
+	symlinkSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1579,6 +1581,33 @@ describe("runServiceUpgrade on Windows", () => {
 		expect(outcome.replaced).toEqual(
 			["bound", "boundctl", "boundless"].map((name) => join(serviceBin, `${name}.exe`)),
 		);
+	});
+
+	it("upgrades the service-owned copy when the data directory is reached through a junction (#1100)", async () => {
+		// supervisor.json records the binary with the junction resolved; the
+		// operator's --config-dir keeps the junction spelling.
+		const copy = setupServiceCopy();
+		const serviceBin = join(dataDir, "bin");
+		const alias = join(root, "alias");
+		symlinkSync(root, alias, process.platform === "win32" ? "junction" : "dir");
+		try {
+			const code = await runServiceUpgrade(
+				args({ configDir: join(alias, "config") }),
+				winDeps({
+					runPreflight: async () => ({ code: 0, stdout: "", stderr: "" }),
+					restart: copyRestart(copy),
+					probeWritable: () => null,
+				}),
+			);
+			expect(errors).toEqual([]);
+			expect(code).toBe(0);
+			for (const name of ["bound", "boundctl", "boundless"]) {
+				expect(read(join(serviceBin, `${name}.exe`))).toBe(`new-${name}`);
+				expect(read(join(binDir, `${name}.exe`))).toBe(`old-${name}`);
+			}
+		} finally {
+			unlinkSync(alias);
+		}
 	});
 
 	it("renames a locked canonical boundless and its locked .prev aside during rollout (#808)", async () => {

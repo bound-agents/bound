@@ -56,6 +56,7 @@ import {
 	parseBinaryVersion,
 	resolveServicePaths,
 	type ServicePaths,
+	sameWin32File,
 	serviceBinary,
 	serviceBinDir,
 	supervisorReexecFile,
@@ -505,7 +506,7 @@ function serviceCopyPaths(deps: ServiceUpgradeDeps, paths: ServicePaths): Servic
 	if (deps.platform !== "win32") return paths;
 	const copy = serviceBinary(paths.dataDir, "bound");
 	const state = readSupervisorState(paths.stateFile);
-	if (state && sameWin32Path(state.binary, copy)) return { ...paths, execPath: state.binary };
+	if (state && sameWin32File(state.binary, copy)) return { ...paths, execPath: state.binary };
 	return paths;
 }
 
