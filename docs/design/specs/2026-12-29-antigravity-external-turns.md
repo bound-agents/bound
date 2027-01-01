@@ -181,6 +181,8 @@ An **external turn** is one turn whose agent loop is run by a separate agent har
 
 **R-ET20.** An `external` route shall not be eligible for a request whose caller runs the tool calls itself, or for a decision call.
 
+**R-ET208.** An `external` route shall not be eligible for a run of a task whose type cannot be cancelled.
+
 **R-ET21.** A host shall reject a relayed inference request that carries tool definitions for an `external` route.
 
 ### 3.2 Provider and Routing
@@ -318,6 +320,88 @@ An **external turn** is one turn whose agent loop is run by a separate agent har
 **R-ET81.** A wake shall be redirected to another host only when it is known that its first target did not accept it.
 
 **R-ET82.** When it is uncertain whether the target accepted a wake, no component shall start its turn again, and the thread shall say that the turn was interrupted.
+
+**R-ET174.** Before each send of a wake for a task run, including a wake built again after an earlier one went stale and a redirect under R-ET81, the synchronized task record shall name the wake of that send and the host it goes to.
+
+**R-ET175.** The starting host shall make no send of R-ET174 until the hub's stored copy of the task record, after the change is applied, names that wake and the starting host's lease.
+
+**R-ET207.** A starting host whose mark the hub's stored copy of the task record does not carry shall send no wake for that run and shall give up the run.
+
+**R-ET201.** When the starting host is the hub, or the only host of the cluster, its own stored copy of the task record, after the change of R-ET174 is committed, shall count as the hub's stored copy of R-ET175 and R-ET207.
+
+**R-ET202.** When the route of a task run is on the starting host, the task record shall name that host and the wake before the turn starts.
+
+**R-ET212.** In the case of R-ET202, the start of the turn shall count as the send of R-ET175 and R-ET207.
+
+**R-ET213.** In the case of R-ET202, the starting host shall hold every duty that this section gives the host of the route.
+
+**R-ET176.** A wake for a task run shall carry the task's ID.
+
+**R-ET177.** The host of a route shall refuse a wake for a task while a wake of the same task with another wake ID, from any host, is claimed there.
+
+**R-ET193.** The host of a route shall refuse a wake for a task while a wake of the same task with another wake ID, from any host, has an open turn there.
+
+**R-ET188.** A write made under a claim or lease that another write has since cleared or replaced shall not bring back, on any host, the status, claim, lease, or mark of R-ET174 that the newer write set.
+
+**R-ET204.** No write made without knowledge of a task's cancellation or deletion shall undo it on any host.
+
+**R-ET205.** A write that neither starts nor ends a claim or lease, such as a user's edit, shall not be lost to a write that does.
+
+**R-ET206.** Once the same writes to a task record have reached every host, every host shall hold the same copy of that record.
+
+**R-ET178.** When a host would evict a running task whose record carries the mark of R-ET174, it shall first ask the host of the route what became of the named wake.
+
+**R-ET203.** A host that asked under R-ET178 shall start no run of that task, native or external, before it has the answer.
+
+**R-ET179.** The host of the route shall answer the question of R-ET178 from a host other than the starting host only when its own copy of the task record names that wake and the eviction rule, applied to its own copies of the task and host records, permits the task to be evicted.
+
+**R-ET200.** A host whose question the host of the route declines under R-ET179 shall treat it as not answered.
+
+**R-ET180.** On the question of R-ET178, the host of the route shall void a wake that has not started, so that it never starts.
+
+**R-ET191.** On the question of R-ET178, the host of the route shall leave a started turn running.
+
+**R-ET192.** A void under R-ET180 shall bind every copy of that wake, from any host, including a copy from the starting host that arrives after the void.
+
+**R-ET214.** The host of the route shall keep a void of R-ET180 across its restarts.
+
+**R-ET215.** The host of the route shall keep a void of R-ET180 until the task is deleted.
+
+**R-ET181.** The answer to R-ET178 for a turn that ended shall carry the turn's ID, its status, and the ID of its final message.
+
+**R-ET182.** When the answer is that the wake was voided or refused, the host shall clear the mark and evict the task as it evicts a task without the mark.
+
+**R-ET183.** When the answer is that the turn ended, no host shall run that occurrence again.
+
+**R-ET197.** The host that received the answer of R-ET183 shall finish the occurrence in the transaction that clears the mark, and only while its copy of the task record still carries that mark.
+
+**R-ET198.** The finish of R-ET197 shall record the turn's status.
+
+**R-ET210.** The finish of R-ET197 shall record the turn's final message as R-ET171 to R-ET173 require of the starting host.
+
+**R-ET211.** The finish of R-ET197 shall schedule the task as after any finished run.
+
+**R-ET199.** A host whose copy of the task record shows that another host finished an occurrence shall not deliver that occurrence's result, count its failure, or schedule its next run.
+
+**R-ET184.** While the turn runs, or while the host of the route does not answer, the task shall stay `running`.
+
+**R-ET189.** A host that holds a task under R-ET184 shall ask again at its next eviction pass.
+
+**R-ET185.** When a task is first held under R-ET184, the host shall report it once through the task's failure alert.
+
+**R-ET186.** A host shall not hold or ask about a cancelled task.
+
+**R-ET190.** Only the starting host shall stop the turn of a cancelled task.
+
+**R-ET187.** When the starting host finds that another host evicted or claimed its task while the task's turn runs, it shall leave the turn running.
+
+**R-ET194.** In the case of R-ET187, the starting host shall not write the run's outcome to the task.
+
+**R-ET195.** In the case of R-ET187, the starting host shall send no further wake for that run.
+
+**R-ET196.** When a run's lease ends by a cancellation or by the run's time limit, the starting host shall stop the turn under R-ET190 or R-ET73.
+
+**R-ET209.** R-ET187 shall not apply when a run's lease ends by a cancellation or by the run's time limit.
 
 ### 3.6 Identity, History, and Context
 
@@ -523,6 +607,10 @@ The list of R-ET106 is a file beside the session on the host that holds it. It i
 
 Leadership uses the existing election record with the key `platform_leader:antigravity`. The login is one row in the credential store. Each advertised route gains `turn_mode`; a route without it is `native`.
 
+The synchronized `tasks` table gains one column. `external_wake` is nullable and holds the wake ID and the route host of R-ET174. It is rewritten in the transaction that queues each send, and cleared when the run ends or under R-ET182 and R-ET197.
+
+The order in which a host keeps one of two copies of a task record is not fixed by this design. It shall meet R-ET188, R-ET204, R-ET205, and R-ET206 (#1112).
+
 ### 4.3 Relay
 
 The existing `notify_wakeup` kind is extended, and the existing `result` and `error` kinds answer it. No kind is added. Whether a target accepted a wake is known from the existing transfer state of durable work.
@@ -632,7 +720,7 @@ Agent turns on external routes do not use inference relay. The loop runs on the 
 
 ### 6.3 Model routing and catalog
 
-The existing rules apply to Antigravity routes without change: grouping with other routes to the same underlying model, ordering, stickiness, pins, drains, roles, backoff, provenance, and pricing from reported tokens and the model's published price. An unknown price stays unknown. An alias keeps an Antigravity model apart from other routes to the same model, as it does for any provider. Capability filtering gains the condition of R-ET20.
+The existing rules apply to Antigravity routes without change: grouping with other routes to the same underlying model, ordering, stickiness, pins, drains, roles, backoff, provenance, and pricing from reported tokens and the model's published price. An unknown price stays unknown. An alias keeps an Antigravity model apart from other routes to the same model, as it does for any provider. Capability filtering gains the conditions of R-ET20 and R-ET208.
 
 ### 6.4 Credential store
 
@@ -641,6 +729,8 @@ The credential is written at sign-in and deleted at sign-out. Harness copies are
 ### 6.5 Scheduler, executor, and quiescence
 
 A task on an external route keeps its lease on the host that claimed it. An external turn affects the last-interaction time under the same rules as a native turn. Harness timers live inside an open prompt and create no task rows. The ordinary yield path does not requeue work acknowledged under R-ET143.
+
+Peer eviction keeps its selection and its timeouts. Under R-ET188, a host that was cut off cannot bring back a lease that a peer cleared or replaced. This holds for native and external tasks alike. A task whose record does not carry the mark of R-ET174 is evicted as before. A run whose wake was voided starts fresh, with a new wake, under the ordinary retry rules of its task type.
 
 ### 6.6 Events, advisories, and telemetry
 
@@ -657,6 +747,8 @@ External turns use ordinary synchronization between hosts. A file changed on ano
 ### 6.9 Auxiliary agents and Yard
 
 An auxiliary agent uses external routes under the same rules as any agent. Its own tool list decides which built-in tools are allowed and what the bridge offers. Yard's ephemeral inference is a one-off call.
+
+An auxiliary run, in the background or not, is not a task. It has no task record, lease, or claim, so no other host evicts it, and the rules of §3.5 for task records and their eviction do not apply to it. Only the host that started it recovers it after a restart, and when that restart interrupts an external turn, R-ET82 keeps the recovery from sending its wake again.
 
 ### 6.10 Client sessions and project instructions
 
@@ -688,6 +780,10 @@ A repository inside `/home/user` can also have an `AGENTS.md`. Bound does not lo
 - **Account telemetry.** The vendor stores one telemetry choice with the account. When it is on, the vendor collects interactions to improve its products and models. The documentation does not say whether `--disable-telemetry` overrides it, so the operator has to turn it off once in Antigravity's own settings.
 - **Redaction during a turn.** A native turn applies a redaction before its next model request. A running harness keeps the text, and sends it with each of its model requests, until the prompts that are already open resolve. A long tool call extends that time.
 - **Vendor behavior.** §1.2 is observed, not contractual. The vendor can stop serving a pinned version or change behavior from its servers. Redaction does not reach copies the vendor keeps.
+- **Evicting from an old copy.** A host whose copy of a task record does not yet hold the mark of R-ET174 evicts the task as a native one. This happens only while that host is cut off from the hub, or behind it, for longer than the eviction time. R-ET177 and R-ET193 refuse its wake when it goes to the same host of the route as the first. Two turns for one occurrence remain possible when that host runs the task on a native route, or when leadership moved between the two wakes.
+- **Held task.** A task whose host of the route never returns stays `running` and reports itself once. This includes a task whose route was on the starting host, when that host goes away (R-ET202, R-ET213). An operator's cancel ends it. A task whose type cannot be cancelled never runs on an external route (R-ET208).
+- **No time limit while held.** While a task is held and its starting host is gone, no host enforces the run's time limit (R-ET73), so the turn runs until it ends by itself.
+- **Two finishes before synchronization.** The starting host can receive the reply of R-ET72 while a peer receives the answer of R-ET183, and two peers can both receive that answer. Each of them can finish the occurrence before it has the others' finish, and each then delivers the result. Every copy of the record ends with the same finish (R-ET206), so the failure count and the next run are those of one finish, but the thread can show the result more than once.
 
 ---
 
@@ -802,6 +898,24 @@ The host that ran a turn answers the wake. Its answer can carry the final text, 
 Bound sends the IDs. The final message already reaches every host by synchronization, and a redaction reaches it there. Text carried in the reply would be a second copy that a redaction does not find, and it could return after the message was erased (*certainty even over availability*). A message that never arrives ends the run as interrupted, because starting it again can repeat its work (R-ET82).
 
 The cost is that the starting host waits for synchronization, and a run whose message is slow to arrive ends as interrupted although it completed.
+
+### 7.14 How a peer evicts a task whose turn was sent
+
+A host that claimed a task can go offline while its external turn runs on another host. Its peers can still evict the task, but the record of the sent wake stays on the host that went offline. Bound can skip eviction for such a task, evict it as before, or have the evicting host ask the host of the route first.
+
+Bound asks. Skipping eviction strands the task when its host never returns. Evicting as before can send a second wake while the first turn runs, which R-ET18 forbids. The host of the route is the one host that knows whether the turn runs, so the task record names it before each send (R-ET174). A send waits until the hub's stored copy names that wake and the sender's lease, so of two hosts that claim the task at once, only one sends (R-ET175, R-ET207). The evicting host proceeds only on a voided or ended turn (*certainty even over availability*). The host of the route answers a peer only when its own copies say the eviction rule permits the eviction, so it never refuses a peer that may evict, and it never voids the wake of a starting host that still holds the task (R-ET179, R-ET180, R-ET191). A late write from the host that went offline does not undo the eviction (R-ET188).
+
+A void differs from the other stops. A user's stop, a cancellation, and a time limit come from the starting host, which owns the run and ends a turn it knows about. A void comes from a peer, about a wake that the starting host may still be sending: a copy waiting in its outbox, or a redirect, can arrive after the void. If the void bound only the copy that was asked about, that late copy would start a turn while the evicting host starts its own run. So the host of the route keeps the void against the wake ID and refuses every copy (R-ET192). R-ET177 does not cover this, because a late copy carries the same wake ID as the one voided. A late copy can arrive whenever the starting host returns, so the void outlasts restarts and is kept until the task is deleted (R-ET214, R-ET215).
+
+The cost is a synchronized column, a question per eviction of a marked task, a task held `running` while the host of the route is away, a stored void for each such eviction until its task is deleted, and a wake that waits for the hub's stored copy before each send.
+
+### 7.15 Whether a task that cannot be cancelled may use an external route
+
+A held task ends only when its host of the route returns or an operator cancels it (§6.11). Some task types, such as the cluster heartbeat and consolidation, cannot be cancelled, so a held one would stay `running` and block its later occurrences with no way out. Bound can give such a task another way out, such as the repair of a stuck task, or keep it off external routes.
+
+Bound keeps it off. An external route is not eligible for it (R-ET208), so routing selects the next route of its model, as it does for the requests of R-ET20, and its record never carries the mark of R-ET174. Any other way out has a peer end a run whose turn may still be running, and a second run of that occurrence is what R-ET18 forbids (*certainty even over availability*).
+
+The cost is that these tasks never run on Antigravity. When every route of the selected model is external, they fail as a request with no route left does, and the operator selects another model for them.
 
 ---
 
