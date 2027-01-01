@@ -3,7 +3,11 @@
  */
 
 import { formatError } from "@bound/shared";
-import { classifyGeminiInteractions400, LLMRefusalError } from "../model-declined";
+import {
+	classifyGeminiInteractions400,
+	classifyOpenAI400,
+	LLMRefusalError,
+} from "../model-declined";
 import { modelRouteUnavailableGuidance } from "../model-route-unavailable";
 import { isSignatureAgeText, SIGNATURE_AGE_GUIDANCE } from "../signature-age";
 import { LLMError } from "../types";
@@ -295,9 +299,12 @@ function mapReadableError(err: unknown, provider: string): LLMError {
 	// This is the only place the raw 400 body is still visible before router error
 	// handling runs, so classify it here and raise an LLMRefusalError so the
 	// route-failure path propagates it immediately instead of backing off the route
-	// and retrying the same model. Any other 400 falls through to a plain LLMError.
+	// and retrying the same model. OpenAI sends its policy refusals as a 400 too
+	// (#1067). Any other 400 falls through to a plain LLMError.
 	if (reportedStatus === 400) {
-		const refusal = classifyGeminiInteractionsFromBody(responseBody, provider);
+		const refusal =
+			classifyGeminiInteractionsFromBody(responseBody, provider) ??
+			classifyOpenAIFromBody(responseBody, provider);
 		if (refusal) return refusal;
 	}
 	const responseDetail = formatResponseBody(responseBody);
@@ -748,6 +755,32 @@ function classifyGeminiInteractionsFromBody(
 	if (!outcome) return undefined;
 	return new LLMRefusalError(
 		`${provider} refused the request (Gemini Interactions safety block: ${outcome.raw_reason})`,
+		provider,
+		outcome,
+		400,
+	);
+}
+
+/**
+ * Classify an OpenAI HTTP 400 body as a policy refusal (#1067). The body is
+ * `{"error":{"code","message"}}`, or `{"detail": "..."}` from the ChatGPT Codex
+ * backend. Returns undefined for every other 400.
+ */
+function classifyOpenAIFromBody(body: unknown, provider: string): LLMRefusalError | undefined {
+	const root = asRecord(parseJson(body));
+	if (!root) return undefined;
+	const error = asRecord(root.error);
+	const code = typeof error?.code === "string" ? error.code : undefined;
+	const text =
+		error?.message ??
+		(typeof root.error === "string" ? root.error : undefined) ??
+		root.detail ??
+		root.message;
+	const message = typeof text === "string" ? text : undefined;
+	const outcome = classifyOpenAI400(code, message);
+	if (!outcome) return undefined;
+	return new LLMRefusalError(
+		`${provider} refused the request (${outcome.raw_reason})${message ? `: ${message}` : ""}`,
 		provider,
 		outcome,
 		400,

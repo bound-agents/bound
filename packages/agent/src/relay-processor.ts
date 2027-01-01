@@ -5314,6 +5314,7 @@ export function llmErrorRelayMetadata(err: unknown): {
 	retry_after_ms?: number;
 	resets_at?: number;
 	wording_ignored?: true;
+	declined?: NonNullable<ErrorPayload["declined"]>;
 } {
 	if (typeof err !== "object" || err === null) return {};
 	const source = err as {
@@ -5334,5 +5335,10 @@ export function llmErrorRelayMetadata(err: unknown): {
 	if (finite(source.retryAfterMs)) meta.retry_after_ms = source.retryAfterMs;
 	if (finite(source.resetsAt)) meta.resets_at = source.resetsAt;
 	if (source.wordingIgnored === true) meta.wording_ignored = true;
+	if (err instanceof LLMRefusalError) {
+		// The credit token is bound to the executor's endpoint, so it stays behind.
+		const { credit: _credit, ...declined } = err.outcome;
+		meta.declined = declined;
+	}
 	return meta;
 }

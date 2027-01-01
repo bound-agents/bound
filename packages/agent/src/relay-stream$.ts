@@ -183,12 +183,21 @@ export function remoteInferenceError(
 			| "retry_after_ms"
 			| "resets_at"
 			| "wording_ignored"
+			| "declined"
 		>
 	>,
 ): Error {
 	const message = payload.error || "Remote inference error";
 	if (payload.code === "inference_modality_mismatch") {
 		return new InferenceModalityMismatchError(message);
+	}
+	if (payload.declined) {
+		return new LLMRefusalError(
+			message,
+			payload.provider ?? "remote",
+			{ ...payload.declined },
+			payload.status_code,
+		);
 	}
 	const hasMetadata =
 		payload.provider !== undefined ||

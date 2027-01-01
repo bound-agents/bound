@@ -341,6 +341,75 @@ describe("mapError — Gemini Interactions API safety blocks (R-RT15)", () => {
 	});
 });
 
+describe("mapError — OpenAI HTTP 400 refusals (#1067)", () => {
+	const CYBER =
+		"This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
+
+	it("classifies a 400 flagged for cybersecurity risk as a substitutable refusal", () => {
+		const err = apiCallError({
+			message: "Bad Request",
+			statusCode: 400,
+			responseBody: JSON.stringify({ error: { message: CYBER, type: "invalid_request_error" } }),
+		});
+		const mapped = mapError(err, "chatgpt-oauth");
+		expect(mapped).toBeInstanceOf(LLMRefusalError);
+		const { outcome } = mapped as LLMRefusalError;
+		expect(mapped.statusCode).toBe(400);
+		expect(outcome).toMatchObject({
+			kind: "model-declined",
+			vendor: "openai",
+			category: "cyber",
+			substitutable: true,
+			explanation: CYBER,
+		});
+	});
+
+	it("reads the flagged text from a `detail` body too", () => {
+		const err = apiCallError({
+			message: "Bad Request",
+			statusCode: 400,
+			responseBody: JSON.stringify({ detail: CYBER }),
+		});
+		expect(mapError(err, "chatgpt-oauth")).toBeInstanceOf(LLMRefusalError);
+	});
+
+	it("prefers a policy error code over the message", () => {
+		const err = apiCallError({
+			message: "Bad Request",
+			statusCode: 400,
+			responseBody: JSON.stringify({
+				error: { code: "content_policy_violation", message: "Request rejected." },
+			}),
+		});
+		const mapped = mapError(err, "openai");
+		expect(mapped).toBeInstanceOf(LLMRefusalError);
+		expect((mapped as LLMRefusalError).outcome).toMatchObject({
+			category: "content_policy_violation",
+			raw_reason: "content_policy_violation",
+		});
+	});
+
+	it("leaves a malformed-request 400 a plain LLMError", () => {
+		const err = apiCallError({
+			message: "Bad Request",
+			statusCode: 400,
+			responseBody: JSON.stringify({ detail: "Unsupported parameter: temperature" }),
+		});
+		const mapped = mapError(err, "chatgpt-oauth");
+		expect(mapped).not.toBeInstanceOf(LLMRefusalError);
+		expect(mapped.statusCode).toBe(400);
+	});
+
+	it("does not classify flagged text on a non-400 status", () => {
+		const err = apiCallError({
+			message: "Server Error",
+			statusCode: 500,
+			responseBody: JSON.stringify({ error: { message: CYBER } }),
+		});
+		expect(mapError(err, "chatgpt-oauth")).not.toBeInstanceOf(LLMRefusalError);
+	});
+});
+
 describe("mapError usage-limit reset times (#265)", () => {
 	const NOW = Date.parse("2026-11-25T12:00:00Z");
 	const realNow = Date.now;

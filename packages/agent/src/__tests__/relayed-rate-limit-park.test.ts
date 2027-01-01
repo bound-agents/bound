@@ -1,9 +1,10 @@
 import Database from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
 import { applySchema } from "@bound/core";
-import { LLMError } from "@bound/llm";
+import { LLMError, LLMRefusalError } from "@bound/llm";
 import { errorPayloadSchema, TypedEventEmitter } from "@bound/shared";
 import { Subject } from "rxjs";
+import { mapError } from "../../../llm/src/bridge/errors";
 import { decideRateLimitPark } from "../rate-limit-park";
 import { llmErrorRelayMetadata } from "../relay-processor";
 import { createRelayStream$, remoteInferenceError } from "../relay-stream$";
@@ -146,6 +147,35 @@ describe("relayed inference errors keep LLMError metadata (advisory d8a14727)", 
 			kind: "terminal",
 			reason: "beyond_cap",
 			resetsAt,
+		});
+	});
+
+	it("an OpenAI 400 refusal arrives as a refusal, not a plain 400 (#1067)", async () => {
+		db = createTestDb();
+		const executorErr = mapError(
+			Object.assign(new Error("Bad Request"), {
+				statusCode: 400,
+				responseBody: JSON.stringify({
+					error: { message: "This content was flagged for possible cybersecurity risk." },
+				}),
+			}),
+			"chatgpt-oauth",
+		);
+		expect(executorErr).toBeInstanceOf(LLMRefusalError);
+
+		const relayed = await relayError(db, executorErrorPayload(executorErr));
+
+		expect(relayed).toBeInstanceOf(LLMRefusalError);
+		const refusal = relayed as LLMRefusalError;
+		expect(refusal.statusCode).toBe(400);
+		expect(refusal.provider).toBe("chatgpt-oauth");
+		expect(refusal.outcome).toEqual({
+			kind: "model-declined",
+			vendor: "openai",
+			category: "cyber",
+			raw_reason: "flagged",
+			explanation: "This content was flagged for possible cybersecurity risk.",
+			substitutable: true,
 		});
 	});
 });

@@ -134,6 +134,52 @@ export function classifyGeminiInteractions400(
 	};
 }
 
+/** OpenAI HTTP 400 error `code` values that denote a policy refusal. */
+const OPENAI_REFUSAL_CODES = new Set(["content_policy_violation", "content_filter"]);
+
+/**
+ * OpenAI's wording when a safety classifier flags the request, e.g. "This content
+ * was flagged for possible cybersecurity risk." or "... flagged as potentially
+ * violating our usage policy".
+ */
+const OPENAI_FLAGGED_TEXT =
+	/\bflagged (?:for possible ([a-z]+) risk|as potentially violating our usage polic)/i;
+
+/**
+ * OpenAI (Responses, Chat, and the ChatGPT Codex backend): an HTTP 400 whose
+ * error `code` names a policy violation, or, when no such code is sent, whose
+ * message says the content was flagged, is a substitutable refusal (#1067). The
+ * code decides when present; the message is the fallback. Any other 400 returns
+ * `null` and stays on the route-failure path.
+ */
+export function classifyOpenAI400(
+	code: string | null | undefined,
+	message: string | null | undefined,
+): ModelDeclinedOutcome | null {
+	const explanation = message ? { explanation: message } : {};
+	if (code && OPENAI_REFUSAL_CODES.has(code)) {
+		return {
+			kind: "model-declined",
+			vendor: "openai",
+			category: code,
+			raw_reason: code,
+			...explanation,
+			substitutable: true,
+		};
+	}
+	const flagged = message ? OPENAI_FLAGGED_TEXT.exec(message) : null;
+	if (!flagged) return null;
+	const risk = flagged[1]?.toLowerCase();
+	return {
+		kind: "model-declined",
+		vendor: "openai",
+		category: risk === undefined ? "usage_policy" : risk === "cybersecurity" ? "cyber" : risk,
+		raw_reason: "flagged",
+		...explanation,
+		substitutable: true,
+	};
+}
+
 /**
  * GitHub Copilot surfaces only the AI SDK's collapsed
  * `finishReason: "content-filter"`, with no provider-native category. Map that

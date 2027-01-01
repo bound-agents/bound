@@ -6,6 +6,7 @@ import { applyMetricsSchema, applySchema, insertRow } from "@bound/core";
 import type { BackendConfig, LLMBackend, ModelDeclinedOutcome, StreamChunk } from "@bound/llm";
 import { LLMError, LLMRefusalError, ModelRouter, makeRouteId } from "@bound/llm";
 import { ROUTING_DEFAULT_FALLBACK_MODELS_KEY } from "@bound/shared";
+import { mapError } from "../../../llm/src/bridge/errors";
 import { MainAgentLoop } from "../agent-loop";
 
 /**
@@ -1013,5 +1014,79 @@ describe("MainAgentLoop refusal-fallback walk (§7.3)", () => {
 			route_id: makeRouteId(SITE, "openai-compatible", "route-b"),
 			substituted_from: "m1",
 		});
+	});
+
+	it("continues the walk when the serving substitute refuses with an OpenAI HTTP 400 (#1067)", async () => {
+		seedDefaults(["m2", "m3"]);
+		const m1 = new ScriptedBackend(["refuse"], "m1");
+		let m2Calls = 0;
+		const m2: LLMBackend = {
+			async *chat() {
+				m2Calls++;
+				if (m2Calls === 1) {
+					yield { type: "tool_use_start" as const, id: "call-m2", name: "bash" };
+					yield {
+						type: "tool_use_args" as const,
+						id: "call-m2",
+						partial_json: '{"command":"echo hi"}',
+					};
+					yield { type: "tool_use_end" as const, id: "call-m2" };
+					yield { type: "done" as const, usage: USAGE(30, 5) };
+					return;
+				}
+				throw mapError(
+					Object.assign(new Error("Bad Request"), {
+						statusCode: 400,
+						responseBody: JSON.stringify({
+							error: { message: "This content was flagged for possible cybersecurity risk." },
+						}),
+					}),
+					"chatgpt-oauth",
+				);
+			},
+			capabilities: () => CAPS,
+		};
+		const m3 = new TextBackend("served by m3");
+		const router = makeRouter({ "route-a": m1, "route-b": m2, "route-c": m3 });
+
+		const result = await makeLoop(router).run();
+
+		expect(result.error).toBeUndefined();
+		expect([m1.calls, m2Calls, m3.calls]).toEqual([1, 2, 1]);
+		expect(router.getRouteHealthState("route-b").status).toBe("healthy");
+		expect(messages().some((m) => m.role === "alert")).toBe(false);
+		expect(
+			messages()
+				.filter((m) => m.role === "assistant")
+				.at(-1)?.content,
+		).toBe("served by m3");
+		expect(turns().at(-1)).toMatchObject({ model_id: "route-c", substituted_from: "m1" });
+	});
+
+	it("says every model refused when the last one refuses with an OpenAI HTTP 400 (#1067)", async () => {
+		seedDefaults(["m2"]);
+		const m1 = new RefusingBackend();
+		const m2: LLMBackend = {
+			// biome-ignore lint/correctness/useYield: throws before the first yield
+			async *chat() {
+				throw mapError(
+					Object.assign(new Error("Bad Request"), {
+						statusCode: 400,
+						responseBody: JSON.stringify({
+							error: { message: "This content was flagged for possible cybersecurity risk." },
+						}),
+					}),
+					"chatgpt-oauth",
+				);
+			},
+			capabilities: () => CAPS,
+		};
+		const router = makeRouter({ "route-a": m1, "route-b": m2 });
+
+		const result = await makeLoop(router).run();
+
+		expect(result.error).toContain("Model refused the request");
+		expect(result.error).toContain("tried: m1, m2");
+		expect(router.getRouteHealthState("route-b").status).toBe("healthy");
 	});
 });

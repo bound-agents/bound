@@ -771,6 +771,20 @@ export const errorPayloadSchema = z.object({
 	// The message only repeats limit or context-length wording (#984). Older peers
 	// omit or drop it and class the error by its wording.
 	wording_ignored: z.boolean().optional(),
+	// A model refusal the executor classified from an error response (#1067), so the
+	// requester rebuilds an LLMRefusalError and walks the fallback chain. Older peers
+	// omit it; a malformed value decodes as absent.
+	declined: z
+		.object({
+			kind: z.literal("model-declined"),
+			vendor: z.enum(["anthropic", "openai", "google", "other"]),
+			category: z.string().nullable(),
+			raw_reason: z.string(),
+			explanation: z.string().optional(),
+			substitutable: z.boolean(),
+		})
+		.optional()
+		.catch(undefined),
 });
 
 export const streamChunkPayloadSchema = z.object({
