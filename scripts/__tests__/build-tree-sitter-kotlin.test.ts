@@ -1,5 +1,141 @@
-import { describe, expect, it } from "bun:test";
-import { runBuildWithRetries } from "../build-tree-sitter-kotlin";
+import { afterEach, describe, expect, it } from "bun:test";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, sep } from "node:path";
+import { cleanupTmpDirSync } from "../../packages/shared/src/test-utils";
+import { runBuildWithRetries, visualStudioEnvForNodeGyp } from "../build-tree-sitter-kotlin";
+
+// Inside the Windows AppContainer lowbox node-gyp's PowerShell lookups fail
+// ("could not use PowerShell to find Visual Studio 2017 or newer"), so the
+// script must hand node-gyp the Developer Command Prompt variables itself.
+describe("visualStudioEnvForNodeGyp", () => {
+	const dirs: string[] = [];
+	afterEach(() => {
+		for (const dir of dirs.splice(0)) cleanupTmpDirSync(dir);
+	});
+
+	function fixture(): string {
+		const dir = mkdtempSync(join(tmpdir(), "kotlin-vs-"));
+		dirs.push(dir);
+		return dir;
+	}
+
+	function makeInstall(
+		base: string,
+		year: string,
+		options: { version?: string; msbuild?: boolean; toolset?: boolean } = {},
+	): string {
+		const root = join(base, "Microsoft Visual Studio", year, "Community");
+		if (options.msbuild ?? true) {
+			mkdirSync(join(root, "MSBuild", "Current", "Bin"), { recursive: true });
+			writeFileSync(join(root, "MSBuild", "Current", "Bin", "MSBuild.exe"), "");
+		}
+		if (options.toolset ?? true)
+			mkdirSync(join(root, "VC", "Tools", "MSVC", "14.44.35207", "bin", "Hostx64"), {
+				recursive: true,
+			});
+		if (options.version) {
+			mkdirSync(join(root, "Common7", "IDE"), { recursive: true });
+			writeFileSync(
+				join(root, "Common7", "IDE", "devenv.isolation.ini"),
+				`[Info]\r\nInstallationVersion=${options.version}\r\nSKU=Community\r\n`,
+			);
+		}
+		return root;
+	}
+
+	function makeKits(versions: Array<{ version: string; lib?: boolean }>): string {
+		const kits = fixture();
+		for (const { version, lib } of versions) {
+			mkdirSync(join(kits, "Include", version, "um"), { recursive: true });
+			if (lib ?? true) mkdirSync(join(kits, "Lib", version, "um"), { recursive: true });
+		}
+		return kits;
+	}
+
+	it("describes the newest install and SDK the way a Developer Command Prompt does", () => {
+		const base = fixture();
+		const vs2019 = makeInstall(base, "2019", { version: "16.11.5.0" });
+		const vs2022 = makeInstall(base, "2022", { version: "17.14.38010.16" });
+		const kits = makeKits([
+			{ version: "10.0.19041.0" },
+			{ version: "10.0.26100.0" },
+			{ version: "10.0.99999.0", lib: false },
+		]);
+		const env = visualStudioEnvForNodeGyp({
+			env: {},
+			visualStudioRoots: [vs2019, vs2022],
+			windowsKitsRoot: kits,
+		});
+		expect(env).toEqual({
+			VCINSTALLDIR: join(vs2022, "VC") + sep,
+			VSCMD_VER: "17.14.38010.16",
+			WindowsSDKVersion: `10.0.26100.0${sep}`,
+		});
+	});
+
+	it("scans Program Files when no roots are given and falls back to the directory's major", () => {
+		const programFiles = fixture();
+		const root = makeInstall(programFiles, "2022");
+		const kits = makeKits([{ version: "10.0.22621.0" }]);
+		const env = visualStudioEnvForNodeGyp({
+			env: { ProgramFiles: programFiles, "ProgramFiles(x86)": programFiles },
+			windowsKitsRoot: kits,
+		});
+		expect(env?.VCINSTALLDIR).toBe(join(root, "VC") + sep);
+		expect(env?.VSCMD_VER).toBe("17.0");
+	});
+
+	it("leaves a real Developer Command Prompt alone", () => {
+		const base = fixture();
+		const root = makeInstall(base, "2022", { version: "17.14.38010.16" });
+		expect(
+			visualStudioEnvForNodeGyp({
+				env: { VCINSTALLDIR: "C:\\VS\\VC\\" },
+				visualStudioRoots: [root],
+				windowsKitsRoot: makeKits([{ version: "10.0.26100.0" }]),
+			}),
+		).toBeUndefined();
+	});
+
+	it("keeps an inherited WindowsSDKVersion", () => {
+		const base = fixture();
+		const root = makeInstall(base, "2022", { version: "17.14.38010.16" });
+		const env = visualStudioEnvForNodeGyp({
+			env: { WindowsSDKVersion: "10.0.22621.0\\" },
+			visualStudioRoots: [root],
+			windowsKitsRoot: fixture(),
+		});
+		expect(env).toEqual({ VCINSTALLDIR: join(root, "VC") + sep, VSCMD_VER: "17.14.38010.16" });
+	});
+
+	it("skips installs node-gyp would reject and returns undefined when none remain", () => {
+		const base = fixture();
+		const kits = makeKits([{ version: "10.0.26100.0" }]);
+		const noMsbuild = makeInstall(base, "2022", { version: "17.14.0.0", msbuild: false });
+		const noToolset = makeInstall(base, "2019", { version: "16.11.0.0", toolset: false });
+		const tooOld = makeInstall(base, "2017", { version: "15.9.0.0" });
+		expect(
+			visualStudioEnvForNodeGyp({
+				env: {},
+				visualStudioRoots: [noMsbuild, noToolset, tooOld],
+				windowsKitsRoot: kits,
+			}),
+		).toBeUndefined();
+	});
+
+	it("returns undefined without a Windows SDK", () => {
+		const base = fixture();
+		const root = makeInstall(base, "2022", { version: "17.14.38010.16" });
+		expect(
+			visualStudioEnvForNodeGyp({
+				env: {},
+				visualStudioRoots: [root],
+				windowsKitsRoot: makeKits([{ version: "10.0.26100.0", lib: false }]),
+			}),
+		).toBeUndefined();
+	});
+});
 
 // CI job 140211925352 (macos-latest) died in postinstall because node-gyp's
 // one header-tarball fetch from nodejs.org hit ECONNREFUSED. A single network

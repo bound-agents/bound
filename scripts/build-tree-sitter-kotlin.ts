@@ -30,15 +30,25 @@
  * `bun build --compile` embeds. Staging later audits that same path and
  * overwrites it if needed, so this must be idempotent and must not conflict.
  *
+ * On Windows, node-gyp finds Visual Studio only through PowerShell (the VSSetup
+ * module, or `Add-Type` compiling a COM query of the Setup Configuration API)
+ * unless `VCINSTALLDIR` says it runs in a VS Command Prompt. Inside the
+ * boundless AppContainer lowbox both PowerShell paths fail and the build dies
+ * with "Could not find any Visual Studio installation to use". When
+ * `VCINSTALLDIR` is unset this script scans the install directories itself, as
+ * `scripts/build-lowbox-helper.ts` does, and hands node-gyp the same variables a
+ * Developer Command Prompt sets (`VCINSTALLDIR`, `VSCMD_VER`,
+ * `WindowsSDKVersion`), so node-gyp takes its command-prompt path.
+ *
  * Idempotent: if a `build/Release/*.node` already exists for kotlin, skip the
  * build; the prebuild copy is refreshed only when missing.
  *
  * Run: bun run scripts/build-tree-sitter-kotlin.ts
  * Wired into: root `postinstall`.
  */
-import { copyFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { describeSkeletonPackage } from "./package-skeleton";
 
 const workspaceRoot = resolve(import.meta.dir, "..");
@@ -93,6 +103,122 @@ export function stageKotlinPrebuild(
 	return destination;
 }
 
+export interface VisualStudioEnvOptions {
+	env: Record<string, string | undefined>;
+	/** Installation roots such as `...\\Microsoft Visual Studio\\2022\\Community`. */
+	visualStudioRoots?: string[];
+	windowsKitsRoot?: string;
+}
+
+// Install directory names Visual Studio uses, mapped to the major version
+// node-gyp reads from VSCMD_VER (VS 2026 installs under `18`).
+const VS_DIRECTORY_MAJOR: Record<string, number> = { "2019": 16, "2022": 17, "2026": 18, "18": 18 };
+
+function listDirectories(path: string): string[] {
+	try {
+		return readdirSync(path, { withFileTypes: true })
+			.filter((entry) => entry.isDirectory())
+			.map((entry) => entry.name);
+	} catch {
+		return [];
+	}
+}
+
+function installedVisualStudioRoots(env: Record<string, string | undefined>): string[] {
+	const programFiles = [
+		env.ProgramFiles ?? "C:\\Program Files",
+		env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)",
+	];
+	const roots: string[] = [];
+	for (const base of new Set(programFiles)) {
+		const vsBase = join(base, "Microsoft Visual Studio");
+		for (const year of listDirectories(vsBase)) {
+			for (const edition of listDirectories(join(vsBase, year)))
+				roots.push(join(vsBase, year, edition));
+		}
+	}
+	return roots;
+}
+
+function compareVersions(a: string, b: string): number {
+	const left = a.split(".").map(Number);
+	const right = b.split(".").map(Number);
+	for (let i = 0; i < Math.max(left.length, right.length); i++) {
+		const diff = (left[i] ?? 0) - (right[i] ?? 0);
+		if (diff !== 0) return diff;
+	}
+	return 0;
+}
+
+/** Newest Windows SDK with both headers and libraries, e.g. `10.0.26100.0`. */
+function newestWindowsSdk(kitsRoot: string): string | undefined {
+	return listDirectories(join(kitsRoot, "Include"))
+		.filter((version) => /^\d+\.\d+\.\d+\.\d+$/.test(version))
+		.filter((version) => existsSync(join(kitsRoot, "Include", version, "um")))
+		.filter((version) => existsSync(join(kitsRoot, "Lib", version, "um")))
+		.sort(compareVersions)
+		.at(-1);
+}
+
+/** Full installation version from the IDE's isolation file, else `<major>.0` from the directory. */
+function visualStudioVersion(root: string): string | undefined {
+	try {
+		const ini = readFileSync(join(root, "Common7", "IDE", "devenv.isolation.ini"), "utf8");
+		const match = /^InstallationVersion=(\d+\.\d+[\d.]*)\s*$/m.exec(ini);
+		if (match?.[1]) return match[1];
+	} catch {
+		// Build Tools installs have no IDE; fall back to the directory name.
+	}
+	const major = VS_DIRECTORY_MAJOR[root.split(/[\\/]/).at(-2) ?? ""];
+	return major ? `${major}.0` : undefined;
+}
+
+function hasMsvcToolset(root: string): boolean {
+	const toolsets = join(root, "VC", "Tools", "MSVC");
+	return listDirectories(toolsets).some(
+		(version) => listDirectories(join(toolsets, version, "bin")).length > 0,
+	);
+}
+
+/**
+ * Environment that makes node-gyp accept a Visual Studio install without
+ * PowerShell: the variables a Developer Command Prompt sets. node-gyp treats a
+ * set `VCINSTALLDIR` as that prompt, parses `VSCMD_VER` for the version, and
+ * reads `WindowsSDKVersion` for the SDK. Returns undefined when `VCINSTALLDIR`
+ * is already set (a real prompt) or no install has MSBuild, an MSVC toolset,
+ * and a Windows SDK.
+ */
+export function visualStudioEnvForNodeGyp(
+	options: VisualStudioEnvOptions,
+): Record<string, string> | undefined {
+	if (options.env.VCINSTALLDIR) return undefined;
+	const kitsRoot =
+		options.windowsKitsRoot ??
+		join(options.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)", "Windows Kits", "10");
+	const sdk = options.env.WindowsSDKVersion ? undefined : newestWindowsSdk(kitsRoot);
+	if (!options.env.WindowsSDKVersion && !sdk) return undefined;
+
+	const installs = (options.visualStudioRoots ?? installedVisualStudioRoots(options.env))
+		.map((root) => ({ root, version: visualStudioVersion(root) }))
+		.filter(
+			(install): install is { root: string; version: string } =>
+				install.version !== undefined &&
+				Number(install.version.split(".")[0]) >= 16 &&
+				existsSync(join(install.root, "MSBuild", "Current", "Bin", "MSBuild.exe")) &&
+				hasMsvcToolset(install.root),
+		)
+		.sort((a, b) => compareVersions(b.version, a.version));
+	const install = installs[0];
+	if (!install) return undefined;
+
+	const env: Record<string, string> = {
+		VCINSTALLDIR: join(install.root, "VC") + sep,
+		VSCMD_VER: install.version,
+	};
+	if (sdk) env.WindowsSDKVersion = `${sdk}${sep}`;
+	return env;
+}
+
 async function main(): Promise<void> {
 	const packageRoot = resolveKotlinPackageRoot();
 	// CI rebuilds the dependency links on each runner; transfer only the native addon.
@@ -142,12 +268,19 @@ async function buildAddon(packageRoot: string): Promise<void> {
 	}
 
 	console.log(`[build-tree-sitter-kotlin] building native addon in ${packageRoot}`);
+	const visualStudioEnv =
+		process.platform === "win32" ? visualStudioEnvForNodeGyp({ env: process.env }) : undefined;
+	if (visualStudioEnv)
+		console.log(
+			`[build-tree-sitter-kotlin] using Visual Studio ${visualStudioEnv.VSCMD_VER} at ${visualStudioEnv.VCINSTALLDIR}`,
+		);
+	const env = { ...process.env, ...visualStudioEnv };
 	const code = await runBuildWithRetries(async () => {
 		const child = Bun.spawn([process.execPath, nodeGypBuildBin], {
 			cwd: packageRoot,
 			stdout: "inherit",
 			stderr: "inherit",
-			env: process.env,
+			env,
 		});
 		return child.exited;
 	});
