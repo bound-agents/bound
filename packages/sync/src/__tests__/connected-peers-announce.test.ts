@@ -3,6 +3,7 @@ import { afterEach, expect, test } from "bun:test";
 import { applySchema } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { WsTransport } from "../ws-transport.js";
+import { waitFor } from "./wait-helpers.js";
 
 const KEY = new Uint8Array(32).fill(7);
 const GRACE = 300_000;
@@ -185,8 +186,14 @@ test("the refresh timer rewrites on its own", async () => {
 	});
 	transport.start();
 	transport.addPeer("spoke-a", () => true, KEY);
-	await Bun.sleep(70);
-	expect(calls.length).toBeGreaterThanOrEqual(4);
+	// Start and the new peer announce once each; only the timer can add the rest.
+	expect(calls).toHaveLength(2);
+	await waitFor({
+		description: "two announcements from the refresh timer",
+		observe: () => calls.length,
+		isReady: (n) => n >= 4,
+		timeoutMs: 4_000,
+	});
 });
 
 test("starting twice leaves one refresh timer and one refresh listener", () => {
