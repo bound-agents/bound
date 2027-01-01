@@ -172,6 +172,7 @@ export const BOUND_TABLE_COLUMNS = {
 		expires_at: "text?",
 		run_deadline_at: "text?",
 		outcome_taken_at: "text?",
+		route_id: "text?",
 		created_at: "text",
 		modified_at: "text",
 	},

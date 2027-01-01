@@ -86,6 +86,11 @@ export interface ExternalWakeSendRow {
 	 * task never takes an outcome an earlier one already used.
 	 */
 	outcome_taken_at: string | null;
+	/**
+	 * Step 9 S5a: the wake's route, so a resumed redirect or failure names the exact route
+	 * to exclude. Null for a wake queued without one and for an entry from before this column.
+	 */
+	route_id: string | null;
 	created_at: string;
 	modified_at: string;
 }
@@ -97,6 +102,8 @@ export interface ExternalWakeSend {
 	owner_id: string | null;
 	/** The run's deadline (ISO); omitted or null when the run has none. */
 	run_deadline_at?: string | null;
+	/** The wake's route ID; omitted or null when unknown. */
+	route_id?: string | null;
 }
 
 const EXTERNAL_WAKE_SENDS_STATES =
@@ -119,6 +126,7 @@ const externalWakeSendsTable = (name: string) => `
 			expires_at TEXT,
 			run_deadline_at TEXT,
 			outcome_taken_at TEXT,
+			route_id TEXT,
 			created_at TEXT NOT NULL,
 			modified_at TEXT NOT NULL
 		) STRICT`;
@@ -149,7 +157,7 @@ function rebuildExternalWakeSends(db: Database): void {
 		db.run(externalWakeSendsTable("external_wake_sends"));
 		return;
 	}
-	if (existing.sql.includes("outcome_taken_at")) return;
+	if (/\broute_id TEXT\b/.test(existing.sql)) return;
 	db.transaction(() => {
 		db.run("CREATE TABLE external_wake_sends_previous AS SELECT * FROM external_wake_sends");
 		const columns = db
@@ -425,8 +433,8 @@ export function queueExternalWake(
 		const now = new Date().toISOString();
 		db.run(
 			`INSERT INTO external_wake_sends
-			 (wake_id, thread_id, turn_kind, owner_id, state, transfer_token, left_host, route_site_id, expires_at, run_deadline_at, created_at, modified_at)
-			 VALUES (?, ?, ?, ?, 'queued', NULL, 0, ?, ?, ?, ?, ?)`,
+			 (wake_id, thread_id, turn_kind, owner_id, state, transfer_token, left_host, route_site_id, expires_at, run_deadline_at, route_id, created_at, modified_at)
+			 VALUES (?, ?, ?, ?, 'queued', NULL, 0, ?, ?, ?, ?, ?, ?)`,
 			[
 				row.id,
 				send.thread_id,
@@ -435,6 +443,7 @@ export function queueExternalWake(
 				row.target_site_id,
 				row.expires_at ?? null,
 				send.run_deadline_at ?? null,
+				send.route_id ?? null,
 				now,
 				now,
 			],

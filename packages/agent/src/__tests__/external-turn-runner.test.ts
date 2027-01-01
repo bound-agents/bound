@@ -6,7 +6,9 @@ import {
 	applySchema,
 	consumeExternalWakeAnswers,
 	ExternalWakeRouteWatch,
+	findRunExternalWake,
 	insertDurableWork,
+	markExternalWakeOutcomeTaken,
 	readExternalWakeSend,
 	withdrawExternalWake,
 } from "@bound/core";
@@ -241,6 +243,7 @@ describe("runExternalTurn (piece 13 step 9 S2)", () => {
 			const second = await runExternalTurn({
 				...base(db, assembler(db).assemble),
 				redirected: true,
+				redirectedFrom: first.take,
 			});
 			expect(second).toMatchObject({ kind: "failed", reason: "refused" });
 			expect(wakes(db)).toHaveLength(2);
@@ -260,6 +263,7 @@ describe("runExternalTurn (piece 13 step 9 S2)", () => {
 			wakeId: null,
 			routeId: `${ROUTE}:antigravity:gemini-4-neon`,
 			reason: "version_gate",
+			take: null,
 		});
 		expect(wakes(db)).toHaveLength(0);
 	});
@@ -336,6 +340,7 @@ describe("runExternalTurn (piece 13 step 9 S2)", () => {
 			routeId: `${ROUTE}:antigravity:gemini-4-neon`,
 			reason: "build_refused",
 			buildRefusal: "too_large",
+			take: null,
 		});
 		expect(wakes(db)).toHaveLength(0);
 	});
@@ -564,16 +569,38 @@ describe("runExternalTurn: signals around a rebuild (S2 review item 1)", () => {
 			const c = new AbortController();
 			const a = assembler(db);
 			const s = script(db, ["stale", "result"], (ans) => {
-				if (ans === "stale") c.abort();
+				if (ans === "stale" && signal === "stop") c.abort();
 			});
+			// Release: fire it in the statement that settles the wake `stale`, so the wait
+			// returns the stale answer and the release is seen before the rebuild.
+			const runDb =
+				signal === "stop"
+					? db
+					: (new Proxy(db, {
+							get(t, p) {
+								const v = Reflect.get(t, p, t);
+								if (p === "run")
+									return (...args: unknown[]) => {
+										const out = (v as (...a: unknown[]) => unknown).apply(t, args);
+										if (Array.isArray(args[1]) && args[1].includes("stale")) c.abort();
+										return out;
+									};
+								return typeof v === "function" ? v.bind(t) : v;
+							},
+						}) as Database);
 			try {
 				const r = await runExternalTurn({
-					...base(db, a.assemble),
+					...base(runDb, a.assemble),
 					...(signal === "stop" ? { stopSignal: c.signal } : { releaseSignal: c.signal }),
 				});
 				expect(r.kind).toBe(expected);
 				expect(wakes(db)).toHaveLength(1);
 				expect(a.calls()).toBe(1);
+				if (signal === "release") {
+					// A release marks nothing: the stale record stays for the restart to resume.
+					expect(r.take).toBeNull();
+					expect(readExternalWakeSend(db, wakes(db)[0].wake_id)?.outcome_taken_at).toBeNull();
+				}
 			} finally {
 				s.stop();
 			}
@@ -595,6 +622,10 @@ describe("runExternalTurn: signals around a rebuild (S2 review item 1)", () => {
 				expect(wakes(db)).toHaveLength(1);
 				// The signal ends the stale wake's run: its ID, not null.
 				expect(r.wakeId).toBe(wakes(db)[0]?.wake_id ?? "missing");
+				if (signal === "release") {
+					expect(r.take).toBeNull();
+					expect(readExternalWakeSend(db, wakes(db)[0].wake_id)?.outcome_taken_at).toBeNull();
+				}
 			} finally {
 				s.stop();
 			}
@@ -647,7 +678,7 @@ describe("runExternalTurn: signals around a rebuild (S2 review item 1)", () => {
 			stopSignal: stop.signal,
 			releaseSignal: release.signal,
 		});
-		expect(r).toEqual({ kind: "released", wakeId: null });
+		expect(r).toEqual({ kind: "released", wakeId: null, take: null });
 		expect(wakes(db)).toHaveLength(0);
 	});
 
@@ -660,7 +691,7 @@ describe("runExternalTurn: signals around a rebuild (S2 review item 1)", () => {
 			stopSignal: stop.signal,
 			deadline: Date.now() - 1,
 		});
-		expect(r).toEqual({ kind: "timed_out", wakeId: null });
+		expect(r).toEqual({ kind: "timed_out", wakeId: null, take: null });
 		expect(wakes(db)).toHaveLength(0);
 	});
 
@@ -781,7 +812,7 @@ describe("runExternalTurn: build refusals (S2 review item 2)", () => {
 			if (n === 2) stop.abort();
 		});
 		const r = await runExternalTurn({ ...base(db, a.assemble), stopSignal: stop.signal });
-		expect(r).toEqual({ kind: "stopped", wakeId: null });
+		expect(r).toEqual({ kind: "stopped", wakeId: null, take: null });
 		expect(wakes(db)).toHaveLength(0);
 	});
 
@@ -805,6 +836,7 @@ describe("runExternalTurn: build refusals (S2 review item 2)", () => {
 			...base(db, assembler(db).assemble),
 			maxPayloadBytes: 10,
 			redirected: true,
+			redirectedFrom: null,
 		});
 		expect(r).toEqual({
 			kind: "failed",
@@ -812,6 +844,7 @@ describe("runExternalTurn: build refusals (S2 review item 2)", () => {
 			routeId: ROUTE_ID,
 			reason: "build_refused",
 			buildRefusal: "too_large",
+			take: null,
 		});
 	});
 });
@@ -823,8 +856,15 @@ describe("runExternalTurn: guards (S2 review items 3, 4)", () => {
 			...base(db, assembler(db).assemble),
 			gate: { hubSiteId: null, minVersion: null },
 			redirected: true,
+			redirectedFrom: null,
 		});
-		expect(r).toEqual({ kind: "failed", wakeId: null, routeId: ROUTE_ID, reason: "version_gate" });
+		expect(r).toEqual({
+			kind: "failed",
+			wakeId: null,
+			routeId: ROUTE_ID,
+			reason: "version_gate",
+			take: null,
+		});
 		expect(wakes(db)).toHaveLength(0);
 	});
 
@@ -856,6 +896,7 @@ describe("runExternalTurn: guards (S2 review items 3, 4)", () => {
 			wakeId,
 			routeId: ROUTE_ID,
 			reason: "dead_lettered",
+			take: wakeId,
 		});
 	});
 
@@ -867,7 +908,7 @@ describe("runExternalTurn: guards (S2 review items 3, 4)", () => {
 		db.run("UPDATE external_wake_sends SET state = 'sending'");
 		withdrawExternalWake(db, wakeId, "test");
 		expect(wakes(db).map((w) => w.state)).toEqual(["uncertain"]);
-		expect(await run).toEqual({ kind: "interrupted", wakeId });
+		expect(await run).toEqual({ kind: "interrupted", wakeId, take: wakeId });
 		expect(wakes(db)).toHaveLength(1);
 	});
 
@@ -960,5 +1001,395 @@ describe("ExternalWakeRouteWatch edges (S2 review item 4)", () => {
 		}
 		hostSeen(db, HUB, at(t0 + 1400), "hub");
 		expect(w.leaderLive(ROUTE, t0 + 1400)).toBe(false);
+	});
+});
+
+describe("runExternalTurn adopts restart support (piece 13 step 9 S5a)", () => {
+	const OWNER = "task-owner";
+	/** A run that queued its wake and was released (this host went down): the record stays. */
+	async function leftOver(
+		db: Database,
+		extra: Partial<Parameters<typeof runExternalTurn>[0]> = {},
+	): Promise<string> {
+		const release = new AbortController();
+		const before = wakes(db).length;
+		const run = runExternalTurn({
+			...base(db, assembler(db).assemble),
+			releaseSignal: release.signal,
+			...extra,
+		});
+		await waitFor(() => wakes(db).length > before);
+		release.abort();
+		expect((await run).kind).toBe("released");
+		return wakes(db)[wakes(db).length - 1].wake_id;
+	}
+	const stateOf = (db: Database, id: string) => readExternalWakeSend(db, id)?.state;
+
+	it("stores the run's deadline on a task wake and none on a message wake", async () => {
+		const db = seed();
+		const deadline = Date.now() + 60_000;
+		const id = await leftOver(db, { deadline });
+		expect(readExternalWakeSend(db, id)?.run_deadline_at).toBe(new Date(deadline).toISOString());
+		const msg = await leftOver(db, { kind: "message", ownerId: null, deadline });
+		expect(readExternalWakeSend(db, msg)?.run_deadline_at).toBeNull();
+	});
+
+	it("a task waits through the only_if_unstarted probe: a confirmed void ends interrupted", async () => {
+		const db = seed();
+		const release = new AbortController();
+		let asked = 0;
+		const run = runExternalTurn({
+			...base(db, assembler(db).assemble),
+			releaseSignal: release.signal,
+			probe: async () => {
+				asked++;
+				return "void";
+			},
+			probeCheckMs: 5,
+			probeEveryMs: 10,
+		});
+		await waitFor(() => wakes(db).length === 1);
+		db.run("UPDATE external_wake_sends SET state = 'accepted', expires_at = ?", [
+			new Date(Date.now() - 1000).toISOString(),
+		]);
+		// Fail-safe only: without the probe the wait never ends on its own.
+		const guard = setTimeout(() => release.abort(), 3000);
+		const r = await run;
+		clearTimeout(guard);
+		expect(r.kind).toBe("interrupted");
+		expect(asked).toBeGreaterThanOrEqual(1);
+		expect(wakes(db)).toHaveLength(1);
+	});
+
+	const RESUMED: Array<[Answer, string]> = [
+		["result", "result"],
+		["result_unsynced", "interrupted"],
+		["refused", "redirect"],
+		["stale", "result"],
+		["erased", "erased"],
+		["failed", "failed"],
+		["uncertain", "interrupted"],
+	];
+	for (const [a, kind] of RESUMED) {
+		it(`resumes an untaken wake answered ${a} as a fresh one would: ${kind}`, async () => {
+			const db = seed();
+			const old = await leftOver(db);
+			answer(db, old, a);
+			const b = assembler(db);
+			const s = script(db, ["result"]);
+			try {
+				const r = await runExternalTurn(base(db, b.assemble));
+				expect(r.kind).toBe(kind);
+				expect(b.calls()).toBe(a === "stale" ? 1 : 0);
+				expect(wakes(db)).toHaveLength(a === "stale" ? 2 : 1);
+				expect(r.take).toBe(a === "stale" ? wakes(db)[1].wake_id : old);
+				if (r.take) expect(markExternalWakeOutcomeTaken(db, r.take)).toBe(true);
+				// Taken, and the stale one retired by the rebuild's queue: nothing to resume.
+				expect(findRunExternalWake(db, "task", OWNER)).toBeNull();
+			} finally {
+				s.stop();
+			}
+		});
+	}
+
+	it("a resumed stale rebuilds once: a second stale fails, never a third wake", async () => {
+		const db = seed();
+		const old = await leftOver(db);
+		answer(db, old, "stale");
+		const b = assembler(db);
+		const s = script(db, ["stale", "result"]);
+		try {
+			const r = await runExternalTurn(base(db, b.assemble));
+			expect(r).toMatchObject({ kind: "failed", reason: "stale" });
+			expect(b.calls()).toBe(1);
+			expect(wakes(db)).toHaveLength(2);
+		} finally {
+			s.stop();
+		}
+	});
+
+	it("a resumed refusal redirects, and the redirected attempt builds instead of resuming it", async () => {
+		const db = seed();
+		const old = await leftOver(db);
+		answer(db, old, "refused");
+		const first = await runExternalTurn(base(db, assembler(db).assemble));
+		expect(first).toMatchObject({ kind: "redirect", reason: "refused", take: old });
+		const b = assembler(db);
+		const s = script(db, ["result"]);
+		try {
+			const second = await runExternalTurn({
+				...base(db, b.assemble),
+				redirected: true,
+				redirectedFrom: first.take,
+			});
+			expect(second.kind).toBe("result");
+			expect(b.calls()).toBe(1);
+			expect(wakes(db)).toHaveLength(2);
+			// The new queue retired the refused record: the run marks only its own.
+			expect(stateOf(db, old)).toBe("refused");
+			expect(markExternalWakeOutcomeTaken(db, old)).toBe(false);
+		} finally {
+			s.stop();
+		}
+	});
+
+	it("a crash after a stale settled and before the rebuild queued resumes into one rebuild", async () => {
+		const db = seed();
+		const old = await leftOver(db);
+		answer(db, old, "stale");
+		// The run crashes while assembling the rebuild: nothing queued.
+		await expect(
+			runExternalTurn(
+				base(db, () => {
+					throw new Error("crash");
+				}),
+			),
+		).rejects.toThrow("crash");
+		expect(wakes(db)).toHaveLength(1);
+		const b = assembler(db);
+		const s = script(db, ["result"]);
+		try {
+			const r = await runExternalTurn(base(db, b.assemble));
+			expect(r.kind).toBe("result");
+			expect(b.calls()).toBe(1);
+			expect(wakes(db)).toHaveLength(2);
+		} finally {
+			s.stop();
+		}
+	});
+
+	it("a crash after the rebuild queued resumes the rebuild, not the stale record", async () => {
+		const db = seed();
+		const old = await leftOver(db);
+		answer(db, old, "stale");
+		const rebuilt = await leftOver(db);
+		expect(rebuilt).not.toBe(old);
+		const b = assembler(db);
+		answer(db, rebuilt, "result");
+		const r = await runExternalTurn(base(db, b.assemble));
+		expect(r).toMatchObject({ kind: "result", take: rebuilt });
+		expect(b.calls()).toBe(0);
+		expect(wakes(db)).toHaveLength(2);
+	});
+
+	it("a stop that fired before the resume asks the route host once and ends stopped", async () => {
+		const db = seed();
+		const old = await leftOver(db);
+		db.run("UPDATE external_wake_sends SET state = 'accepted'");
+		const stop = new AbortController();
+		stop.abort();
+		let asked = 0;
+		const b = assembler(db);
+		const r = await runExternalTurn({
+			...base(db, b.assemble),
+			stopSignal: stop.signal,
+			requestStop: async () => {
+				asked++;
+				return true;
+			},
+		});
+		expect(r).toMatchObject({ kind: "stopped", wakeId: old, take: old });
+		expect(asked).toBe(1);
+		expect(b.calls()).toBe(0);
+		expect(wakes(db)).toHaveLength(1);
+	});
+
+	it("a settled answer wins over a stop that fired before the resume", async () => {
+		const db = seed();
+		const old = await leftOver(db);
+		answer(db, old, "result");
+		const stop = new AbortController();
+		stop.abort();
+		let asked = 0;
+		const r = await runExternalTurn({
+			...base(db, assembler(db).assemble),
+			stopSignal: stop.signal,
+			requestStop: async () => {
+				asked++;
+				return true;
+			},
+		});
+		expect(r).toMatchObject({ kind: "result", take: old });
+		expect(asked).toBe(0);
+	});
+
+	it("a release before the resume leaves the record untouched and marks nothing", async () => {
+		const db = seed();
+		const old = await leftOver(db);
+		db.run("UPDATE external_wake_sends SET state = 'accepted'");
+		const release = new AbortController();
+		release.abort();
+		let asked = 0;
+		const b = assembler(db);
+		const r = await runExternalTurn({
+			...base(db, b.assemble),
+			releaseSignal: release.signal,
+			requestStop: async () => {
+				asked++;
+				return true;
+			},
+		});
+		expect(r).toEqual({ kind: "released", wakeId: old, take: null });
+		expect(asked).toBe(0);
+		expect(b.calls()).toBe(0);
+		expect(stateOf(db, old)).toBe("accepted");
+	});
+
+	it("a stored limit that passed while down stops the resumed wake: timed_out, no send", async () => {
+		const db = seed();
+		const limit = Date.now() + 150;
+		const old = await leftOver(db, { deadline: limit });
+		db.run("UPDATE external_wake_sends SET state = 'accepted'");
+		await waitFor(() => Date.now() > limit + 10);
+		const b = assembler(db);
+		const r = await runExternalTurn({ ...base(db, b.assemble), requestStop: async () => true });
+		expect(r).toMatchObject({ kind: "timed_out", take: old });
+		expect(b.calls()).toBe(0);
+		expect(wakes(db)).toHaveLength(1);
+	});
+
+	it("a resumed stale past its stored limit ends timed_out without rebuilding", async () => {
+		const db = seed();
+		const limit = Date.now() + 150;
+		const old = await leftOver(db, { deadline: limit });
+		answer(db, old, "stale");
+		await waitFor(() => Date.now() > limit + 10);
+		const b = assembler(db);
+		const r = await runExternalTurn(base(db, b.assemble));
+		expect(r).toMatchObject({ kind: "timed_out", wakeId: old, take: old });
+		expect(b.calls()).toBe(0);
+		expect(wakes(db)).toHaveLength(1);
+	});
+
+	it("a release with a resumed stale settled marks nothing and keeps the stale record untaken", async () => {
+		const db = seed();
+		const old = await leftOver(db);
+		answer(db, old, "stale");
+		const release = new AbortController();
+		release.abort();
+		const b = assembler(db);
+		const r = await runExternalTurn({ ...base(db, b.assemble), releaseSignal: release.signal });
+		// The settled stale wins the wait; the release is then seen before the rebuild.
+		expect(r).toEqual({ kind: "released", wakeId: old, take: null });
+		expect(b.calls()).toBe(0);
+		expect(readExternalWakeSend(db, old)?.outcome_taken_at).toBeNull();
+		expect(findRunExternalWake(db, "task", OWNER)?.wake_id).toBe(old);
+	});
+
+	it("a resumed refusal names the stored route; a record from before route_id names none", async () => {
+		const db = seed();
+		const old = await leftOver(db);
+		expect(readExternalWakeSend(db, old)?.route_id).toBe(ROUTE_ID);
+		answer(db, old, "refused");
+		const r = await runExternalTurn(base(db, assembler(db).assemble));
+		expect(r).toMatchObject({ kind: "redirect", routeId: ROUTE_ID, take: old });
+		const db2 = seed();
+		const legacy = await leftOver(db2);
+		db2.run("UPDATE external_wake_sends SET route_id = NULL");
+		answer(db2, legacy, "failed");
+		const f = await runExternalTurn(base(db2, assembler(db2).assemble));
+		expect(f).toMatchObject({ kind: "failed", reason: "failed", routeId: null, take: legacy });
+	});
+
+	for (const kind of ["task", "aux"] as const) {
+		it(`a redirected ${kind} attempt without redirectedFrom throws before queueing`, async () => {
+			const db = seed();
+			const old = await leftOver(db, { kind, ownerId: `${kind}-owner` });
+			answer(db, old, "refused");
+			const b = assembler(db);
+			await expect(
+				runExternalTurn({ ...base(db, b.assemble, kind), redirected: true }),
+			).rejects.toThrow("redirectedFrom");
+			expect(b.calls()).toBe(0);
+			expect(wakes(db)).toHaveLength(1);
+			expect(readExternalWakeSend(db, old)?.outcome_taken_at).toBeNull();
+		});
+	}
+
+	it("a message turn never asks the only_if_unstarted probe", async () => {
+		const db = seed();
+		const release = new AbortController();
+		let asked = 0;
+		const run = runExternalTurn({
+			...base(db, assembler(db).assemble, "message"),
+			releaseSignal: release.signal,
+			probe: async () => {
+				asked++;
+				return "void";
+			},
+			probeCheckMs: 5,
+			probeEveryMs: 10,
+		});
+		await waitFor(() => wakes(db).length === 1);
+		db.run("UPDATE external_wake_sends SET state = 'accepted', expires_at = ?", [
+			new Date(Date.now() - 1000).toISOString(),
+		]);
+		await new Promise((r) => setTimeout(r, 150));
+		release.abort();
+		await run;
+		expect(asked).toBe(0);
+	});
+
+	it("take names the wake to mark on fresh outcomes, null when nothing was queued", async () => {
+		const db = seed();
+		const gated = await runExternalTurn({
+			...base(db, assembler(db).assemble),
+			gate: { hubSiteId: null, minVersion: null },
+		});
+		expect(gated).toMatchObject({ kind: "redirect", take: null });
+		const big = await runExternalTurn({ ...base(db, assembler(db).assemble), maxPayloadBytes: 10 });
+		expect(big).toMatchObject({ kind: "redirect", take: null });
+		// Stale, then the rebuild is refused: the stale record is the one to mark.
+		const a = assembler(db);
+		let n = 0;
+		const s = script(db, ["stale"]);
+		try {
+			const r = await runExternalTurn(
+				base(db, () => {
+					const input = a.assemble();
+					if (++n === 2) db.run("UPDATE messages SET content = 'edited' WHERE id = 'm1'");
+					return input;
+				}),
+			);
+			expect(r).toMatchObject({ kind: "redirect", buildRefusal: "history_changed" });
+			expect(r.take).toBe(wakes(db)[0].wake_id);
+		} finally {
+			s.stop();
+		}
+	});
+
+	it("no order of restart, answer, stop and rebuild sends a turn twice", async () => {
+		for (const a of ANSWERS) {
+			for (const stopFirst of [false, true]) {
+				const db = seed();
+				const old = await leftOver(db);
+				answer(db, old, a);
+				// A second restart before anything else happened.
+				const release = new AbortController();
+				release.abort();
+				await runExternalTurn({
+					...base(db, assembler(db).assemble),
+					releaseSignal: release.signal,
+				});
+				const stop = new AbortController();
+				if (stopFirst) stop.abort();
+				const s = script(db, ["stale", "result"]);
+				try {
+					await runExternalTurn({
+						...base(db, assembler(db).assemble),
+						stopSignal: stop.signal,
+						requestStop: async () => true,
+					});
+					const expected = a === "stale" && !stopFirst ? 2 : 1;
+					expect({ a, stopFirst, sent: wakes(db).length }).toEqual({
+						a,
+						stopFirst,
+						sent: expected,
+					});
+				} finally {
+					s.stop();
+				}
+			}
+		}
 	});
 });

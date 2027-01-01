@@ -439,6 +439,66 @@ describe("step 9 S3: the run's deadline on the send record", () => {
 		expect(readExternalWakeSend(db, "without")?.run_deadline_at).toBeNull();
 	});
 
+	it("writes the wake's route ID, null when the send names none", () => {
+		const w = wake("routed");
+		queueExternalWake(db, w.row, { ...w.send, route_id: "route-host:agy:m" }, GATE);
+		expect(readExternalWakeSend(db, "routed")?.route_id).toBe("route-host:agy:m");
+		queue("unrouted");
+		expect(readExternalWakeSend(db, "unrouted")?.route_id).toBeNull();
+	});
+
+	it("adds route_id to a table created at da455234, keeping rows, key rows, index and triggers", () => {
+		db.run("PRAGMA legacy_alter_table = OFF");
+		db.run("DROP TABLE external_wake_sends");
+		db.run(`CREATE TABLE external_wake_sends (
+			wake_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
+			turn_kind TEXT NOT NULL CHECK (turn_kind IN ('message', 'task', 'event', 'aux')),
+			owner_id TEXT,
+			state TEXT NOT NULL CHECK (state IN ('queued', 'sending', 'accepted', 'withdrawn', 'uncertain', 'refused', 'result_received', 'stopped', 'erased', 'stale', 'interrupted')),
+			transfer_token TEXT, left_host INTEGER NOT NULL DEFAULT 0, route_site_id TEXT,
+			answer_kind TEXT, turn_id TEXT, answer_status TEXT, final_message_id TEXT, expires_at TEXT,
+			run_deadline_at TEXT, outcome_taken_at TEXT,
+			created_at TEXT NOT NULL, modified_at TEXT NOT NULL) STRICT`);
+		db.run(
+			"INSERT INTO external_wake_sends (wake_id, thread_id, turn_kind, owner_id, state, left_host, route_site_id, run_deadline_at, created_at, modified_at) VALUES ('old', 't', 'task', 'task-1', 'accepted', 0, 'r', 'd', 'c', 'm')",
+		);
+		db.run(
+			"INSERT INTO external_wake_send_keys (wake_id, kind, source_id) VALUES ('old', 'message', 'm-1')",
+		);
+		applyExternalWakeSendsSchema(db);
+		applyExternalWakeSendsSchema(db);
+		expect(readExternalWakeSend(db, "old")).toMatchObject({
+			state: "accepted",
+			owner_id: "task-1",
+			run_deadline_at: "d",
+			route_id: null,
+		});
+		expect(
+			db
+				.query(
+					"SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_external_wake_sends_owner'",
+				)
+				.get(),
+		).toEqual({ name: "idx_external_wake_sends_owner" });
+		const triggers = db
+			.query<{ name: string }, []>(
+				"SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'external_wake_send%' ORDER BY name",
+			)
+			.all()
+			.map((t) => t.name);
+		expect(triggers).toEqual([
+			"external_wake_send_keys_entry_deleted",
+			"external_wake_sends_thread_deleted",
+		]);
+		db.run("UPDATE external_wake_sends SET state = 'stopped' WHERE wake_id = 'old'");
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, color, created_at, last_message_at, modified_at, deleted) VALUES ('t', 'u', 'web', 'A', 0, 'x', 'x', 'x', 0)",
+		);
+		db.run("UPDATE threads SET deleted = 1 WHERE id = 't'");
+		expect(readExternalWakeSend(db, "old")).toBeNull();
+		expect(db.query("SELECT COUNT(*) AS n FROM external_wake_send_keys").get()).toEqual({ n: 0 });
+	});
+
 	it("rebuilds a table from before the column, keeping rows, key rows and triggers", () => {
 		db.run("PRAGMA legacy_alter_table = OFF");
 		db.run("DROP TABLE external_wake_sends");
