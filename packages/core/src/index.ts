@@ -255,6 +255,7 @@ export {
 	drainExternalWakeErasures,
 	drainExternalWakeErasuresAfterCommit,
 } from "./external-wake-erasures";
+export { ExternalWakeRouteWatch } from "./external-wake-route-watch";
 export {
 	acceptExternalWakeAnswer,
 	classifyExternalWake,
