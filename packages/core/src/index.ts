@@ -280,6 +280,7 @@ export {
 	type ExternalWakeSendState,
 	type ExternalWakeTurnKind,
 	externalWakePathSupported,
+	findLatestExternalMessageWake,
 	findRunExternalWake,
 	findRunningExternalMessageTurnHost,
 	markExternalWakeOutcomeTaken,

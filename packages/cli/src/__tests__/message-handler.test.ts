@@ -334,6 +334,57 @@ describe("runLocalAgentLoop — agent:cancel propagation", () => {
 		expect(result.agentResult.messagesCreated).toBe(1);
 	});
 
+	it("hands the external-turn hook factory the inactivity watchdog's reset (#1085 S5g)", async () => {
+		const eventBus = makeEventBus();
+		const threadId = randomUUID();
+		let nextId = 0;
+		const scheduled = new Map<number, () => void>();
+		const timeoutScheduler = {
+			setTimeout(callback: () => void) {
+				const id = nextId++;
+				scheduled.set(id, callback);
+				return id;
+			},
+			clearTimeout(id: unknown) {
+				scheduled.delete(id as number);
+			},
+		};
+		const hook = { admits: () => false, pathSupported: () => false, run: async () => ({}) };
+		let progress: (() => void) | undefined;
+		let handed: unknown;
+		let finish: (() => void) | undefined;
+		const factory = (config: AgentLoopConfig): MainAgentLoop => {
+			handed = config.externalTurn;
+			return {
+				run: () =>
+					new Promise<AgentLoopResult>((resolve) => {
+						finish = () => resolve({ messagesCreated: 0, toolCallsMade: 0, filesChanged: 0 });
+					}),
+			} as MainAgentLoop;
+		};
+		const run = runLocalAgentLoop({
+			eventBus,
+			threadId,
+			userId: "u1",
+			modelId: "mock",
+			activeLoopAbortControllers: controllers,
+			agentLoopFactory: factory as any,
+			timeoutMs: 100,
+			timeoutScheduler,
+			externalTurn: (onActivity) => {
+				progress = onActivity;
+				return hook as any;
+			},
+		});
+		expect(handed).toBe(hook);
+		expect([...scheduled.keys()]).toEqual([0]);
+		// Progress during the external wait restarts the watchdog, as any loop activity does.
+		progress?.();
+		expect([...scheduled.keys()]).toEqual([1]);
+		finish?.();
+		await run;
+	});
+
 	it("should abort if no activity resets happen within timeoutMs", async () => {
 		const eventBus = makeEventBus();
 		const threadId = randomUUID();

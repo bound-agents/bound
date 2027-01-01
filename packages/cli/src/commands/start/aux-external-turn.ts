@@ -91,7 +91,9 @@ export function createAuxExternalTurn(options: {
 		: userStopOf(options.stopSignal);
 	const run = deps.forRun({ ...(userStop && { stopSignal: userStop }) });
 	const deliver = options.deliverNotifications ?? (() => []);
-	const progress = options.onActivity ? watchProgress(db, seedMessageId, options.onActivity) : null;
+	const progress = options.onActivity
+		? watchProgress(db, () => findRunExternalWake(db, "aux", seedMessageId), options.onActivity)
+		: null;
 	const signals = {
 		db,
 		siteId,
@@ -205,7 +207,11 @@ type Probe = ReturnType<ExternalTurnDeps["forRun"]>["probe"];
  * evidence, not strictly a heartbeat alone. A probe answer of `running` is progress too.
  * Nothing here runs on a timer of its own.
  */
-function watchProgress(db: Database, seedMessageId: string, onActivity: () => void) {
+export function watchProgress(
+	db: Database,
+	currentWake: () => { wake_id: string; state: string } | null,
+	onActivity: () => void,
+) {
 	let lastWake: string | null = null;
 	const beats = new Map<string, string | null>();
 	const fire = () => {
@@ -216,7 +222,7 @@ function watchProgress(db: Database, seedMessageId: string, onActivity: () => vo
 		}
 	};
 	const observe = (routeSiteId: string | null) => {
-		const record = findRunExternalWake(db, "aux", seedMessageId);
+		const record = currentWake();
 		const wake = record ? `${record.wake_id}:${record.state}` : null;
 		let moved = wake !== null && wake !== lastWake;
 		lastWake = wake;

@@ -525,6 +525,25 @@ export function findRunningExternalMessageTurnHost(db: Database, threadId: strin
 	}
 }
 
+/**
+ * Step 9 S5g: the thread's newest message-turn wake, settled or not; null without one.
+ * Read only while this host runs an external message turn on the thread.
+ */
+export function findLatestExternalMessageWake(
+	db: Database,
+	threadId: string,
+): Pick<ExternalWakeSendRow, "wake_id" | "state" | "route_site_id"> | null {
+	return (
+		db
+			.query<Pick<ExternalWakeSendRow, "wake_id" | "state" | "route_site_id">, [string]>(
+				`SELECT wake_id, state, route_site_id FROM external_wake_sends
+				 WHERE thread_id = ? AND turn_kind = 'message'
+				 ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+			)
+			.get(threadId) ?? null
+	);
+}
+
 /** Step 9 S3: the owning run took this settled record's outcome. One CAS; false if unsettled or taken. */
 export function markExternalWakeOutcomeTaken(
 	db: Database,

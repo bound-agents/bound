@@ -8,6 +8,7 @@
 import type {
 	AgentLoopConfig,
 	AgentLoopResult,
+	ExternalTurnHook,
 	HandleMessageTracker,
 	MainAgentLoop,
 } from "@bound/agent";
@@ -66,6 +67,11 @@ export interface RunLocalLoopParams {
 	 * that its stream chunks and alerts name their run (#1002). Undefined: they name none.
 	 */
 	turnMessages?: () => NumberedMessage[] | undefined;
+	/**
+	 * #1085 S5g: builds the turn's external-turn hook, handed the inactivity watchdog's reset so
+	 * it can feed it on real progress during an external wait. Absent: the loop gets no hook.
+	 */
+	externalTurn?: (onActivity: () => void) => ExternalTurnHook;
 }
 
 export interface RunLocalLoopResult {
@@ -118,6 +124,7 @@ export async function runLocalAgentLoop(params: RunLocalLoopParams): Promise<Run
 		noTools,
 		maxOutputTokens,
 		turnMessages,
+		externalTurn,
 		abortSignal: parentAbortSignal,
 	} = params;
 
@@ -184,6 +191,7 @@ export async function runLocalAgentLoop(params: RunLocalLoopParams): Promise<Run
 			noTools,
 			maxOutputTokens,
 			...(turnMessages && { turnMessages }),
+			...(externalTurn && { externalTurn: externalTurn(resetTimeout) }),
 		});
 		const agentResult = await agentLoop.run();
 		return { agentResult, signal: abortController.signal };

@@ -39,6 +39,7 @@ import {
 	WARM_POKE_MAX_OUTPUT_TOKENS,
 } from "@bound/agent";
 import type { HostCancelReport as ForwardedCancelReport } from "@bound/client";
+import type { CancelBoundary } from "@bound/core";
 import {
 	type AppContext,
 	acknowledgeBatch,
@@ -156,6 +157,7 @@ import type { AgentLoopFactory } from "./agent-factory.js";
 import { type AuxExternalTurnEnd, createAuxExternalTurn } from "./aux-external-turn.js";
 import { createExternalTurnDeps, type ExternalTurnDeps } from "./external-turn-deps.js";
 import { McpEventServerSync } from "./mcp-events.js";
+import { createMessageExternalTurn, type MessageExternalTurn } from "./message-external-turn.js";
 import {
 	type ConnectorToolSource,
 	connectorTaskCancel,
@@ -816,6 +818,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 	scanIntervalStops.push(() => externalTurnDeps.close());
 	// #1085 S5f: foreground aux runs take their external turn from the same holder.
 	agentLoopFactory.attachExternalTurnDeps?.(externalTurnDeps);
+	// #1085 S5g: the message turns running here, for a user's cancel of an external one.
+	const messageTurns = new Map<string, MessageExternalTurn>();
 	const handleMessageTracker = new HandleMessageTracker();
 	handleMessageTracker.startWatchdog();
 
@@ -876,6 +880,18 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			...(terminalDataDiskPath && { dataDiskPath: terminalDataDiskPath }),
 		});
 
+		// After the local cancel, the route asks the other hosts that may run the turn (#1077).
+		const threadCancelForward = createThreadCancelForwarder(appContext, {
+			...(deps.threadCancelForwardTimeoutMs !== undefined && {
+				timeoutMs: deps.threadCancelForwardTimeoutMs,
+			}),
+			// R-ET73: a wake routed to this host is stopped here, through the route-side path.
+			...(relayProcessor.stopOwnExternalWake && {
+				stopOwnExternalWake: (wakeId: string, threadId: string, onlyIfUnstarted?: boolean) =>
+					relayProcessor.stopOwnExternalWake?.(wakeId, threadId, onlyIfUnstarted) ??
+					Promise.resolve({ status: "failed" as const, error: "not wired" }),
+			}),
+		});
 		webServer = await createWebServer(appContext.db, appContext.eventBus, {
 			port: webPort,
 			host: webHost,
@@ -954,18 +970,15 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				);
 				return stopped.length > 0;
 			},
-			// After the local cancel, the route asks the other hosts that may run the turn (#1077).
-			forwardThreadCancel: createThreadCancelForwarder(appContext, {
-				...(deps.threadCancelForwardTimeoutMs !== undefined && {
-					timeoutMs: deps.threadCancelForwardTimeoutMs,
-				}),
-				// R-ET73: a wake routed to this host is stopped here, through the route-side path.
-				...(relayProcessor.stopOwnExternalWake && {
-					stopOwnExternalWake: (wakeId: string, threadId: string, onlyIfUnstarted?: boolean) =>
-						relayProcessor.stopOwnExternalWake?.(wakeId, threadId, onlyIfUnstarted) ??
-						Promise.resolve({ status: "failed" as const, error: "not wired" }),
-				}),
-			}),
+			// #1085 S5g: a message turn waiting on a wake here stops only that wake, on its route
+			// host (wake_id scope); its waiter takes the route host's answer.
+			forwardThreadCancel: (threadId: string, boundary?: CancelBoundary) => {
+				const turn = messageTurns.get(threadId);
+				const scope = turn?.stopScope();
+				if (!scope) return threadCancelForward(threadId, boundary);
+				turn?.markStopForwarded(scope.wakeId);
+				return threadCancelForward(threadId, undefined, scope);
+			},
 			reportCancelledErrand: (threadId, boundary, queuedBefore) => {
 				if (!findThreadAgentIdById(appContext.db, threadId)?.agent_id) return;
 				const seed = findBackgroundAuxSeed(appContext.db, threadId);
@@ -1082,6 +1095,19 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							? { othersQueuedBefore: new Date(cutoff).toISOString() }
 							: { queuedBefore: new Date(cutoff).toISOString() }),
 					});
+					// #1085 S5g: the external message turn this host waits on runs on its route host,
+					// which only a stop scoped to its wake reaches. Not awaited: the answer is local.
+					const turn = spareRun ? undefined : messageTurns.get(threadId);
+					const scope = turn?.stopScope();
+					if (scope) {
+						turn?.markStopForwarded(scope.wakeId);
+						threadCancelForward(threadId, undefined, scope).catch((error) =>
+							appContext.logger.error("[cancel] Forwarding the stop to the route host failed", {
+								threadId,
+								error: formatError(error),
+							}),
+						);
+					}
 					if (!outcome.found) return { found: false, run_stopped: false, stopped: [] };
 					return {
 						found: true,
@@ -1831,6 +1857,10 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						handleMessageTracker.touchTurn(thread_id);
 
 						let loopEnd: Pick<ExecutorRunResult, "outcome" | "error" | "abortReason" | "refusal">;
+						// #1085 S5g (D9-3): the route host's turn (or the erasure drain) wrote the thread's
+						// notice of how an external message turn ended; this host reports no second one.
+						let routeHostReported = false;
+						let userCancelled = false;
 						{
 							// R-UD1: the loop always runs on the trigger host, assembling
 							// from its own authoritative state and relaying only inference
@@ -1895,6 +1925,28 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							);
 
 							let agentLoopResult: Awaited<ReturnType<typeof runLocalAgentLoop>>;
+							// #1085 S5g: no hook while nothing can be admitted, so a native turn is unchanged.
+							const messageTurn =
+								!isCacheWarmPoke && externalTurnDeps.admits()
+									? createMessageExternalTurn({
+											deps: externalTurnDeps,
+											db: appContext.db,
+											siteId: appContext.siteId,
+											logger: appContext.logger,
+											threadId: thread_id,
+											ownerUserId: userId,
+											// R-ET75: the claimed messages that started this turn.
+											triggerMessageIds: injected.input.map((e) => e.message_id),
+											fileReadScope: () => {
+												const scope = resolveReadScope(appContext.db, {
+													threadId: thread_id,
+													operatorUserId: hostOperatorUserId(appContext.config),
+												});
+												return scope === "all" || scope === null ? scope : [...scope].sort();
+											},
+										})
+									: null;
+							if (messageTurn) messageTurns.set(thread_id, messageTurn);
 							try {
 								const result = await context.with(trace.setSpan(turnCtx, rootSpan), () =>
 									runLocalAgentLoop({
@@ -1926,6 +1978,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 										noTools: isCacheWarmPoke,
 										maxOutputTokens: isCacheWarmPoke ? WARM_POKE_MAX_OUTPUT_TOKENS : undefined,
 										turnMessages: () => runningTurnMessages(appContext.db, thread_id),
+										...(messageTurn && { externalTurn: messageTurn.hook }),
 									}),
 								);
 								agentLoopResult = result;
@@ -1939,6 +1992,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							} finally {
 								rootSpan.end();
 								handleMessageTracker.touchTurn(thread_id);
+								if (messageTurn && messageTurns.get(thread_id) === messageTurn) {
+									messageTurns.delete(thread_id);
+								}
 							}
 							if (abortSignal.aborted) {
 								endTurnRun(thread_id);
@@ -1946,7 +2002,26 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							}
 
 							const { agentResult: result } = agentLoopResult;
+							// #1085 S5g (D9-5): a drain or shutdown released the wait; the turn goes on on its
+							// route host and the send record stays, so this is no failed turn. Once a wake
+							// left, the route host has the turn and the message sweep settles its record
+							// (R-ET82): the claims are done, or a restart would start it a second time.
+							// Released before any wake left, the claims stay for the restart to run it once.
+							if (result.externalTurn?.kind === "released") {
+								endTurnRun(thread_id);
+								if (messageTurn?.sent()) settleTurn();
+								return {};
+							}
 							loopEnd = result;
+							// A second `stale` is a failure no route host wrote a notice for: reported here.
+							const endedAs = messageTurn?.endedAs() ?? null;
+							routeHostReported =
+								messageTurn !== null &&
+								result.externalTurn !== undefined &&
+								result.mayHaveRun === true &&
+								endedAs !== "stale";
+							// A user's stop the route host applied ends the turn cancelled, as a native one.
+							userCancelled = endedAs === "cancelled";
 
 							if (result.yielded) {
 								appContext.logger.info(
@@ -1989,6 +2064,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						// Acknowledge the batch we just processed
 						if (abortSignal.aborted) return {};
 						settleTurn();
+						if (userCancelled) return { claimedIds, outcome: "aborted" as const };
+						if (routeHostReported) return { claimedIds };
 						const { outcome, error, abortReason, refusal } = loopEnd;
 						return { claimedIds, outcome, error, abortReason, refusal };
 					} catch (error) {
