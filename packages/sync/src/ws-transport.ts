@@ -33,6 +33,7 @@ import {
 	getHostMetaValue,
 	getPkColumn as getPkColumnTyped,
 	getSyncRecoveryRetryDelay,
+	hostRowWritesTaskRowKeys,
 	InvalidDurableWorkRowError,
 	insertDurableWork,
 	isBucketDigestSummary,
@@ -56,12 +57,15 @@ import {
 	recordNoOpPulls,
 	recordSyncRecoveryConflict,
 	refreshTableBucketDigests,
+	refusesTaskRowKeylessPeer,
 	restartIntakeTransferWait,
 	rollbackUnsentDurableWorkTransfer,
 	summarizeBucketDigests,
 	sweepStaleTransferringDurableWork,
+	switchOnKeyedTaskMerge,
 	syncableWhereClause,
 	TABLE_DIGEST_BUCKET_COUNT,
+	taskRowKeysUpgradeRequired,
 	type VaultKeyRingManager,
 	validateColumnName,
 } from "@bound/core";
@@ -1008,6 +1012,8 @@ export class WsTransport {
 		const peer = this.peerConnections.get(peerSiteId);
 		const credentials = this.recoveryPeers.get(peerSiteId);
 		if (!this.supportsRecoveryPages() || !peer?.recoveryNotice?.pages || !credentials?.()) return;
+		// #1112: a peer refused for lacking task ordering keys is served no recovery pages.
+		if (this.refusesKeylessPeer(peerSiteId)) return;
 		const current = () =>
 			this.running && this.peerConnections.get(peerSiteId) === peer && credentials();
 		const { kind: _, sequence, ...gap } = request;
@@ -1735,6 +1741,9 @@ export class WsTransport {
 		const counts = applySnapshotRowsWithCounts(this.config.db, tableName, rows, this.config.logger);
 		// R-ET113: erasures the apply recorded act on queued external wakes after commit.
 		drainExternalWakeErasuresAfterCommit(this.config.db, this.config.siteId, this.config.logger);
+		// #1112: applied host rows may complete the keyed task merge switch.
+		if (this.config.isHub && tableName === "hosts" && counts.applied > 0)
+			this.switchOnKeyedTaskMergeIfReady();
 		// Forbidden system messages (invariant #19) are dropped by design, not missing.
 		const forbidden =
 			tableName === "messages" ? rows.filter((row) => row.role === "system").length : 0;
@@ -1802,6 +1811,9 @@ export class WsTransport {
 		// handlers; this timer covers the no-reconnect window. 30s matches the
 		// transfer window without hammering the DB.
 		this.running = true;
+		// #1112: a hub restarted after every host upgraded turns keyed task merging on
+		// without waiting for a push.
+		if (this.config.isHub) this.switchOnKeyedTaskMergeIfReady();
 		// A restarted hub keeps each previously listed peer only until the horizon it
 		// last published, capped at one grace period from now, so repeated restarts
 		// never extend a listing (#1042).
@@ -2059,8 +2071,52 @@ export class WsTransport {
 	 * - Send changelog_ack for the part of this batch before the first held change
 	 */
 	handleChangelogPush(peerSiteId: string, payload: ChangelogPushPayload): void {
+		const refused = this.applyChangelogPush(peerSiteId, payload);
+		// #1112: the hub turns keyed task merging on once every live host writes the keys.
+		// A refused push stored nothing, so it cannot have made the switch ready.
+		if (this.config.isHub && !refused) this.switchOnKeyedTaskMergeIfReady();
+	}
+
+	/**
+	 * Hub only (#1112): at startup, and after a changelog push, snapshot or
+	 * row-pull apply. Never throws: a failed switch is retried on the next call.
+	 */
+	switchOnKeyedTaskMergeIfReady(): void {
+		try {
+			switchOnKeyedTaskMerge(this.config.db, this.config.siteId);
+		} catch (error) {
+			this.config.logger?.warn("WsTransport keyed task merge switch failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	/**
+	 * #1112: whether sync with `peerSiteId` is refused because keyed task merging
+	 * is on and the peer does not write the task ordering keys. `entries`, when
+	 * given, is the peer's own batch: its host row there is newer than the stored one.
+	 */
+	private refusesKeylessPeer(peerSiteId: string, entries?: ChangeLogEntry[]): boolean {
+		let advertised: boolean | undefined;
+		for (const entry of entries ?? []) {
+			if (entry.table_name !== "hosts" || entry.row_id !== peerSiteId) continue;
+			try {
+				const row = JSON.parse(entry.row_data) as Record<string, unknown> | null;
+				// Flag and version (#1112): a rolled-back host's image still carries the flag.
+				if (row) advertised = hostRowWritesTaskRowKeys(row);
+			} catch {}
+		}
+		if (!refusesTaskRowKeylessPeer(this.config.db, peerSiteId, advertised)) return false;
+		this.noteChangelogRefusal(peerSiteId, taskRowKeysUpgradeRequired(peerSiteId), {
+			reason: "task_row_keys_capable",
+		});
+		return true;
+	}
+
+	/** Returns true when the push was refused for lacking task ordering keys (#1112). */
+	private applyChangelogPush(peerSiteId: string, payload: ChangelogPushPayload): boolean {
 		if (!payload.entries || payload.entries.length === 0) {
-			return;
+			return false;
 		}
 
 		// Convert payload entries to ChangeLogEntry format
@@ -2075,6 +2131,11 @@ export class WsTransport {
 		}));
 
 		// Before replay, so a crash cannot leave entries credited to another hub.
+		// #1112: once keyed task merging is on, a peer that does not write the task
+		// ordering keys is refused, and nothing of its batch is stored or acknowledged.
+		// Its own host row in this batch speaks for it: an upgraded host's first push
+		// carries task_row_keys_capable = 1 and its new version.
+		if (this.refusesKeylessPeer(peerSiteId, entries)) return true;
 		recordChangeLogSupplier(this.config.db, this.config.isHub ? null : peerSiteId);
 
 		// Replay entries through reducers. onApplied fires (post-commit) for
@@ -2179,13 +2240,14 @@ export class WsTransport {
 		});
 
 		this.inboundChangelogHeads.set(peerSiteId, entries[entries.length - 1].hlc);
-		if (!inbound) return;
+		if (!inbound) return false;
 		if (inbound.heldTables.length > 0) {
 			this.warnHeldChanges(peerSiteId, inbound.heldTables, inbound.newHoles);
 		}
 
 		// Send changelog_ack back to peer
 		if (inbound.ackHlc !== null) this.sendChangelogAck(peerSiteId, inbound.ackHlc);
+		return false;
 	}
 
 	/**
@@ -2404,6 +2466,11 @@ export class WsTransport {
 				this.config.logger?.debug("WsTransport drain skipped - peer not connected", {
 					peerSiteId,
 				});
+				__replicationTerminal = ["skipped", 0];
+				return;
+			}
+			// #1112: a peer refused for lacking task ordering keys is sent nothing.
+			if (this.refusesKeylessPeer(peerSiteId)) {
 				__replicationTerminal = ["skipped", 0];
 				return;
 			}
@@ -4132,6 +4199,8 @@ export class WsTransport {
 	): void {
 		const peer = this.peerConnections.get(peerSiteId);
 		if (!this.config.isHub || !peer) return;
+		// #1112: a peer refused for lacking task ordering keys is served no consistency stream.
+		if (this.refusesKeylessPeer(peerSiteId)) return;
 
 		// An empty table list from v0.0.333 means its original default list.
 		// New full requests name the tables so mixed-version resumes retain order.
@@ -5880,6 +5949,8 @@ export class WsTransport {
 
 		const peer = this.peerConnections.get(peerSiteId);
 		if (!peer) return;
+		// #1112: a peer refused for lacking task ordering keys is served no rows.
+		if (this.refusesKeylessPeer(peerSiteId)) return;
 
 		for (const { table } of payload.tables) {
 			if (!validateTableName(table)) {
@@ -6355,6 +6426,9 @@ export class WsTransport {
 			);
 			state.counts.applied += counts.applied;
 			drainExternalWakeErasuresAfterCommit(this.config.db, this.config.siteId, this.config.logger);
+			// #1112: applied host rows may complete the keyed task merge switch.
+			if (this.config.isHub && table === "hosts" && counts.applied > 0)
+				this.switchOnKeyedTaskMergeIfReady();
 			state.counts.skipped += counts.skipped;
 			state.counts.failed += counts.failed;
 			return counts.applied;

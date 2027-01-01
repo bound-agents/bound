@@ -403,6 +403,14 @@ export {
 	type TableSchemaInfo,
 } from "./schema-introspection";
 export {
+	isKeyedTaskMergeOn,
+	KEYED_TASK_MERGE_KEY,
+	refusesTaskRowKeylessPeer,
+	switchOnKeyedTaskMerge,
+	taskRowKeysUpgradeRequired,
+} from "./task-merge-switch";
+export { mergeTaskRows } from "./task-row-merge";
+export {
 	type ExecutorOptions,
 	type ExecutorRunPolicy,
 	type ExecutorRunResult,

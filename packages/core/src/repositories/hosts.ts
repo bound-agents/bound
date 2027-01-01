@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import type { Host } from "@bound/shared";
+import { compareSemver, type Host } from "@bound/shared";
 import type { NotNull } from "kysely";
 import { getAll, getOne, queryBuilder } from "../query-builder";
 
@@ -349,25 +349,69 @@ export function findHostCredentialsCapabilityById(
 }
 
 /**
- * True only when at least one live host exists and every live host advertises
- * `task_row_keys_capable` (#1112). A host that never advertised it reads the
- * column default 0, so a mixed-version cluster keeps keyed task-row merging off.
+ * First release whose hosts write the task ordering keys on every task write:
+ * the first containing both 1694043f and eef43b45 (#1112).
  */
-export function allLiveHostsWriteTaskRowKeys(db: Database): boolean {
+export const TASK_ROW_KEYS_MIN_VERSION = "0.0.395";
+
+/**
+ * Whether a host row image says its host writes the task ordering keys (#1112):
+ * `task_row_keys_capable = 1` AND `version` at least `minVersion`. The flag
+ * alone is not enough: a host rolled back below the minimum keeps the 1 in its
+ * own row, because the older bootstrap never resets a column it does not know.
+ * A missing, dev or unparseable version counts as below the minimum, as in
+ * `externalWakePathSupported`.
+ */
+export function hostRowWritesTaskRowKeys(
+	row: { task_row_keys_capable?: unknown; version?: unknown } | null | undefined,
+	minVersion: string = TASK_ROW_KEYS_MIN_VERSION,
+): boolean {
+	if (!row || Number(row.task_row_keys_capable ?? 0) !== 1) return false;
+	if (typeof row.version !== "string" || !row.version) return false;
+	const order = compareSemver(row.version, minVersion);
+	return order !== null && order >= 0;
+}
+
+/**
+ * True only when at least one live host exists and every live host writes the
+ * task ordering keys ({@link hostRowWritesTaskRowKeys}, #1112). A host that never
+ * advertised it reads the column default 0, and a host rolled back below
+ * {@link TASK_ROW_KEYS_MIN_VERSION} fails the version check, so a mixed-version
+ * cluster keeps keyed task-row merging off.
+ */
+export function allLiveHostsWriteTaskRowKeys(
+	db: Database,
+	minVersion: string = TASK_ROW_KEYS_MIN_VERSION,
+): boolean {
+	const rows = getAll(
+		db,
+		queryBuilder
+			.selectFrom("hosts")
+			.select(["task_row_keys_capable", "version"])
+			.where("deleted", "=", 0),
+	);
+	return rows.length > 0 && rows.every((row) => hostRowWritesTaskRowKeys(row, minVersion));
+}
+
+/**
+ * Whether a live host writes the task ordering keys (#1112,
+ * {@link hostRowWritesTaskRowKeys}): true or false, or undefined when this host
+ * holds no live row for it.
+ */
+export function findHostTaskRowKeysCapabilityById(
+	db: Database,
+	siteId: string,
+	minVersion: string = TASK_ROW_KEYS_MIN_VERSION,
+): boolean | undefined {
 	const row = getOne(
 		db,
 		queryBuilder
 			.selectFrom("hosts")
-			.select((eb) => [
-				eb.fn.countAll<number>().as("live"),
-				eb.fn
-					.sum<number>(eb.case().when("task_row_keys_capable", "=", 1).then(1).else(0).end())
-					.as("capable"),
-			])
+			.select(["task_row_keys_capable", "version"])
+			.where("site_id", "=", siteId)
 			.where("deleted", "=", 0),
 	);
-	const live = Number(row?.live ?? 0);
-	return live > 0 && Number(row?.capable ?? 0) === live;
+	return row ? hostRowWritesTaskRowKeys(row, minVersion) : undefined;
 }
 
 /**

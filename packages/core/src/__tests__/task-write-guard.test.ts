@@ -48,8 +48,8 @@ const ALLOWED: Record<string, { found: Partial<Record<Kind, number>>; why: strin
 		why: "table rebuild copies rows unchanged (INSERT ... SELECT * FROM _old); keys copy with them",
 	},
 	"sync/src/reducers.ts": {
-		found: { dynamic: 10 },
-		why: "applies a peer's row as sent; a keyless winning tasks copy clears keys (withClearedTaskKeys); chunk appends never target tasks",
+		found: { dynamic: 10, raw: 3 },
+		why: "applies a peer's row as sent; a keyless winning tasks copy clears keys (withClearedTaskKeys); chunk appends never target tasks. The three raw tasks writes are the keyed merge (#1112: applyLWWReducer's update, upsertKeyedTaskCopy's insert and update), which write mergeTaskRows' output and never clear keys",
 	},
 	"sync/src/recovery-merge.ts": {
 		found: { dynamic: 1 },

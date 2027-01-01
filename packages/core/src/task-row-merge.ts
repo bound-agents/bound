@@ -23,7 +23,8 @@
  * and thread assignment raise only settings_modified_at. A write that touches both groups
  * raises both stamps.
  *
- * Pure: no database access. Nothing in the product calls it yet.
+ * Pure: no database access. Sync uses keyed mode once the cluster switches it on
+ * (task-merge-switch.ts); before that, sync keeps its own modified_at rule.
  */
 
 export type TaskRowCopy = Record<string, unknown>;

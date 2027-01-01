@@ -13,7 +13,9 @@ import {
 	findHostSiteIdById,
 	findHostSiteIdByName,
 	findHostSupervisorById,
+	findHostTaskRowKeysCapabilityById,
 	findHostWorkSpoolCapabilityById,
+	hostRowWritesTaskRowKeys,
 	listAllHostModels,
 	listHostMcpInfo,
 	listHostSiteIdAndName,
@@ -24,6 +26,7 @@ import {
 	listRemoteHostMcpCapabilities,
 	listRemoteHostModelLiveness,
 	listWorkSpoolPeersWithLiveness,
+	TASK_ROW_KEYS_MIN_VERSION,
 } from "../hosts";
 
 const SITE = "site-local";
@@ -298,16 +301,40 @@ describe("repositories/hosts finders", () => {
 	// ---- #1112: task ordering-key capability ---------------------------------
 
 	describe("allLiveHostsWriteTaskRowKeys (#1112)", () => {
-		const add = (siteId: string, capable?: 0 | 1) =>
+		const add = (siteId: string, capable?: 0 | 1, version?: string | null) =>
 			insertRow(
 				db,
 				"hosts",
 				{
-					...makeHost({ site_id: siteId }),
+					...makeHost({ site_id: siteId, version: "0.0.395" }),
 					...(capable === undefined ? {} : { task_row_keys_capable: capable }),
+					...(version === undefined ? {} : { version }),
 				},
 				SITE,
 			);
+
+		it("is false when a rolled-back host keeps the flag below the minimum version", () => {
+			add("a", 1);
+			add("back", 1, "0.0.394");
+			expect(allLiveHostsWriteTaskRowKeys(db)).toBe(false);
+			expect(findHostTaskRowKeysCapabilityById(db, "back")).toBe(false);
+			expect(findHostTaskRowKeysCapabilityById(db, "a")).toBe(true);
+			expect(allLiveHostsWriteTaskRowKeys(db, "0.0.394")).toBe(true);
+		});
+
+		it("reads a missing, dev or unparseable version as below the minimum", () => {
+			for (const version of [null, "dev", "garbage"]) {
+				expect(hostRowWritesTaskRowKeys({ task_row_keys_capable: 1, version })).toBe(false);
+			}
+			expect(hostRowWritesTaskRowKeys({ task_row_keys_capable: 1, version: "v0.0.395" })).toBe(
+				true,
+			);
+			expect(hostRowWritesTaskRowKeys({ task_row_keys_capable: 1, version: "0.1.0" })).toBe(true);
+			expect(hostRowWritesTaskRowKeys({ task_row_keys_capable: 0, version: "0.0.395" })).toBe(
+				false,
+			);
+			expect(TASK_ROW_KEYS_MIN_VERSION).toBe("0.0.395");
+		});
 
 		it("is true when every live host advertises it", () => {
 			add("a", 1);

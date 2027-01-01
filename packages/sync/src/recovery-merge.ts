@@ -5,6 +5,7 @@ import {
 	createChangeLogEntry,
 	getSiteId,
 	hasPermanentRedaction,
+	isKeyedTaskMergeOn,
 	mergeRedaction,
 	normalizeRelationValue,
 	notifyChangeLogWritten,
@@ -13,6 +14,9 @@ import {
 	RecoverySchemaMismatch,
 	readRecoveryRow,
 	recordSyncRecoveryConflict,
+	refusesTaskRowKeylessPeer,
+	switchOnKeyedTaskMerge,
+	taskRowKeysUpgradeRequired,
 	withoutOutdatedSummary,
 } from "@bound/core";
 import { type SyncedTableName, TABLE_REDUCER_MAP, type TypedEventEmitter } from "@bound/shared";
@@ -23,7 +27,12 @@ import {
 	recoveryValue,
 	scanRecoveryStateForMerge,
 } from "./recovery-state.js";
-import { compareCreation, dropOutdatedSummary } from "./reducers.js";
+import {
+	canonicalTaskCopy,
+	compareCreation,
+	dropOutdatedSummary,
+	mergeStoredTaskCopy,
+} from "./reducers.js";
 
 type RecoverySource = { siteId: string } & (
 	{ role: "hub" } | { role: "spoke"; eventBus?: TypedEventEmitter }
@@ -214,6 +223,10 @@ function applyRecoveryPage(
 	if (db.inTransaction) throw new Error("Recovery merge needs its own transaction");
 	const { table, rows } = page;
 	if (rows.length > RECOVERY_PAGE_LIMIT) throw new Error("Invalid recovery merge page size");
+	// #1112: once keyed task merging is on, a peer that does not write the keys is refused.
+	if (refusesTaskRowKeylessPeer(db, source.siteId))
+		throw new Error(taskRowKeysUpgradeRequired(source.siteId));
+	const keyedTasks = table === "tasks" && isKeyedTaskMergeOn(db);
 	let applied: string[];
 	const merged: Array<{ hlc: string; tableName: SyncedTableName }> = [];
 	try {
@@ -286,7 +299,24 @@ function applyRecoveryPage(
 								)
 							: undefined;
 					if (redaction === null) continue;
-					if (
+					if (keyedTasks && creation === 0) {
+						// Keyed task merging (#1112): each column group from the copy whose key is greater.
+						let keyed: Record<string, unknown> | null;
+						try {
+							keyed = local
+								? mergeStoredTaskCopy(
+										Object.fromEntries(columns.map((c) => [c, imageValue(local[c], id)])),
+										row,
+									)
+								: canonicalTaskCopy(row);
+						} catch {
+							throw new RecoveryConflict("invalid-row-image", id);
+						}
+						if (!keyed) continue;
+						const image = keyed;
+						values = columns.map((column) => imageValue(image[column], id));
+						row = Object.fromEntries(columns.map((column, i) => [column, values[i]]));
+					} else if (
 						!redaction &&
 						local &&
 						creation === 0 &&
@@ -356,5 +386,7 @@ function applyRecoveryPage(
 		const { eventBus, siteId } = source;
 		for (const hlc of applied)
 			announce(() => eventBus?.emit("changelog:written", { hlc, tableName: table, siteId }));
+		// #1112: the hub (receiving from a spoke) may now see every live host write the keys.
+		if (table === "hosts") announce(() => switchOnKeyedTaskMerge(db, getSiteId(db)));
 	}
 }

@@ -6,10 +6,12 @@ import {
 	getPkColumn as getCorePkColumn,
 	getSiteId,
 	hasPermanentRedaction,
+	isKeyedTaskMergeOn,
 	isRedactedRow,
 	isStoredRowRedacted,
 	isStoredSummaryAbsent,
 	mergeStoredRedaction,
+	mergeTaskRows,
 	normalizeRelationValue,
 	notifyChangeLogWritten,
 	redactedTextColumn,
@@ -73,6 +75,73 @@ export function compareCreation(
 function withClearedTaskKeys<T extends Record<string, unknown>>(table: string, row: T): T {
 	if (table !== "tasks" || TASK_KEY_COLUMNS.some((c) => Object.hasOwn(row, c))) return row;
 	return { ...row, ...Object.fromEntries(TASK_KEY_COLUMNS.map((c) => [c, null])) };
+}
+
+const sameTaskValue = (a: unknown, b: unknown): boolean =>
+	a === b ||
+	((a === null || a === undefined) && (b === null || b === undefined)) ||
+	((typeof a === "bigint" || typeof b === "bigint") && Number(a) === Number(b));
+
+/**
+ * Keyed task merging (#1112): a copy stored where no copy was, in the form every
+ * host stores. A copy without keys takes the keys the merge reads it as, so a host
+ * that only inserted it and a host that merged it hold the same row.
+ */
+export function canonicalTaskCopy<T extends Record<string, unknown>>(row: T): T {
+	try {
+		return { ...row, ...mergeTaskRows(row, row) } as T;
+	} catch {
+		// A partial copy (an insert that left columns to their defaults) is stored as sent.
+		return row;
+	}
+}
+
+/**
+ * Keyed task merging (#1112): `stored` merged with `incoming` over the stored
+ * columns, or null when the merge leaves `stored` as it is. A column `incoming`
+ * does not carry keeps its stored value, as an update of only the columns sent
+ * does. Throws on a copy the keyed merge cannot read (some keys set, some not).
+ */
+export function mergeStoredTaskCopy(
+	stored: Record<string, unknown>,
+	incoming: Record<string, unknown>,
+): Record<string, unknown> | null {
+	const keys: readonly string[] = TASK_KEY_COLUMNS;
+	const complete: Record<string, unknown> = { ...incoming };
+	for (const c of Object.keys(stored)) {
+		if (!Object.hasOwn(complete, c) && !keys.includes(c)) complete[c] = stored[c];
+	}
+	const merged = mergeTaskRows(stored, complete);
+	const out = Object.fromEntries(
+		Object.keys(stored).map((c) => [c, Object.hasOwn(merged, c) ? merged[c] : stored[c]]),
+	);
+	return Object.keys(stored).every((c) => sameTaskValue(stored[c], out[c])) ? null : out;
+}
+
+/**
+ * Snapshot and row-pull apply of one `tasks` copy under keyed merging (#1112).
+ * Returns the rows written: 0 when the stored copy already wins both groups.
+ */
+function upsertKeyedTaskCopy(db: Database, row: Record<string, unknown>): number {
+	const stored = db.query("SELECT * FROM tasks WHERE id = ?").get(row.id as string) as Record<
+		string,
+		unknown
+	> | null;
+	if (!stored) {
+		const copy = canonicalTaskCopy(row);
+		const columns = Object.keys(copy);
+		return db.run(
+			`INSERT INTO tasks (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
+			coerceRowValues(columns, copy),
+		).changes;
+	}
+	const merged = mergeStoredTaskCopy(stored, row);
+	if (!merged) return 0;
+	const columns = Object.keys(merged).filter((c) => c !== "id");
+	return db.run(`UPDATE tasks SET ${columns.map((c) => `${c} = ?`).join(", ")} WHERE id = ?`, [
+		...coerceRowValues(columns, merged),
+		stored.id as string,
+	]).changes;
 }
 
 export interface ReducerOptions {
@@ -311,6 +380,7 @@ export function applyLWWReducer(
 	}
 
 	const schemaColumns = getTableColumns(db, event.table_name);
+	const keyedTasks = event.table_name === "tasks" && isKeyedTaskMergeOn(db);
 
 	const pkColumn = getPkColumn(event.table_name);
 	const pkValue = rowData[pkColumn] ?? event.row_id;
@@ -323,11 +393,12 @@ export function applyLWWReducer(
 	// Partial row_data (e.g. heartbeat-only updates missing NOT NULL fields) may fail —
 	// skip gracefully since a later event with full data will succeed.
 	if (!existing) {
-		const columnsToInsert = Object.keys(rowData).filter(
+		const inserted = keyedTasks ? canonicalTaskCopy(rowData) : rowData;
+		const columnsToInsert = Object.keys(inserted).filter(
 			(col) => validateColumnName(col) && schemaColumns.includes(col),
 		);
 		if (columnsToInsert.length === 0) return { applied: false };
-		const valuesToInsert = columnsToInsert.map((col) => rowData[col]);
+		const valuesToInsert = columnsToInsert.map((col) => inserted[col]);
 		try {
 			db.run(
 				`INSERT INTO ${event.table_name} (${columnsToInsert.join(", ")})
@@ -350,10 +421,36 @@ export function applyLWWReducer(
 	}
 
 	// A later creation of the same id never replaces this one (#1096); an earlier one
-	// replaces it whatever its modified_at. Otherwise apply LWW: only update if incoming
-	// modified_at > existing modified_at.
+	// replaces it whatever its modified_at.
 	const creation = compareCreation(event.table_name, existing, rowData);
 	if (creation > 0) return { applied: false, resend: existing };
+
+	// Keyed task merging (#1112): for the same creation, each column group is kept
+	// from the copy whose key for it is greater, whatever the two modified_at, and
+	// keys are never cleared.
+	if (keyedTasks && creation === 0) {
+		const known = Object.fromEntries(
+			Object.entries(rowData).filter(
+				([col]) => validateColumnName(col) && schemaColumns.includes(col),
+			),
+		);
+		let merged: Record<string, unknown> | null;
+		try {
+			merged = mergeStoredTaskCopy(existing, known);
+		} catch {
+			warnSkippedApply(options?.logger, options?.diagnosticSamples, event.table_name, "constraint");
+			return { applied: false };
+		}
+		if (!merged) return { applied: false };
+		const columns = Object.keys(merged).filter((col) => col !== pkColumn);
+		const { changes } = db.run(
+			`UPDATE tasks SET ${columns.map((col) => `${col} = ?`).join(", ")} WHERE ${pkColumn} = ?`,
+			[...coerceRowValues(columns, merged), pkValue as SqlValue],
+		);
+		return { applied: changes > 0, previousRow: existing };
+	}
+
+	// Otherwise apply LWW: only update if incoming modified_at > existing modified_at.
 	if (creation === 0 && rowData.modified_at !== undefined && rowData.modified_at !== null) {
 		const existingModifiedAt = existing.modified_at;
 
@@ -879,6 +976,7 @@ export function applySnapshotRowsWithCounts(
 			return failAll();
 		}
 	}
+	const mergeTasksByKeys = tableName === "tasks" && isKeyedTaskMergeOn(db);
 	const schemaColumns = new Set(getTableColumns(db, tableName));
 	let droppedColumns = false;
 	const knownRows = applicableRows.map((row) => {
@@ -886,6 +984,8 @@ export function applySnapshotRowsWithCounts(
 			Object.entries(row).filter(([column]) => schemaColumns.has(column)),
 		);
 		if (Object.keys(known).length !== Object.keys(row).length) droppedColumns = true;
+		// Keyed merging never clears keys (#1112).
+		if (mergeTasksByKeys) return known;
 		// Applied only where the upsert's modified_at check lets the copy win.
 		return schemaColumns.has("run_gen") ? withClearedTaskKeys(tableName, known) : known;
 	});
@@ -1001,7 +1101,8 @@ export function applySnapshotRowsWithCounts(
 			return false;
 		}
 		if (merged?.row) logOwn(id, merged.row);
-		else if (upsert(force) === 0) return false;
+		else if ((mergeTasksByKeys && !force ? upsertKeyedTaskCopy(db, row) : upsert(force)) === 0)
+			return false;
 		let rewritten = merged?.row !== undefined;
 		if (tableName === "threads") {
 			const cleared = replaceOutdatedSummary(db, id, row);
