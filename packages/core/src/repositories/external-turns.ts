@@ -2,7 +2,16 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import type { ContextDebugInfo, Turn } from "@bound/shared";
 import { insertRow, updateRowIf, withTx } from "../change-log";
-import { finishExternalWakeTurnByTurn, linkExternalWakeTurns } from "../external-wake-turns";
+import { emitDurableWorkWritten } from "../durable-work";
+import {
+	type AnswerRow,
+	answerExternalWake,
+	finishExternalWakeTurnByTurn,
+	interruptExternalWakeTurn,
+	linkExternalWakeTurns,
+	listOpenExternalWakeTurns,
+	noteExternalTurnInterrupted,
+} from "../external-wake-turns";
 import type { TurnRecord } from "../metrics-schema";
 import { getOne, queryBuilder } from "../query-builder";
 
@@ -127,6 +136,8 @@ export interface EndExternalTurnInput {
 	cost_usd?: number | null;
 	cost_breakdown?: TurnRecord["cost_breakdown"];
 	context_debug?: ContextDebugInfo | null;
+	/** R-ET72: ID of the turn's final message; the answer never carries its text. */
+	final_message_id?: string | null;
 }
 
 /**
@@ -168,19 +179,25 @@ export function sumExternalTurnUsage(prompts: readonly ExternalPromptResult[]): 
  * End an open external turn with its status and summed usage (R-ET146–R-ET148).
  * The estimated mark rides in `cost_breakdown.estimated` (§4.1). Returns false,
  * writing nothing, when the record is missing or no longer `open`, so a turn
- * ends once. The day's `daily_summary` counts the turn when it ends.
+ * ends once. The day's `daily_summary` counts the turn when it ends. The wake's
+ * answer is pushed to `replies` when given (the caller announces it after its own
+ * commit); otherwise it is announced here after the commit when no outer
+ * transaction is open.
  */
 export function endExternalTurn(
 	db: Database,
 	turnId: string,
 	end: EndExternalTurnInput,
 	siteId: string,
+	replies?: AnswerRow[],
 ): boolean {
 	const usage = sumExternalTurnUsage(end.prompts);
 	const breakdown = usage.estimated
 		? { ...(end.cost_breakdown ?? {}), estimated: true }
 		: (end.cost_breakdown ?? null);
-	return withTx(
+	const outer = db.inTransaction;
+	const collected: AnswerRow[] = [];
+	const ended = withTx(
 		db,
 		() => {
 			const openRow = queryBuilder
@@ -189,7 +206,11 @@ export function endExternalTurn(
 				.where("id", "=", turnId)
 				.where("status", "=", "open");
 			const row = getOne(db, openRow);
-			if (!row) return false;
+			if (!row) {
+				// Step 6: the turn ends once, but an open link is still settled and answered.
+				settleLinksOfEndedTurn(db, turnId, siteId, collected);
+				return false;
+			}
 			const ended = updateRowIf(
 				db,
 				"turns",
@@ -208,7 +229,15 @@ export function endExternalTurn(
 				siteId,
 			);
 			if (!ended) return false;
-			finishExternalWakeTurnByTurn(db, turnId, end.status, new Date().toISOString());
+			finishExternalWakeTurnByTurn(
+				db,
+				turnId,
+				end.status,
+				end.final_message_id ?? null,
+				siteId,
+				new Date().toISOString(),
+				collected,
+			);
 			const date = row.created_at.split("T")[0];
 			const cost = end.cost_usd ?? 0;
 			const updated = db.run(
@@ -226,4 +255,120 @@ export function endExternalTurn(
 		},
 		{ immediate: true },
 	);
+	if (replies) replies.push(...collected);
+	else if (!outer) emitDurableWorkWritten(collected);
+	return ended;
+}
+
+function readTurnState(
+	db: Database,
+	turnId: string,
+): { status: string | null; host_origin: string } | null {
+	return (
+		db
+			.query<{ status: string | null; host_origin: string }, [string]>(
+				"SELECT status, host_origin FROM turns WHERE id = ?",
+			)
+			.get(turnId) ?? null
+	);
+}
+
+/**
+ * Open links of a turn that did not end here: a missing record is interrupted
+ * (R-ET82); a record already ended elsewhere (R-ET166 abort arriving by sync) is
+ * answered with its status. A record still open is left to its turn.
+ */
+function settleLinksOfEndedTurn(
+	db: Database,
+	turnId: string,
+	siteId: string,
+	replies: AnswerRow[],
+): number {
+	const now = new Date().toISOString();
+	let settled = 0;
+	for (const link of listOpenExternalWakeTurns(db, turnId)) {
+		if (settleOpenLink(db, link.wake_id, link.turn_id, siteId, now, replies)) settled++;
+	}
+	return settled;
+}
+
+function settleOpenLink(
+	db: Database,
+	wakeId: string,
+	turnId: string | null,
+	siteId: string,
+	now: string,
+	replies: AnswerRow[],
+): boolean {
+	const turn = turnId ? readTurnState(db, turnId) : null;
+	if (!turn) return interruptExternalWakeTurn(db, wakeId, siteId, now, replies) !== null;
+	if (turn.status === "open") return false;
+	const answered = answerExternalWake(db, {
+		wakeId,
+		state: "finished",
+		outcome: {
+			kind: "result",
+			body: { wake_id: wakeId, turn_id: turnId, status: turn.status, final_message_id: null },
+		},
+		siteId,
+		now,
+	});
+	if (answered?.reply) replies.push(answered.reply);
+	return answered !== null;
+}
+
+/**
+ * R-ET165 startup step, before any work is claimed. In one transaction: every open
+ * link is settled (an open turn record of this host, or a missing one, is aborted and
+ * interrupted with one notice and one answer; a record ended elsewhere is answered
+ * with its status), and every other open turn of this host is aborted with one
+ * notice and no answer. Turns of other hosts are left alone. Answers are pushed to
+ * `replies` when given, otherwise announced after the commit when no outer
+ * transaction is open. Returns how many turns this host aborted and how many wakes
+ * it answered; a second run finds none.
+ */
+export function recoverOpenExternalTurns(
+	db: Database,
+	siteId: string,
+	replies?: AnswerRow[],
+): { aborted: number; answered: number } {
+	const outer = db.inTransaction;
+	const collected: AnswerRow[] = [];
+	const now = new Date().toISOString();
+	const changed = withTx(
+		db,
+		() => {
+			let aborted = 0;
+			let answered = 0;
+			for (const link of listOpenExternalWakeTurns(db)) {
+				const turn = link.turn_id ? readTurnState(db, link.turn_id) : null;
+				if (turn?.status === "open" && turn.host_origin !== siteId) continue;
+				if (turn?.status === "open") {
+					if (interruptExternalWakeTurn(db, link.wake_id, siteId, now, collected)) {
+						aborted++;
+						answered++;
+					}
+				} else if (settleOpenLink(db, link.wake_id, link.turn_id, siteId, now, collected)) {
+					// A missing record is interrupted, one ended elsewhere answered: no turn aborted here.
+					answered++;
+				}
+			}
+			const orphans = db
+				.query<{ id: string; thread_id: string }, [string]>(
+					"SELECT id, thread_id FROM turns WHERE status = 'open' AND host_origin = ? AND deleted = 0",
+				)
+				.all(siteId);
+			for (const turn of orphans) {
+				if (!updateRowIf(db, "turns", turn.id, { status: "open" }, { status: "aborted" }, siteId))
+					continue;
+				noteExternalTurnInterrupted(db, turn.thread_id, turn.id, siteId, now);
+				aborted++;
+			}
+			return { aborted, answered };
+		},
+		{ immediate: true },
+	);
+	if (replies) replies.push(...collected);
+	else if (!outer) emitDurableWorkWritten(collected);
+	return changed;
 }

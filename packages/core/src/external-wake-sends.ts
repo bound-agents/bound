@@ -1,8 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { compareSemver } from "@bound/shared";
+import { compareSemver, errorPayloadSchema } from "@bound/shared";
 import { insertMessageRow, withTx } from "./change-log";
 import {
+	acknowledgeDurableWork,
+	type DurableWorkRow,
 	emitDurableWorkWritten,
 	insertDurableWork,
 	type NewDurableWork,
@@ -32,14 +34,18 @@ export type ExternalWakeSendState =
 	| "refused"
 	| "result_received"
 	| "stopped"
-	| "erased";
+	| "erased"
+	| "stale"
+	| "interrupted";
 
 /**
  * R-ET81/R-ET82: only `not_accepted` allows a redirect. `erased` (step 4) never
  * does: the wake's text was erased, so it is not sent anywhere again, whether or
- * not a frame had left.
+ * not a frame had left. `stale` (step 5/6): the route host refused the carried
+ * context as out of date; the starting host must assemble again and never send
+ * the same content anywhere.
  */
-export type ExternalWakeOutcome = "not_accepted" | "accepted" | "uncertain" | "erased";
+export type ExternalWakeOutcome = "not_accepted" | "accepted" | "uncertain" | "erased" | "stale";
 
 export type ExternalWakeTurnKind = "message" | "task" | "event" | "aux";
 
@@ -52,6 +58,13 @@ export interface ExternalWakeSendRow {
 	transfer_token: string | null;
 	/** 1 once a begin found the entry already `sending`: an earlier frame may have left. */
 	left_host: number;
+	/** Host of the wake's route, the only host whose answer is accepted (R-ET37). Null for an entry from before step 6. */
+	route_site_id: string | null;
+	/** Step 6, option B: the accepted answer's kind, turn ID, status and final message ID. Never its text. */
+	answer_kind: string | null;
+	turn_id: string | null;
+	answer_status: string | null;
+	final_message_id: string | null;
 	created_at: string;
 	modified_at: string;
 }
@@ -64,7 +77,7 @@ export interface ExternalWakeSend {
 }
 
 const EXTERNAL_WAKE_SENDS_STATES =
-	"'queued', 'sending', 'accepted', 'withdrawn', 'uncertain', 'refused', 'result_received', 'stopped', 'erased'";
+	"'queued', 'sending', 'accepted', 'withdrawn', 'uncertain', 'refused', 'result_received', 'stopped', 'erased', 'stale', 'interrupted'";
 
 const externalWakeSendsTable = (name: string) => `
 		CREATE TABLE ${name} (
@@ -75,16 +88,23 @@ const externalWakeSendsTable = (name: string) => `
 			state TEXT NOT NULL CHECK (state IN (${EXTERNAL_WAKE_SENDS_STATES})),
 			transfer_token TEXT,
 			left_host INTEGER NOT NULL DEFAULT 0,
+			route_site_id TEXT,
+			answer_kind TEXT,
+			turn_id TEXT,
+			answer_status TEXT,
+			final_message_id TEXT,
 			created_at TEXT NOT NULL,
 			modified_at TEXT NOT NULL
 		) STRICT`;
 
 /**
  * Host-local, unsynced: only the starting host can act on it (R-DW19 style).
- * A table created by an earlier schema (b2303b22, six states) is rebuilt with
- * the wider state CHECK in one transaction, keeping every row. The rows are
- * copied out and back instead of renaming a new table into place: SQLite rejects
- * the rename while a trigger on another table names the dropped one.
+ * A table created by an earlier schema (b2303b22 with six states, or step 4
+ * without `stale` and `route_site_id`) is rebuilt in one transaction, keeping
+ * every row; an older row gets a null route host, so no answer is accepted for
+ * it. The rows are copied out and back instead of renaming a new table into
+ * place: SQLite rejects the rename while a trigger on another table names the
+ * dropped one.
  */
 export function applyExternalWakeSendsSchema(db: Database): void {
 	const existing = db
@@ -96,16 +116,18 @@ export function applyExternalWakeSendsSchema(db: Database): void {
 		db.run(externalWakeSendsTable("external_wake_sends"));
 		return;
 	}
-	if (existing.sql.includes("'erased'")) return;
+	if (existing.sql.includes("final_message_id")) return;
 	db.transaction(() => {
 		db.run("CREATE TABLE external_wake_sends_previous AS SELECT * FROM external_wake_sends");
+		const columns = db
+			.query<{ name: string }, []>("PRAGMA table_info(external_wake_sends_previous)")
+			.all()
+			.map((column) => column.name)
+			.join(", ");
 		db.run("DROP TABLE external_wake_sends");
 		db.run(externalWakeSendsTable("external_wake_sends"));
 		db.run(
-			`INSERT INTO external_wake_sends
-			 (wake_id, thread_id, turn_kind, owner_id, state, transfer_token, left_host, created_at, modified_at)
-			 SELECT wake_id, thread_id, turn_kind, owner_id, state, transfer_token, left_host, created_at, modified_at
-			 FROM external_wake_sends_previous`,
+			`INSERT INTO external_wake_sends (${columns}) SELECT ${columns} FROM external_wake_sends_previous`,
 		);
 		db.run("DROP TABLE external_wake_sends_previous");
 	})();
@@ -259,6 +281,45 @@ export function settleErasedExternalWake(
 	});
 }
 
+/**
+ * One alert in a live thread (soft-deleted or missing threads get none). Runs in
+ * the caller's transaction. Never carries wake text or provider error text.
+ */
+function writeExternalWakeAlert(
+	db: Database,
+	threadId: string,
+	content: string,
+	siteId: string,
+	now: string,
+): void {
+	const thread = db
+		.query<{ deleted: number | null }, [string]>("SELECT deleted FROM threads WHERE id = ?")
+		.get(threadId);
+	if (!thread || thread.deleted === 1) return;
+	insertMessageRow(
+		db,
+		{
+			id: randomUUID(),
+			thread_id: threadId,
+			role: "alert",
+			content,
+			model_id: null,
+			tool_name: null,
+			created_at: now,
+			modified_at: now,
+			host_origin: siteId,
+			deleted: 0,
+			exit_code: null,
+			metadata: null,
+		},
+		siteId,
+	);
+}
+
+/** Step 6: a message turn the route host refused never started; the route host wrote nothing. */
+const EXTERNAL_WAKE_NOT_COMPLETED_TEXT =
+	"An external turn for this thread did not complete and will not be started again.";
+
 function releaseAtLeast(version: string | null | undefined, minimum: string | null): boolean {
 	if (!version || minimum === null) return false;
 	const order = compareSemver(version, minimum);
@@ -314,9 +375,9 @@ export function queueExternalWake(
 		const now = new Date().toISOString();
 		db.run(
 			`INSERT INTO external_wake_sends
-			 (wake_id, thread_id, turn_kind, owner_id, state, transfer_token, left_host, created_at, modified_at)
-			 VALUES (?, ?, ?, ?, 'queued', NULL, 0, ?, ?)`,
-			[row.id, send.thread_id, send.turn_kind, send.owner_id, now, now],
+			 (wake_id, thread_id, turn_kind, owner_id, state, transfer_token, left_host, route_site_id, created_at, modified_at)
+			 VALUES (?, ?, ?, ?, 'queued', NULL, 0, ?, ?, ?)`,
+			[row.id, send.thread_id, send.turn_kind, send.owner_id, row.target_site_id, now, now],
 		);
 		// Step 4 (D7): the keys outlive the durable_work row, so an erasure that
 		// arrives after the next hop acknowledged still finds this record.
@@ -352,6 +413,8 @@ function outcomeOf(state: ExternalWakeSendState): ExternalWakeOutcome {
 			return "accepted";
 		case "erased":
 			return "erased";
+		case "stale":
+			return "stale";
 		default:
 			return "uncertain";
 	}
@@ -370,10 +433,13 @@ export function classifyExternalWake(db: Database, wakeId: string): ExternalWake
 /**
  * Step 4 (D7), starting host: an `external_wake_refused` error arrived for a wake.
  * With `reason: "erased"` the entry settles `erased` from any unsettled state,
- * including after an acknowledgement, and never permits a redirect. Any other
- * refusal settles `refused` (known not accepted). An entry already settled keeps
- * its state (an `erased` one is never turned into a redirectable `refused`).
- * Returns the entry's outcome, or null when it has none.
+ * including after an acknowledgement, and never permits a redirect; with
+ * `reason: "stale"` it settles `stale` (assemble again, never redirect the same
+ * content). Any other refusal settles `refused` (known not accepted). An entry
+ * already settled keeps its state (an `erased` one is never turned into a
+ * redirectable `refused`). Returns the entry's outcome, or null when it has none.
+ * Writes no alert: an erasure that must tell the thread goes through
+ * {@link settleErasedExternalWake}.
  */
 export function recordExternalWakeRefusal(
 	db: Database,
@@ -382,15 +448,143 @@ export function recordExternalWakeRefusal(
 	now = new Date().toISOString(),
 ): ExternalWakeOutcome | null {
 	if (error.code !== "external_wake_refused") return classifyExternalWake(db, wakeId);
-	// `erased` and `stale` (step 5) both mean: the content must be assembled again and
-	// never sent anywhere as it is. The ledger records both as `erased`.
-	const next = error.reason === "erased" || error.reason === "stale" ? "erased" : "refused";
+	const next =
+		error.reason === "erased" ? "erased" : error.reason === "stale" ? "stale" : "refused";
 	db.run(
 		`UPDATE external_wake_sends SET state = ?, transfer_token = NULL, modified_at = ?
-		 WHERE wake_id = ? AND state IN ('queued', 'sending', 'accepted', 'uncertain')`,
+		 WHERE wake_id = ? AND state IN (${UNSETTLED_SEND_STATES})`,
 		[next, now, wakeId],
 	);
 	return classifyExternalWake(db, wakeId);
+}
+
+/** Record states in which an answer from the route host is still awaited (R-ET37). */
+const ANSWERABLE_SEND_STATES: readonly ExternalWakeSendState[] = [
+	"sending",
+	"accepted",
+	"uncertain",
+];
+
+export type ExternalWakeAnswerDrop =
+	"lost_claim" | "unreadable" | "no_record" | "settled" | "wrong_host";
+
+export type ExternalWakeAnswer =
+	| {
+			accepted: true;
+			/**
+			 * `result`: the turn ended and `body` is its answer (turn ID, status, final
+			 * text). `failed`: the route host answered with another error, the run's
+			 * failure. `refused`: known not accepted. `erased` and `stale`: never sent
+			 * again as it is; `stale` means assemble again.
+			 */
+			outcome: "result" | "failed" | "refused" | "erased" | "stale";
+			body: Record<string, unknown>;
+	  }
+	| { accepted: false; reason: ExternalWakeAnswerDrop };
+
+export interface ExternalWakeAnswerLogger {
+	warn(message: string, context?: Record<string, unknown>): void;
+}
+
+/**
+ * Step 6 (R-ET37), starting host: take one claimed `result` or `error` row whose
+ * `ref_id` names a sent wake. In one immediate transaction the row is
+ * acknowledged under its claim token and, when accepted, the ledger entry
+ * settles by compare-and-swap. It is accepted only when this host has an entry
+ * for the wake in `sending`, `accepted` or `uncertain` and the row came from the
+ * entry's route host. Anything else is dropped (the row is consumed) and logged
+ * with IDs only, never the text. A missing entry never allows a redirect. A lost
+ * claim changes nothing. An erasure refusal goes through
+ * {@link settleErasedExternalWake} (one alert); other refusals through
+ * {@link recordExternalWakeRefusal}.
+ */
+export function acceptExternalWakeAnswer(
+	db: Database,
+	row: Pick<DurableWorkRow, "id" | "kind" | "payload" | "ref_id" | "source_site" | "claim_token">,
+	siteId: string,
+	logger: ExternalWakeAnswerLogger,
+	now = new Date().toISOString(),
+): ExternalWakeAnswer {
+	const outcome = withTx(
+		db,
+		(): ExternalWakeAnswer => {
+			if (!row.claim_token || !acknowledgeDurableWork(db, row.id, row.claim_token))
+				return { accepted: false, reason: "lost_claim" };
+			const body = answerBody(row.payload);
+			if (!body || (row.kind !== "result" && row.kind !== "error"))
+				return { accepted: false, reason: "unreadable" };
+			const wakeId = row.ref_id ?? "";
+			const entry = wakeId ? readExternalWakeSend(db, wakeId) : null;
+			if (!entry) return { accepted: false, reason: "no_record" };
+			if (!ANSWERABLE_SEND_STATES.includes(entry.state))
+				return { accepted: false, reason: "settled" };
+			if (!entry.route_site_id || entry.route_site_id !== row.source_site)
+				return { accepted: false, reason: "wrong_host" };
+			if (row.kind === "error") {
+				const error = errorPayloadSchema.safeParse(body);
+				if (!error.success) return { accepted: false, reason: "unreadable" };
+				if (error.data.code === "external_wake_refused") {
+					if (error.data.reason === "erased") {
+						settleErasedExternalWake(db, wakeId, siteId, now);
+						return { accepted: true, outcome: "erased", body };
+					}
+					const settled = recordExternalWakeRefusal(db, wakeId, error.data, now);
+					// A refusal is written before any turn starts, so nothing else tells a
+					// message turn's thread. Task/aux waiters report it themselves.
+					if (entry.turn_kind === "message")
+						writeExternalWakeAlert(
+							db,
+							entry.thread_id,
+							EXTERNAL_WAKE_NOT_COMPLETED_TEXT,
+							siteId,
+							now,
+						);
+					return {
+						accepted: true,
+						outcome: settled === "stale" ? "stale" : "refused",
+						body,
+					};
+				}
+			}
+			const text = (value: unknown) => (typeof value === "string" ? value : null);
+			db.run(
+				`UPDATE external_wake_sends SET state = 'result_received', transfer_token = NULL, modified_at = ?,
+				 answer_kind = ?, turn_id = ?, answer_status = ?, final_message_id = ?
+				 WHERE wake_id = ? AND state = ?`,
+				[
+					now,
+					row.kind,
+					text(body.turn_id),
+					text(body.status),
+					text(body.final_message_id),
+					wakeId,
+					entry.state,
+				],
+			);
+			return { accepted: true, outcome: row.kind === "result" ? "result" : "failed", body };
+		},
+		{ immediate: true },
+	);
+	if (!outcome.accepted)
+		logger.warn("[relay] External wake answer dropped", {
+			wakeId: row.ref_id,
+			answerId: row.id,
+			kind: row.kind,
+			sourceSite: row.source_site,
+			reason: outcome.reason,
+		});
+	return outcome;
+}
+
+function answerBody(payload: string): Record<string, unknown> | null {
+	try {
+		const parsed = JSON.parse(payload) as unknown;
+		return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+			? (parsed as Record<string, unknown>)
+			: null;
+	} catch {
+		return null;
+	}
 }
 
 /**

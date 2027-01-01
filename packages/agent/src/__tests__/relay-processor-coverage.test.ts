@@ -890,7 +890,7 @@ describe("RelayProcessor - handleNotifyWakeup", () => {
 		const { written } = await handleClaimed(id);
 		expect(link(id)?.state).toBe("finished");
 		const body = JSON.parse(readResponse(db, id, "result")?.payload ?? "{}");
-		expect(body).toEqual({ wake_id: id, turn_id: "t-1", status: "ok" });
+		expect(body).toEqual({ wake_id: id, turn_id: "t-1", status: "ok", final_message_id: null });
 		expect(JSON.parse(link(id)?.outcome ?? "{}")).toEqual({ kind: "result", body });
 		expect(written).toHaveLength(1);
 	});
@@ -906,6 +906,55 @@ describe("RelayProcessor - handleNotifyWakeup", () => {
 		await handleClaimed(id);
 		expect(JSON.parse(readResponse(db, id, "result")?.payload ?? "{}")).toEqual(outcome.body);
 		expect(link(id)?.state).toBe("finished");
+	});
+
+	// Step 6: every answer to an external wake lives 7 days; other responses keep 5 minutes.
+	const lifetime = (id: string, kind: "result" | "error") => {
+		const row = db
+			.query("SELECT created_at, expires_at FROM durable_work WHERE ref_id = ? AND kind = ?")
+			.get(id, kind) as { created_at: string; expires_at: string } | null;
+		return row ? Date.parse(row.expires_at) - Date.parse(row.created_at) : null;
+	};
+	const WEEK = 7 * 24 * 60 * 60 * 1000;
+
+	it("sends the answer of a settled link with the 7 day expiry", async () => {
+		const id = randomUUID();
+		queueWake(id);
+		const outcome = { kind: "result", body: { wake_id: id, turn_id: "t-9", status: "ok" } };
+		db.run(
+			"INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, turn_id, outcome, claimed_at, settled_at) VALUES (?, 'thread-x', ?, 'finished', 't-9', ?, 'x', 'x')",
+			[id, SITE, JSON.stringify(outcome)],
+		);
+		await handleClaimed(id);
+		expect(lifetime(id, "result")).toBe(WEEK);
+	});
+
+	it("sends a refusal with the 7 day expiry", async () => {
+		const id = randomUUID();
+		queueWake(id);
+		await handleClaimed(id);
+		expect(lifetime(id, "error")).toBe(WEEK);
+	});
+
+	it("keeps the 5 minute expiry on a response to any other request", async () => {
+		const processor = new RelayProcessor(
+			db,
+			SITE,
+			new Map<string, MCPClient>(),
+			makeRouter(),
+			createMockLogger(),
+			createMockEventBus(),
+		);
+		const id = randomUUID();
+		insertDurableRequest(db, {
+			id,
+			kind: "inference",
+			payload: JSON.stringify({ model: "test-model", segments: [], nowMs: 0 }),
+		});
+		const handle = processor.start(10);
+		await waitFor(() => readResponse(db, id, "error") !== null);
+		handle.stop();
+		expect(lifetime(id, "error")).toBe(5 * 60 * 1000);
 	});
 
 	it("rolls the refusal back with its reply: a throwing writeResponse leaves no rows, emits nothing", async () => {

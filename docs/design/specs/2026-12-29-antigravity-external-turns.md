@@ -291,7 +291,13 @@ An **external turn** is one turn whose agent loop is run by a separate agent har
 
 **R-ET71.** A task or auxiliary run that moves under R-ET70 shall stay owned by the host that started it, which shall receive its result or its failure.
 
-**R-ET72.** When a turn that belongs to a task or auxiliary run ends, the leader shall reply to the wake with the turn's ID, status, and final text. When the leader is no longer live before it replies, the starting host shall treat the run as interrupted.
+**R-ET72.** When a turn that belongs to a task or auxiliary run ends, the leader shall reply to the wake with the turn's ID, its status, and the ID of its final message. The reply shall not carry the message's text; the starting host shall read it from the synchronized message. When the leader is no longer live before it replies, the starting host shall treat the run as interrupted.
+
+**R-ET171.** After it receives the reply of R-ET72, the starting host shall wait for the final message to arrive by synchronization until the message arrives or 10 minutes have passed, whichever comes first.
+
+**R-ET172.** When the final message named in the reply has been erased, the starting host shall return it in its erased state, and shall not return text from any other source.
+
+**R-ET173.** When the final message has not arrived within the time of R-ET171, the starting host shall treat the run as interrupted and shall not start the turn again.
 
 **R-ET73.** The time limit of a task or auxiliary run shall stay with the starting host. When it is reached, the starting host shall stop the turn as a user's stop does (#1077).
 
@@ -525,7 +531,7 @@ The existing `notify_wakeup` kind is extended, and the existing `result` and `er
 |---|---|---|
 | `notify_wakeup` | starting host → route host | `model`, `route_id`, `thinking_level`, the owner, agent, tools, and file read scope of R-ET76, `triggers` (message ID, client ID, sequence), and `context` (the parts of R-ET78) |
 | `notify_wakeup` | route host → starting host | `continues` (turn ID) and `records` (the rows of R-ET36) |
-| `result`, `error` | route host → starting host | turn ID, status, and final text (R-ET72) |
+| `result`, `error` | route host → starting host | turn ID, status, and ID of the final message (R-ET72) |
 
 The existing inference request gains an optional `output_schema`. The prompt still states the schema, so a host that ignores the field returns an answer that the caller can check.
 
@@ -788,6 +794,14 @@ The harness reads its login from a file, and the commands it runs can read the s
 Bound accepts it. The harness cannot be changed to hide the login without breaking the vendor's terms (*good standing even over control*). A general solution, in which the network relay inserts the real credential and the guest never holds it, is specified separately (#1062).
 
 The cost is that a hostile command in an external turn can steal this login, in any thread whose loop has `bms_bash`. The exception covers this login only.
+
+### 7.13 What the reply to a wake carries
+
+The host that ran a turn answers the wake. Its answer can carry the final text, or only the IDs that name it.
+
+Bound sends the IDs. The final message already reaches every host by synchronization, and a redaction reaches it there. Text carried in the reply would be a second copy that a redaction does not find, and it could return after the message was erased (*certainty even over availability*). A message that never arrives ends the run as interrupted, because starting it again can repeat its work (R-ET82).
+
+The cost is that the starting host waits for synchronization, and a run whose message is slow to arrive ends as interrupted although it completed.
 
 ---
 

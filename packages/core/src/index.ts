@@ -235,12 +235,24 @@ export {
 	type WorkRetirementRule,
 } from "./durable-work";
 export {
+	awaitExternalWakeOutcome,
+	consumeExternalWakeAnswers,
+	EXTERNAL_WAKE_FINAL_MESSAGE_WAIT_MS,
+	type ExternalWakeFinalMessage,
+	ExternalWakeMessageSweep,
+	type ExternalWakeWaitOptions,
+	type ExternalWakeWaitOutcome,
+} from "./external-wake-answers";
+export {
 	drainExternalWakeErasures,
 	drainExternalWakeErasuresAfterCommit,
 } from "./external-wake-erasures";
 export {
+	acceptExternalWakeAnswer,
 	classifyExternalWake,
 	EXTERNAL_WAKE_MIN_VERSION,
+	type ExternalWakeAnswer,
+	type ExternalWakeAnswerDrop,
 	type ExternalWakeGate,
 	type ExternalWakeOutcome,
 	type ExternalWakeSend,
@@ -254,10 +266,15 @@ export {
 	withdrawExternalWake,
 } from "./external-wake-sends";
 export {
+	answerExternalWake,
+	EXTERNAL_TURN_INTERRUPTED_MODIFIED_AT,
+	EXTERNAL_TURN_INTERRUPTED_TEXT,
+	EXTERNAL_WAKE_ANSWER_TTL_MS,
 	EXTERNAL_WAKE_ERASED_REASON,
 	EXTERNAL_WAKE_STALE_REASON,
 	type ExternalWakeOutcomeRecord,
 	type ExternalWakeTurnRow,
+	externalTurnInterruptedNoticeId,
 	interruptExternalWakeTurn,
 	parseExternalWakeOutcome,
 	readExternalWakeTurn,

@@ -25,6 +25,7 @@ import {
 	listInterruptedToolUseThreadIds,
 	listThreadsWithPendingClientToolCalls,
 	normalizeEdgeRelations,
+	recoverOpenExternalTurns,
 	resetProcessingClientToolCalls,
 	resetProcessingDurableWork,
 	resetTransferringLocalDurableWork,
@@ -424,6 +425,14 @@ export async function initBootstrap(
 		// than re-running them (re-running could replay delivered output).
 		// R-ET113: erasures recorded before a crash act on queued external wakes now.
 		drainExternalWakeErasures(appContext.db, appContext.siteId);
+		// R-ET165: this host's open external turns from before the restart are aborted and
+		// their wakes answered as interrupted, before any work is claimed.
+		const externalTurnsRecovered = recoverOpenExternalTurns(appContext.db, appContext.siteId);
+		if (externalTurnsRecovered.aborted > 0 || externalTurnsRecovered.answered > 0) {
+			appContext.logger.info(
+				`[recovery] Aborted ${externalTurnsRecovered.aborted} external turn(s) left open by the previous process; answered ${externalTurnsRecovered.answered} external wake(s)`,
+			);
+		}
 		const durableDispatchReset = resetProcessingDurableWork(
 			appContext.db,
 			"local",

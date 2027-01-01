@@ -126,6 +126,40 @@ export function readDurableResponseByRefId(
 	);
 }
 
+/**
+ * Step 6: pending `result`/`error` rows targeted at self whose `ref_id` has a
+ * sent-wake record on this host, oldest first. Responses without a record are
+ * never returned, so a native awaiter's row is left for it.
+ */
+export function listPendingExternalWakeAnswers(
+	db: Database,
+	ownSiteId: string,
+	wakeId?: string,
+): Array<{ id: string }> {
+	let query = queryBuilder
+		.selectFrom("durable_work")
+		.select("id")
+		.where("target_site_id", "=", ownSiteId)
+		.where("claim_state", "=", "pending")
+		.where("kind", "in", ["result", "error"])
+		.where("ref_id", "in", (eb) => eb.selectFrom("external_wake_sends").select("wake_id"));
+	if (wakeId !== undefined) query = query.where("ref_id", "=", wakeId);
+	return getAll(db, query.orderBy("created_at", "asc"));
+}
+
+/**
+ * Step 6: message-turn send records still awaiting an answer (`sending`,
+ * `accepted`, `uncertain`), for the starting host's sweep. One read of the
+ * local ledger; an empty ledger returns at once.
+ */
+export function listUnansweredMessageWakes(db: Database): Array<{ wake_id: string }> {
+	return db
+		.query<{ wake_id: string }, []>(
+			"SELECT wake_id FROM external_wake_sends WHERE turn_kind = 'message' AND state IN ('sending', 'accepted', 'uncertain') ORDER BY created_at",
+		)
+		.all();
+}
+
 /** All pending durable response rows targeted at self for `streamId`, oldest first. */
 export function readDurableResponsesByStreamId(
 	db: Database,

@@ -4,19 +4,23 @@ import {
 	acknowledgeBatch,
 	acknowledgeDurableWork,
 	acknowledgeToolResultForCall,
+	answerExternalWake,
 	claimAndConsumeDurableWorkByIds,
 	claimDurableWorkByIds,
 	claimLocalDurableWork,
 	claimLocalDurableWorkOutsideKinds,
 	claimPending,
+	consumeExternalWakeAnswers,
 	DEFERRED_ACK_KINDS,
 	DURABLE_WORK_MAX_ATTEMPTS,
 	type DurableWorkRow,
 	deadLetterClaimedDurableWork,
+	EXTERNAL_WAKE_ANSWER_TTL_MS,
 	EXTERNAL_WAKE_ERASED_REASON,
 	EXTERNAL_WAKE_STALE_REASON,
 	type ExecutorRunPolicy,
 	type ExecutorRunResult,
+	ExternalWakeMessageSweep,
 	emitDurableWorkWritten,
 	enqueueClientToolCall,
 	enqueueMessage,
@@ -50,7 +54,6 @@ import {
 	recordRelayCycle,
 	releaseDurableWorkClaim,
 	reopenIntakeAwaitingSync,
-	settleExternalWakeTurn,
 	startThreadRun,
 	stubExternalWakeText,
 	type ThreadExecutor,
@@ -826,12 +829,39 @@ export class RelayProcessor {
 		return this.activeInferenceStreams.size;
 	}
 
+	/** Step 6: consume answers to wakes this host sent; a failure is logged, never thrown into a lane. */
+	private consumeExternalWakeAnswersSafely(wakeId?: string): void {
+		try {
+			consumeExternalWakeAnswers(this.db, this.siteId, this.logger, wakeId);
+		} catch (error) {
+			this.logger.error("External wake answer consumer failed", { error, wakeId });
+		}
+	}
+
 	start(
 		pollIntervalMs: number = DEFAULT_POLL_INTERVAL_MS,
 		scheduler?: SchedulerLike,
 	): { stop: () => void } {
 		this.recoverInterruptedInference();
+		this.consumeExternalWakeAnswersSafely();
 		const sub = new Subscription();
+		// Step 6 (R-ET82): message turns whose route host is gone, or whose outcome is
+		// uncertain, are settled interrupted; one pass at start, then on the election's cadence.
+		const messageSweep = new ExternalWakeMessageSweep(this.db, this.siteId, this.logger);
+		const runMessageSweep = () => {
+			try {
+				messageSweep.run();
+			} catch (error) {
+				this.logger.error("External wake message sweep failed", { error });
+			}
+		};
+		runMessageSweep();
+		sub.add(
+			(scheduler
+				? interval(messageSweep.intervalMs, scheduler)
+				: interval(messageSweep.intervalMs)
+			).subscribe(runMessageSweep),
+		);
 
 		// Durable lanes: interval + event-driven wakeup. `relay:inbox` fires when
 		// the transport lands a row for this host, so incoming work is claimed
@@ -950,6 +980,15 @@ export class RelayProcessor {
 		sub.add(control$.subscribe());
 		sub.add(inference$.subscribe());
 		sub.add(prune$.subscribe());
+		// Step 6 (R-ET37): answers to wakes this host sent. Only ref_ids with a
+		// sent-wake record are read, so native awaiters keep their responses.
+		sub.add(
+			fromEventBus(this.eventBus, "relay:inbox")
+				.pipe(
+					filter((event) => (event.kind === "result" || event.kind === "error") && !!event.ref_id),
+				)
+				.subscribe((event) => this.consumeExternalWakeAnswersSafely(event.ref_id)),
+		);
 		sub.add(
 			fromEventBus(this.eventBus, "changelog:written").subscribe((event) => {
 				if (this.parkedIntake.size === 0) return;
@@ -2291,7 +2330,12 @@ export class RelayProcessor {
 				const resent = withTx(
 					this.db,
 					() => {
-						const written = this.writeResponse(entry, recorded.kind, JSON.stringify(recorded.body));
+						const written = this.writeResponse(
+							entry,
+							recorded.kind,
+							JSON.stringify(recorded.body),
+							EXTERNAL_WAKE_ANSWER_TTL_MS,
+						);
 						if (textless) stubExternalWakeText(this.db, entry.id);
 						return written;
 					},
@@ -2314,18 +2358,18 @@ export class RelayProcessor {
 							: undefined;
 						// Still running (or its record is not here): change nothing, send nothing.
 						if (!status || status === "open") return null;
-						const body = { wake_id: entry.id, turn_id: turnId, status };
-						const settled = settleExternalWakeTurn(
-							this.db,
-							entry.id,
-							"finished",
-							JSON.stringify({ kind: "result", body }),
-						);
-						return settled ? this.writeResponse(entry, "result", JSON.stringify(body)) : null;
+						const body = { wake_id: entry.id, turn_id: turnId, status, final_message_id: null };
+						return answerExternalWake(this.db, {
+							wakeId: entry.id,
+							state: "finished",
+							outcome: { kind: "result", body },
+							siteId: this.siteId,
+							write: this.externalAnswerWriter(entry),
+						});
 					},
 					{ immediate: true },
 				);
-				if (answered) emitDurableWorkWritten([answered]);
+				if (answered?.reply) emitDurableWorkWritten([answered.reply]);
 				this.logger.info("[relay] Repeated external wake for an open turn", {
 					entryId: entry.id,
 					answered: answered !== null,
@@ -2359,24 +2403,26 @@ export class RelayProcessor {
 			};
 			// The refusal and the link's record of it commit together, so a repeat sends it again.
 			// A link that cannot take the refusal (gone, or no longer claimed) gets no reply.
+			// Step 6: answerExternalWake writes the single answer with the long external expiry.
 			const refused = withTx(
 				this.db,
 				() => {
-					const settled = settleExternalWakeTurn(
-						this.db,
-						entry.id,
-						"refused",
-						JSON.stringify({ kind: "error", body }),
-					);
+					const answered = answerExternalWake(this.db, {
+						wakeId: entry.id,
+						state: "refused",
+						outcome: { kind: "error", body },
+						siteId: this.siteId,
+						write: this.externalAnswerWriter(entry),
+					});
 					// Step 5: a (late resend of an) erased or stale wake keeps no text here.
-					if (settled && (erased || check?.reason === EXTERNAL_WAKE_STALE_REASON))
+					if (answered && (erased || check?.reason === EXTERNAL_WAKE_STALE_REASON))
 						stubExternalWakeText(this.db, entry.id);
-					return settled ? this.writeResponse(entry, "error", JSON.stringify(body)) : null;
+					return answered;
 				},
 				{ immediate: true },
 			);
-			if (refused) emitDurableWorkWritten([refused]);
-			else
+			if (refused?.reply) emitDurableWorkWritten([refused.reply]);
+			else if (!refused)
 				this.logger.warn("[relay] External wake refusal not recorded: link not claimed", {
 					entryId: entry.id,
 				});
@@ -3748,10 +3794,19 @@ export class RelayProcessor {
 		}
 	}
 
+	/** Step 6: writes an external wake's single answer through writeResponse, with the long external expiry. */
+	private externalAnswerWriter(
+		requestEntry: RelayInboxEntry,
+	): NonNullable<Parameters<typeof answerExternalWake>[1]["write"]> {
+		return (_db, _wakeId, _source, _site, kind, body) =>
+			this.writeResponse(requestEntry, kind, JSON.stringify(body), EXTERNAL_WAKE_ANSWER_TTL_MS);
+	}
+
 	private writeResponse(
 		requestEntry: RelayInboxEntry | RelayOutboxEntry,
 		kind: "result" | "error",
 		payload: string,
+		timeoutMs = 5 * 60 * 1000,
 	): { id: string; target_site_id: string } | null {
 		const targetSiteId = requestEntry.source_site_id;
 		if (!targetSiteId) {
@@ -3768,7 +3823,7 @@ export class RelayProcessor {
 			idempotencyKey: `response:${requestEntry.id}`,
 			streamId: requestEntry.stream_id ?? undefined,
 			payload,
-			timeoutMs: 5 * 60 * 1000,
+			timeoutMs,
 			traceContext:
 				serializeRelayTraceCarrier(parseTraceCarrier(requestEntry.trace_context)) ?? undefined,
 			topologyRole: this.appCtx ? resolveTopologyRole(this.appCtx.optionalConfig) : undefined,

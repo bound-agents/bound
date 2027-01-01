@@ -1,8 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { isExternalNotifyWakeup } from "@bound/shared";
+import { BOUND_NAMESPACE, deterministicUUID, isExternalNotifyWakeup } from "@bound/shared";
 import { insertMessageRow, updateRowIf, withTx } from "./change-log";
-import { insertDurableWork, LOCAL_WORK_TARGET } from "./durable-work";
+import { emitDurableWorkWritten, insertDurableWork, LOCAL_WORK_TARGET } from "./durable-work";
+import { findMessageById } from "./repositories/messages";
 
 /**
  * Route-host link from an external wake to its turn (Antigravity piece 13, step 3;
@@ -170,24 +171,50 @@ export function linkExternalWakeTurns(
 	return true;
 }
 
-/** Inside endExternalTurn's transaction: the turn's link takes its outcome. */
+/** Open links (turn started, outcome not fixed), optionally for one turn. */
+export function listOpenExternalWakeTurns(
+	db: Database,
+	turnId?: string,
+): Array<{ wake_id: string; turn_id: string | null }> {
+	return turnId === undefined
+		? db
+				.query<{ wake_id: string; turn_id: string | null }, []>(
+					"SELECT wake_id, turn_id FROM external_wake_turns WHERE state = 'open' ORDER BY claimed_at, wake_id",
+				)
+				.all()
+		: db
+				.query<{ wake_id: string; turn_id: string | null }, [string]>(
+					"SELECT wake_id, turn_id FROM external_wake_turns WHERE turn_id = ? AND state = 'open'",
+				)
+				.all(turnId);
+}
+
+/**
+ * Inside endExternalTurn's transaction: the turn's link takes its outcome and the
+ * single answer (R-ET72: turn ID, status, final message ID; never the text).
+ */
 export function finishExternalWakeTurnByTurn(
 	db: Database,
 	turnId: string,
 	status: string,
+	finalMessageId: string | null,
+	siteId: string,
 	now: string,
+	replies: AnswerRow[],
 ): void {
-	const link = db
-		.query<{ wake_id: string }, [string]>(
-			"SELECT wake_id FROM external_wake_turns WHERE turn_id = ? AND state = 'open'",
-		)
-		.get(turnId);
-	if (!link) return;
-	const outcome: ExternalWakeOutcomeRecord = {
-		kind: "result",
-		body: { wake_id: link.wake_id, turn_id: turnId, status },
-	};
-	settleExternalWakeTurn(db, link.wake_id, "finished", JSON.stringify(outcome), now);
+	for (const link of listOpenExternalWakeTurns(db, turnId)) {
+		const answered = answerExternalWake(db, {
+			wakeId: link.wake_id,
+			state: "finished",
+			outcome: {
+				kind: "result",
+				body: { wake_id: link.wake_id, turn_id: turnId, status, final_message_id: finalMessageId },
+			},
+			siteId,
+			now,
+		});
+		if (answered?.reply) replies.push(answered.reply);
+	}
 }
 
 /** Optional `reason` on the `external_wake_refused` error payload for an erasure. */
@@ -231,45 +258,185 @@ export function refuseErasedExternalWake(
 			[row.id, externalThreadId(row.payload) ?? "", row.source_site, outcome, now, now],
 		);
 	}
-	if (!row.source_site) return null;
-	const target = row.source_site === siteId ? LOCAL_WORK_TARGET : row.source_site;
-	const inserted = insertDurableWork(db, {
-		id: randomUUID(),
-		target_site_id: target,
-		kind: "error",
-		payload: JSON.stringify(body),
-		idempotency_key: `response:${row.id}`,
-		expires_at: new Date(Date.parse(now) + 5 * 60 * 1000).toISOString(),
-		ref_id: row.id,
-		source_site: siteId,
-	});
-	if (!inserted) return null;
-	const written = db
-		.query<{ id: string }, [string, string]>(
-			"SELECT id FROM durable_work WHERE kind = 'error' AND idempotency_key = ? AND ref_id = ?",
-		)
-		.get(`response:${row.id}`, row.id);
-	return written ? { id: written.id, target_site_id: target } : null;
+	const reply = writeExternalWakeAnswer(db, row.id, row.source_site, siteId, "error", body, now);
+	return reply ?? null;
 }
 
-const EXTERNAL_WAKE_INTERRUPTED_TEXT =
-	"The external turn for this wake was interrupted and will not be started again.";
+/** R-ET168: the fixed text of the interruption notice, the same on every host. */
+export const EXTERNAL_TURN_INTERRUPTED_TEXT =
+	"An external turn for this thread was interrupted: its outcome is unknown and it will not be started again.";
 
 /**
- * R-ET82 settlement of an `open` link whose turn will never report (the R-ET165
- * startup step, not yet built, for a turn a crash left open). No turn starts. In
- * one transaction an open turn record becomes `aborted`, the thread gets one alert,
- * and the link is fixed as `finished` with status `interrupted`, so every later
- * repeat sends that same outcome. The caller writes the reply in the same
- * transaction. Null when the link is missing, only claimed, or settled.
+ * R-ET168: the notice's message ID, derived from the wake ID (or, for a turn with
+ * no wake, the turn ID). The starting host and the route host derive the same ID,
+ * so their two writes are one synced row.
+ */
+export function externalTurnInterruptedNoticeId(key: string): string {
+	return deterministicUUID(BOUND_NAMESPACE, `external-turn-interrupted:${key}`);
+}
+
+/**
+ * R-ET168: the notice's `modified_at`, fixed and the same on every host. Both hosts
+ * may write the notice, the second without having seen the first host's redaction or
+ * soft deletion; every such erasure is stamped later than this, so last-writer-wins
+ * keeps it. Equal versions from two writers are not applied over each other on
+ * replay; the consistency pull (ties go to the peer) then makes them one row.
+ * `created_at` stays the real time, which orders the thread.
+ */
+export const EXTERNAL_TURN_INTERRUPTED_MODIFIED_AT = "2000-01-01T00:00:00.000Z";
+
+/**
+ * R-ET168: the one notice that an external turn was interrupted (live threads
+ * only). Runs in the caller's transaction. Writes nothing when a row with the
+ * notice's ID exists in any state, so a second writer adds no row and a deleted
+ * or redacted notice is never brought back.
+ */
+export function noteExternalTurnInterrupted(
+	db: Database,
+	threadId: string,
+	key: string,
+	siteId: string,
+	now: string,
+): void {
+	const id = externalTurnInterruptedNoticeId(key);
+	if (findMessageById(db, id)) return;
+	const thread = db
+		.query<{ id: string }, [string]>("SELECT id FROM threads WHERE id = ? AND deleted = 0")
+		.get(threadId);
+	if (!thread) return;
+	insertMessageRow(
+		db,
+		{
+			id,
+			thread_id: threadId,
+			role: "alert",
+			content: EXTERNAL_TURN_INTERRUPTED_TEXT,
+			model_id: null,
+			tool_name: null,
+			created_at: now,
+			modified_at: EXTERNAL_TURN_INTERRUPTED_MODIFIED_AT,
+			host_origin: siteId,
+			deleted: 0,
+			exit_code: null,
+			metadata: null,
+		},
+		siteId,
+	);
+}
+
+/**
+ * Expiry of a route host's answer to an external wake (step 6). A native response
+ * lives 5 minutes because its caller waits in memory; the starting host of an
+ * external wake reads its answer from the queue, possibly after being down for
+ * hours (a laptop closed overnight or over a weekend). Seven days outlasts that;
+ * past it the expiry sweep dead-letters the row and the starting host treats the
+ * run as interrupted (R-ET72), which is also what it does without an answer.
+ */
+export const EXTERNAL_WAKE_ANSWER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export type AnswerRow = { id: string; target_site_id: string };
+
+/** The single answer row for a wake (`response:<wake id>` fences a second one). */
+function writeExternalWakeAnswer(
+	db: Database,
+	wakeId: string,
+	sourceSite: string | null,
+	siteId: string,
+	kind: "result" | "error",
+	body: Record<string, unknown>,
+	now: string,
+): AnswerRow | null {
+	if (!sourceSite) return null;
+	const target = sourceSite === siteId ? LOCAL_WORK_TARGET : sourceSite;
+	const id = randomUUID();
+	const inserted = insertDurableWork(db, {
+		id,
+		target_site_id: target,
+		kind,
+		payload: JSON.stringify(body),
+		idempotency_key: `response:${wakeId}`,
+		expires_at: new Date(Date.parse(now) + EXTERNAL_WAKE_ANSWER_TTL_MS).toISOString(),
+		ref_id: wakeId,
+		source_site: siteId,
+	});
+	return inserted ? { id, target_site_id: target } : null;
+}
+
+export interface AnswerExternalWakeInput {
+	wakeId: string;
+	/** `refused` settles a `claimed` link, `finished` an `open` one. */
+	state: "finished" | "refused";
+	outcome: ExternalWakeOutcomeRecord;
+	siteId: string;
+	now?: string;
+	/** Test seam: replaces the answer write. */
+	write?: typeof writeExternalWakeAnswer;
+}
+
+/**
+ * Step 6: settle a link and write its single answer in one immediate transaction
+ * (R-ET72, R-ET82). The stored outcome and the answer carry the same fields. Null,
+ * writing nothing, when the link is missing or cannot take the state, so a link is
+ * answered once. The answer is announced after the commit; inside a caller's
+ * transaction the caller announces the returned `reply` after its own commit.
+ */
+export function answerExternalWake(
+	db: Database,
+	input: AnswerExternalWakeInput,
+): { outcome: ExternalWakeOutcomeRecord; reply: AnswerRow | null } | null {
+	const now = input.now ?? new Date().toISOString();
+	const write = input.write ?? writeExternalWakeAnswer;
+	const outer = db.inTransaction;
+	const result = withTx(
+		db,
+		() => {
+			const link = readExternalWakeTurn(db, input.wakeId);
+			if (!link) return null;
+			const settled = settleExternalWakeTurn(
+				db,
+				input.wakeId,
+				input.state,
+				JSON.stringify(input.outcome),
+				now,
+			);
+			if (!settled) return null;
+			const reply = write(
+				db,
+				input.wakeId,
+				link.source_site,
+				input.siteId,
+				input.outcome.kind,
+				input.outcome.body,
+				now,
+			);
+			return { outcome: input.outcome, reply };
+		},
+		{ immediate: true },
+	);
+	if (!outer && result?.reply) emitDurableWorkWritten([result.reply]);
+	return result;
+}
+
+/**
+ * R-ET82 settlement of an `open` link whose turn will never report (a turn record
+ * that is missing, or that the R-ET165 startup step finds still open). No turn
+ * starts. In one transaction an open turn record becomes `aborted`, the thread gets
+ * one alert, and the link is fixed as `finished` with status `interrupted` together
+ * with its single answer (answerExternalWake), so every later repeat sends that same
+ * outcome. Null when the link is missing, only claimed, or settled. The answer is
+ * pushed to `replies` when given (the caller announces it after its commit);
+ * otherwise it is announced here after the commit when no outer transaction is open.
  */
 export function interruptExternalWakeTurn(
 	db: Database,
 	wakeId: string,
 	siteId: string,
 	now = new Date().toISOString(),
+	replies?: AnswerRow[],
 ): ExternalWakeOutcomeRecord | null {
-	return withTx(
+	const outer = db.inTransaction;
+	const collected: AnswerRow[] = [];
+	const result = withTx(
 		db,
 		() => {
 			const link = readExternalWakeTurn(db, wakeId);
@@ -277,38 +444,25 @@ export function interruptExternalWakeTurn(
 			if (link.turn_id) {
 				updateRowIf(db, "turns", link.turn_id, { status: "open" }, { status: "aborted" }, siteId);
 			}
-			const thread = db
-				.query<{ id: string }, [string]>("SELECT id FROM threads WHERE id = ? AND deleted = 0")
-				.get(link.thread_id);
-			if (thread) {
-				insertMessageRow(
-					db,
-					{
-						id: randomUUID(),
-						thread_id: link.thread_id,
-						role: "alert",
-						content: EXTERNAL_WAKE_INTERRUPTED_TEXT,
-						model_id: null,
-						tool_name: null,
-						created_at: now,
-						modified_at: now,
-						host_origin: siteId,
-						deleted: 0,
-						exit_code: null,
-						metadata: null,
-					},
-					siteId,
-				);
-			}
+			noteExternalTurnInterrupted(db, link.thread_id, wakeId, siteId, now);
 			const outcome: ExternalWakeOutcomeRecord = {
 				kind: "result",
 				body: { wake_id: wakeId, turn_id: link.turn_id, status: "interrupted" },
 			};
-			if (!settleExternalWakeTurn(db, wakeId, "finished", JSON.stringify(outcome), now)) {
-				throw new Error("external wake link settled concurrently");
-			}
+			const answered = answerExternalWake(db, {
+				wakeId,
+				state: "finished",
+				outcome,
+				siteId,
+				now,
+			});
+			if (!answered) throw new Error("external wake link settled concurrently");
+			if (answered.reply) collected.push(answered.reply);
 			return outcome;
 		},
 		{ immediate: true },
 	);
+	if (replies) replies.push(...collected);
+	else if (!outer) emitDurableWorkWritten(collected);
+	return result;
 }

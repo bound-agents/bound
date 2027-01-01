@@ -919,6 +919,12 @@ describe("initBootstrap — crash recovery branches", () => {
 				now,
 			],
 		);
+		// R-ET165: an external turn of this host left open by the crash.
+		const openTurnId = randomUUID();
+		first.appContext.db.run(
+			"INSERT INTO turns (id, thread_id, model_id, tokens_in, tokens_out, created_at, modified_at, status, host_origin, deleted) VALUES (?, ?, 'm', 0, 0, ?, ?, 'open', ?, 0)",
+			[openTurnId, threadId, now, now, siteId],
+		);
 		first.removePidFile();
 		first.appContext.db.close();
 
@@ -951,6 +957,10 @@ describe("initBootstrap — crash recovery branches", () => {
 			)
 			.get(orphanId) as { conn: string | null } | null;
 		expect(orphan?.conn).toBeNull();
+		const turn = db.query("SELECT status FROM turns WHERE id = ?").get(openTurnId) as {
+			status: string;
+		} | null;
+		expect(turn?.status).toBe("aborted");
 	});
 
 	it("logs 'no crashed tasks' and completes when there is nothing to recover", async () => {
