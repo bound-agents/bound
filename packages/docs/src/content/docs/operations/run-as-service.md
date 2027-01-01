@@ -202,7 +202,8 @@ The upgrade runs these steps in order and stops at the first failure:
    and names the volume, the bytes it needs, and the bytes available. A rollout that stops here
    halts with the same message.
 4. Check the new binary against a copy of the live database, so a release that cannot start on
-   this database fails before the service is touched.
+   this database fails before the service is touched. The copy is made inside the data
+   directory, so the volume holding `bound.db` needs room for it.
 5. Replace the installed binaries, keeping each previous binary as `<binary>.prev`.
 6. Restart the daemon under the supervisor, wait until the new daemon has stayed up for 10
    seconds, then wait up to two minutes for its web server to answer `GET /api/status`. The

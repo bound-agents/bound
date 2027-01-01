@@ -29,6 +29,7 @@ import {
 	chmodSync,
 	copyFileSync,
 	existsSync,
+	lstatSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
@@ -962,7 +963,11 @@ function onSameVolume(a: string, b: string): boolean {
 /** What `preflight` needs: the preflight runner, plus where and how it checks space for the copy. */
 interface PreflightDeps {
 	runPreflight: ServiceUpgradeDeps["runPreflight"];
-	/** Where the scratch directory for the copy is created. Defaults to tmpdir(). */
+	/**
+	 * Where the scratch directory for the copy is created. Defaults to the data
+	 * directory, so the copy lands on the volume holding `bound.db` (#1115), or
+	 * to tmpdir() while the data directory does not exist yet.
+	 */
 	scratchRoot?: string;
 	/** Free bytes on the volume holding a directory, or null when unreadable. */
 	freeSpace?: (dir: string) => number | null;
@@ -970,12 +975,60 @@ interface PreflightDeps {
 	sameVolume?: (a: string, b: string) => boolean;
 }
 
+/** Name prefix of the preflight's scratch directories (#1115). */
+const PREFLIGHT_SCRATCH_PREFIX = ".bound-upgrade-preflight-";
+/** File in a scratch directory naming the pid of the preflight that owns it. */
+const PREFLIGHT_OWNER_FILE = "owner.pid";
+/** Age past which a scratch directory with no readable owner counts as abandoned. */
+const UNOWNED_SCRATCH_MAX_AGE_MS = 60 * 60 * 1000;
+
+/**
+ * Removes scratch directories an earlier preflight left in `root` when it
+ * crashed (#1115). A directory is removed when the pid in its owner file is no
+ * longer alive, or, with no readable owner file, when it is older than an
+ * hour. Symlinks, plain files, and entries without the prefix are left alone,
+ * as is anything that cannot be removed.
+ */
+function sweepStalePreflightScratch(root: string, now: number): void {
+	let names: string[];
+	try {
+		names = readdirSync(root);
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		if (!name.startsWith(PREFLIGHT_SCRATCH_PREFIX)) continue;
+		const dir = join(root, name);
+		try {
+			const stats = lstatSync(dir);
+			if (!stats.isDirectory()) continue;
+			let owner: number | null = null;
+			try {
+				const parsed = Number.parseInt(readFileSync(join(dir, PREFLIGHT_OWNER_FILE), "utf-8"), 10);
+				if (Number.isSafeInteger(parsed) && parsed > 0) owner = parsed;
+			} catch {
+				// No owner file: a preflight that crashed before writing it, or not ours.
+			}
+			const abandoned =
+				owner !== null
+					? owner !== process.pid && !isPidAlive(owner)
+					: now - stats.mtimeMs > UNOWNED_SCRATCH_MAX_AGE_MS;
+			if (abandoned) rmSync(dir, { recursive: true, force: true });
+		} catch {
+			// Unreadable or still in use; a later upgrade sweeps it.
+		}
+	}
+}
+
 /**
  * Runs `binary service preflight` against a VACUUM INTO copy of the live
  * database (a consistent read while the daemon keeps writing through WAL), in
- * a scratch dir that catches the binary's logs. Before the copy, the free space
- * on the scratch volume is checked against `copyRequirement` (#1081); when it
- * cannot be read the copy goes ahead unchecked. Without a database the
+ * a scratch dir that catches the binary's logs. The scratch dir sits inside
+ * the data directory, on the same volume as `bound.db` (#1115); only while the
+ * data directory does not exist yet does it fall back to tmpdir(). Scratch
+ * dirs left by a crashed preflight are swept first. Before the copy, the free
+ * space on the scratch volume is checked against `copyRequirement` (#1081);
+ * when it cannot be read the copy goes ahead unchecked. Without a database the
  * preflight still checks the config against a fresh one. The scratch dir is
  * removed on every path, including a copy that fails partway. Also used by the
  * daemon-side rollover (#532) before it starts an upgrade.
@@ -985,10 +1038,12 @@ export async function preflight(
 	paths: ServicePaths,
 	stagedBinary: string,
 ): Promise<Result<void, string>> {
-	const scratchRoot = deps.scratchRoot ?? tmpdir();
+	const scratchRoot = deps.scratchRoot ?? (existsSync(paths.dataDir) ? paths.dataDir : tmpdir());
 	let scratchDir: string | null = null;
 	try {
-		scratchDir = mkdtempSync(join(scratchRoot, "bound-upgrade-preflight-"));
+		sweepStalePreflightScratch(scratchRoot, Date.now());
+		scratchDir = mkdtempSync(join(scratchRoot, PREFLIGHT_SCRATCH_PREFIX));
+		writeFileSync(join(scratchDir, PREFLIGHT_OWNER_FILE), `${process.pid}\n`);
 		const scratchDb = join(scratchDir, "bound.db");
 		const liveDb = join(paths.dataDir, "bound.db");
 		if (existsSync(liveDb)) {
@@ -1570,7 +1625,6 @@ async function runUpgradeSteps(
 		checked = await preflight(
 			{
 				runPreflight: deps.runPreflight,
-				scratchRoot: deps.downloadScratchRoot,
 				freeSpace: deps.freeSpace,
 			},
 			paths,

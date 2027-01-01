@@ -11,10 +11,11 @@ import {
 	statSync,
 	symlinkSync,
 	unlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { writeConfigSection } from "../../../__tests__/helpers/unified-config.js";
 import type { CliIO } from "../../../lib/cli-app";
@@ -1924,16 +1925,150 @@ describe("preflight database copy free-space check (#1081)", () => {
 			db.close();
 		}
 		expect(code).toBe(1);
-		expect(probed).toEqual([binDir, root]);
+		expect(probed).toEqual([binDir, dataDir]);
 		const message = errors.join("\n");
 		expect(message).toContain("not enough free space");
 		expect(message).toContain("unchanged");
 		expect(stagedFiles()).toEqual([]);
 		expect(read(execPath)).toBe("old-bound");
 		expect(restarts).toBe(0);
-		expect(readdirSync(root).some((name) => name.startsWith("bound-upgrade-preflight-"))).toBe(
+		expect(readdirSync(dataDir).some((name) => name.startsWith(".bound-upgrade-preflight-"))).toBe(
 			false,
 		);
+	});
+});
+
+describe("preflight scratch directory on the data volume (#1115)", () => {
+	const SCRATCH_PREFIX = ".bound-upgrade-preflight-";
+	const TMP_KEYS = ["TMPDIR", "TMP", "TEMP"] as const;
+	let systemTmp: string;
+	let savedTmp: Record<string, string | undefined>;
+
+	beforeEach(() => {
+		// A system temp dir separate from dataDir, standing in for another volume.
+		systemTmp = join(root, "system-tmp");
+		mkdirSync(systemTmp, { recursive: true });
+		savedTmp = Object.fromEntries(TMP_KEYS.map((key) => [key, process.env[key]]));
+		for (const key of TMP_KEYS) process.env[key] = systemTmp;
+	});
+
+	afterEach(() => {
+		for (const key of TMP_KEYS) {
+			const saved = savedTmp[key];
+			if (saved === undefined) delete process.env[key];
+			else process.env[key] = saved;
+		}
+	});
+
+	const paths = (dir = dataDir): ServicePaths =>
+		({ configDir, dataDir: dir, envFile: join(dir, "service.env") }) as ServicePaths;
+
+	function liveDb(): Database {
+		const db = new Database(join(dataDir, "bound.db"));
+		db.run("PRAGMA journal_mode = WAL");
+		db.run("CREATE TABLE blob (v BLOB)");
+		for (let i = 0; i < 20; i += 1) db.run("INSERT INTO blob VALUES (zeroblob(4000))");
+		return db;
+	}
+
+	const leftovers = (dir: string) =>
+		readdirSync(dir)
+			.filter((name) => name.includes("bound-upgrade-preflight-"))
+			.sort();
+
+	it("copies the live database into a scratch dir inside dataDir, not the system temp dir", async () => {
+		expect(tmpdir()).toBe(systemTmp);
+		const db = liveDb();
+		let scratchDb = "";
+		let copyExisted = false;
+		const runPreflight = async (argv: string[], cwd: string) => {
+			scratchDb = argv[argv.indexOf("--db-path") + 1] as string;
+			copyExisted = existsSync(scratchDb);
+			return inProcessPreflight(argv, cwd);
+		};
+		let result: Awaited<ReturnType<typeof preflight>>;
+		try {
+			result = await preflight({ runPreflight, freeSpace: () => null }, paths(), "staged-bound");
+		} finally {
+			db.close();
+		}
+		expect(result).toEqual({ ok: true, value: undefined });
+		expect(copyExisted).toBe(true);
+		expect(dirname(dirname(scratchDb))).toBe(dataDir);
+		expect(basename(dirname(scratchDb)).startsWith(SCRATCH_PREFIX)).toBe(true);
+		expect(leftovers(dataDir)).toEqual([]);
+		expect(leftovers(systemTmp)).toEqual([]);
+	});
+
+	it("measures free space on dataDir's volume and keeps the daemon margin there", async () => {
+		const db = liveDb();
+		const probed: string[] = [];
+		let result: Awaited<ReturnType<typeof preflight>>;
+		try {
+			result = await preflight(
+				{
+					runPreflight: inProcessPreflight,
+					freeSpace: (dir) => {
+						probed.push(dir);
+						return 1024;
+					},
+				},
+				paths(),
+				"staged-bound",
+			);
+		} finally {
+			db.close();
+		}
+		expect(probed).toEqual([dataDir]);
+		expect(result.ok).toBe(false);
+		const message = result.ok ? "" : result.error;
+		expect(message).toContain(`the volume holding ${dataDir} `);
+		expect(message).toContain("for the running daemon");
+		expect(preflightCalls).toEqual([]);
+		expect(leftovers(dataDir)).toEqual([]);
+	});
+
+	it("falls back to the system temp dir when dataDir does not exist yet", async () => {
+		const missing = join(root, "not-yet");
+		const result = await preflight(
+			{ runPreflight: inProcessPreflight },
+			paths(missing),
+			"staged-bound",
+		);
+		expect(result).toEqual({ ok: true, value: undefined });
+		const cwd = preflightCalls[0]?.cwd as string;
+		expect(dirname(cwd)).toBe(systemTmp);
+		expect(basename(cwd).startsWith(SCRATCH_PREFIX)).toBe(true);
+		expect(existsSync(missing)).toBe(false);
+		expect(leftovers(systemTmp)).toEqual([]);
+	});
+
+	it("sweeps scratch dirs a crashed preflight left, keeping live, fresh, and foreign entries", async () => {
+		const deadPid = Bun.spawnSync([process.execPath, "-e", ""]).pid;
+		const make = (name: string, owner: number | null): string => {
+			const dir = join(dataDir, name);
+			mkdirSync(dir);
+			writeFileSync(join(dir, "bound.db"), "stale copy");
+			if (owner !== null) writeFileSync(join(dir, "owner.pid"), `${owner}\n`);
+			return dir;
+		};
+		make(`${SCRATCH_PREFIX}dead`, deadPid);
+		const unowned = make(`${SCRATCH_PREFIX}unowned-old`, null);
+		const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+		utimesSync(unowned, old, old);
+		make(`${SCRATCH_PREFIX}live`, process.pid);
+		make(`${SCRATCH_PREFIX}unowned-fresh`, null);
+		mkdirSync(join(dataDir, "bound-upgrade-preflight-not-ours"));
+		writeFileSync(join(dataDir, `${SCRATCH_PREFIX}file`), "not a directory");
+
+		const result = await preflight({ runPreflight: inProcessPreflight }, paths(), "staged-bound");
+		expect(result.ok).toBe(true);
+		expect(leftovers(dataDir)).toEqual([
+			`${SCRATCH_PREFIX}file`,
+			`${SCRATCH_PREFIX}live`,
+			`${SCRATCH_PREFIX}unowned-fresh`,
+			"bound-upgrade-preflight-not-ours",
+		]);
 	});
 });
 
