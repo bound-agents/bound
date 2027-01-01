@@ -41,6 +41,31 @@ describe("warnMissingGrantsOnce", () => {
 		expect(lines[0]).toContain("--setup-sandbox");
 		resetMissingGrantsWarningForTest();
 	});
+
+	it("lists each missing grant once, by category and Windows path", () => {
+		resetMissingGrantsWarningForTest();
+		const lines: string[] = [];
+		const missing = [
+			"device:NUL",
+			"ancestor:C:\\",
+			"ancestor:C:\\Users\\Alice",
+			"ancestor:c:\\",
+			"ancestor:C:/users/alice/",
+			"readonly:C:\\Users\\Alice",
+			"ancestor:D:\\",
+			"ancestor:C:\\Users\\Alice",
+			"device:NUL",
+			"posix-shim",
+		];
+		warnMissingGrantsOnce(missing, (l) => lines.push(l));
+		resetMissingGrantsWarningForTest();
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain(
+			"(device:NUL, ancestor:C:\\, ancestor:C:\\Users\\Alice, readonly:C:\\Users\\Alice, ancestor:D:\\, posix-shim)",
+		);
+		expect(lines[0]).toContain("`boundless --setup-sandbox`");
+		expect(missing).toHaveLength(10);
+	});
 });
 
 describe("setupSandbox", () => {

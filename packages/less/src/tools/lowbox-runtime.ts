@@ -53,7 +53,9 @@ let missingGrantsWarned = false;
  * Logs one warning per boundless session when the helper reports host grants
  * it could not add (unelevated NUL / MountPointManager device DACLs, or an
  * ancestor directory the user cannot WRITE_DAC). Git inside the lowbox fails
- * opaquely without them, so name what is missing and how to fix it.
+ * opaquely without them, so name what is missing and how to fix it. The helper
+ * reports an ancestor once per granted path beneath it, so repeats are dropped
+ * here: same category and same Windows path, keeping the first spelling.
  */
 export function warnMissingGrantsOnce(
 	missing: unknown,
@@ -61,8 +63,13 @@ export function warnMissingGrantsOnce(
 ): boolean {
 	if (missingGrantsWarned || !Array.isArray(missing) || missing.length === 0) return false;
 	missingGrantsWarned = true;
+	const unique = new Map<string, string>();
+	for (const entry of missing.map(String)) {
+		const key = normalizeKey(entry);
+		if (!unique.has(key)) unique.set(key, entry);
+	}
 	warn(
-		`[boundless] lowbox sandbox is missing host grants (${missing.join(", ")}); git may fail inside the sandbox. Run \`boundless --setup-sandbox\` from an elevated terminal once.`,
+		`[boundless] lowbox sandbox is missing host grants (${[...unique.values()].join(", ")}); git may fail inside the sandbox. Run \`boundless --setup-sandbox\` from an elevated terminal once.`,
 	);
 	return true;
 }
