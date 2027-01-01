@@ -6914,7 +6914,8 @@ describe("formatTimestamp", () => {
 	});
 
 	it("restores omitted and undefined UTC rendering", () => {
-		const timestamp = "2026-06-05T22:38:00.000Z";
+		// No reference clock is passed, so a date outside the current year would gain a year suffix.
+		const timestamp = `${new Date().getUTCFullYear()}-06-05T22:38:00.000Z`;
 		expect(formatTimestamp(timestamp)).toBe("[Jun 5, 22:38 UTC]");
 		expect(formatTimestamp(timestamp, undefined)).toBe("[Jun 5, 22:38 UTC]");
 		expect(formatTimestamp(timestamp, Number.NaN)).toBe("[Jun 5, 22:38 UTC]");
