@@ -10,6 +10,8 @@
 #   BOUND_INSTALL_DIR    Legacy explicit destination override (default: <config parent>\data\bin).
 #   BOUND_VERSION        Specific release tag (default: latest).
 #   BOUND_REPO           Release repository (default: bound-agents/bound).
+#   BOUND_DOWNLOAD_URL   Base URL serving SHA256SUMS and the release assets, such as a mirror
+#                        (default: the GitHub release for BOUND_REPO and BOUND_VERSION).
 #   BOUND_NO_MODIFY_PATH Set to "1" to leave user and process PATH unchanged.
 
 param([string] $SourceDir, [string] $ConfigDir)
@@ -76,6 +78,28 @@ namespace BoundInstaller {
                 }
                 Start-Sleep -Milliseconds 200
             }
+        }
+    }
+
+    function Save-Download($Client, [string] $Uri, [string] $Path) {
+        # Stream the body straight to disk. Invoke-WebRequest redraws its progress bar for every
+        # chunk, which makes large downloads crawl on Windows PowerShell 5.1.
+        $Response = $null
+        $File = $null
+        try {
+            $Response = $Client.GetAsync($Uri, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+            if (-not $Response.IsSuccessStatusCode) { throw "HTTP $([int] $Response.StatusCode) $($Response.ReasonPhrase)" }
+            $Expected = $Response.Content.Headers.ContentLength
+            $Body = $Response.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+            $File = [IO.File]::Open($Path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $Body.CopyTo($File, 1MB)
+            # A connection that closes early can end the stream without an error.
+            if ($null -ne $Expected -and $File.Length -ne $Expected) { throw "received $($File.Length) of $Expected bytes" }
+        } catch {
+            throw "Download of $Uri failed: $($_.Exception.GetBaseException().Message)"
+        } finally {
+            if ($File) { $File.Dispose() }
+            if ($Response) { $Response.Dispose() }
         }
     }
 
@@ -219,13 +243,29 @@ namespace BoundInstaller {
             $VersionLabel = 'v' + $env:BOUND_VERSION.TrimStart('v')
             $BaseUrl = "https://github.com/$Repo/releases/download/$VersionLabel"
         }
+        if ($env:BOUND_DOWNLOAD_URL) { $BaseUrl = $env:BOUND_DOWNLOAD_URL.TrimEnd('/') }
 
         $TempDir = Join-Path ([IO.Path]::GetTempPath()) ('bound-install-' + [Guid]::NewGuid().ToString('N'))
         [void][IO.Directory]::CreateDirectory($TempDir)
+        $Client = $null
         try {
             Write-Host "Installing Bound ($VersionLabel) for $Target into $InstallDir..."
+            # HttpClient ships with .NET Framework 4.5 and every PowerShell 7 runtime, follows
+            # GitHub's redirect to its asset host, and uses the system proxy.
+            Add-Type -AssemblyName System.Net.Http
+            if ($PSVersionTable.PSEdition -ne 'Core') {
+                # Older .NET Framework defaults can exclude TLS 1.2, which GitHub requires. Leave the
+                # OS default (0) alone so it can still negotiate TLS 1.3.
+                $Protocols = [Net.ServicePointManager]::SecurityProtocol
+                if ([int] $Protocols -ne 0) {
+                    [Net.ServicePointManager]::SecurityProtocol = $Protocols -bor [Net.SecurityProtocolType]::Tls12
+                }
+            }
+            $Client = New-Object Net.Http.HttpClient
+            # Match Invoke-WebRequest: no overall deadline, since a slow link can need minutes per binary.
+            $Client.Timeout = [Threading.Timeout]::InfiniteTimeSpan
             $SumsPath = Join-Path $TempDir 'SHA256SUMS'
-            Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/SHA256SUMS" -OutFile $SumsPath
+            Save-Download $Client "$BaseUrl/SHA256SUMS" $SumsPath
             $Checksums = @{}
             foreach ($Line in (Get-Content -LiteralPath $SumsPath)) {
                 if ($Line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') { $Checksums[$Matches[2]] = $Matches[1] }
@@ -235,12 +275,13 @@ namespace BoundInstaller {
                 $TempFile = Join-Path $TempDir $Asset
                 if (-not $Checksums.ContainsKey($Asset)) { throw "Checksum for '$Asset' not found in SHA256SUMS." }
                 Write-Host "  downloading $Asset..."
-                Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Asset" -OutFile $TempFile
+                Save-Download $Client "$BaseUrl/$Asset" $TempFile
                 $Actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $TempFile).Hash
                 if ($Actual -ine $Checksums[$Asset]) { throw "Checksum mismatch for $Asset (expected $($Checksums[$Asset]), got $Actual)." }
             }
             Install-BoundBinaries $TempDir "-$Target"
         } finally {
+            if ($Client) { $Client.Dispose() }
             Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
             if ([IO.Directory]::Exists($TempDir)) { Write-Warning "Could not remove temporary download directory $TempDir." }
         }

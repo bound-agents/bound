@@ -207,36 +207,6 @@ public static class InstallerSleeper {
     $Running.Kill()
     $Running.WaitForExit()
 
-    # Exercise the published (irm | iex) entrypoint without network or real releases.
-    function Invoke-WebRequest {
-        param([switch] $UseBasicParsing, [string] $Uri, [string] $OutFile)
-        if ($Uri -notlike 'https://github.com/example/bound/releases/download/v0.0.1/*') { throw "Unexpected URL $Uri" }
-        $Asset = ($Uri -split '/')[-1]
-        if ($Asset -eq 'SHA256SUMS') {
-            $Lines = foreach ($Name in @('bound', 'boundctl', 'boundless')) {
-                $Hash = (Get-FileHash -LiteralPath (Join-Path $FixtureDir "$Name.exe")).Hash
-                "$Hash  $Name-windows-x64.exe"
-            }
-            Set-Content -LiteralPath $OutFile -Value $Lines
-        } else {
-            Copy-Item -LiteralPath (Join-Path $FixtureDir ($Asset -replace '-windows-x64', '')) -Destination $OutFile
-            if ($CorruptRelease -and $Asset -eq 'boundless-windows-x64.exe') { Add-Content -LiteralPath $OutFile -Value 'corrupt' }
-        }
-    }
-    $env:BOUND_NO_MODIFY_PATH = '1'
-    $env:BOUND_VERSION = '0.0.1'
-    $env:BOUND_REPO = 'example/bound'
-    $env:BOUND_INSTALL_DIR = Join-Path $Root 'explicit override'
-    $CorruptRelease = $true
-    $Failed = $false
-    try { Get-Content -LiteralPath $Installer -Raw | Invoke-Expression } catch {
-        if ($_ -notmatch 'Checksum mismatch for boundless-windows-x64.exe') { throw }
-        $Failed = $true
-    }
-    if (-not $Failed -or (Test-Path -LiteralPath $env:BOUND_INSTALL_DIR)) { throw 'bad checksum did not prevent installation' }
-    $CorruptRelease = $false
-    Get-Content -LiteralPath $Installer -Raw | Invoke-Expression
-    Assert-Equal ([IO.File]::ReadAllText((Join-Path $env:BOUND_INSTALL_DIR 'boundless.exe'))) 'fixture boundless' 'release source and legacy override'
     Write-Host 'Windows installer integration tests passed.'
 } finally {
     if ($Running -and -not $Running.HasExited) { $Running.Kill(); $Running.WaitForExit() }

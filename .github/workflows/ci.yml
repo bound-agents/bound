@@ -420,6 +420,14 @@ jobs:
         shell: powershell
         run: .\scripts\__tests__\windows-installer.test.ps1
 
+      - name: Windows installer downloads (PowerShell 5.1)
+        shell: powershell
+        run: .\scripts\__tests__\windows-installer-download.test.ps1
+
+      - name: Windows installer downloads (PowerShell 7)
+        shell: pwsh
+        run: .\scripts\__tests__\windows-installer-download.test.ps1
+
       - name: Smoke-test compiled query worker on Windows
         shell: bash
         run: |
