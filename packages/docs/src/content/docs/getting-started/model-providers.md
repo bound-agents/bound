@@ -165,7 +165,7 @@ An `anthropic` entry needs an `api_key`. With no `model`, it expands into one ba
 ```js
 export default {
   models: {
-    backends: [{ id: "anthropic", provider: "anthropic", api_key: process.env.ANTHROPIC_API_KEY }],
+    backends: [{ id: "anthropic", provider: "anthropic", api_key: "${ANTHROPIC_API_KEY}" }],
     default: "anthropic-claude-sonnet-5",
   },
 };
@@ -263,7 +263,7 @@ export default {
       {
         id: "opencode-go",
         provider: "opencode-go",
-        api_key: process.env.OPENCODE_API_KEY,
+        api_key: "${OPENCODE_API_KEY}",
         model_overrides: {
           "deepseek-v4.1-flash": { logical_model: "deepseek-flash" },
         },
@@ -304,7 +304,7 @@ export default {
       {
         id: "cerebras",
         provider: "cerebras",
-        api_key: process.env.CEREBRAS_API_KEY,
+        api_key: "${CEREBRAS_API_KEY}",
         model_overrides: {
           "gpt-oss-120b": { context_window: 131072, logical_model: "gpt-oss-120b" },
         },
@@ -340,7 +340,7 @@ export default {
         id: "example",
         provider: "openai-compatible",
         base_url: "https://api.example.com/v1",
-        api_key: process.env.EXAMPLE_API_KEY,
+        api_key: "${EXAMPLE_API_KEY}",
         model_overrides: {
           "example-model": { context_window: 128000 },
         },
