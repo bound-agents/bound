@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
+	drainExternalWakeErasures,
 	findTaskById,
 	insertRow,
 	listFreshRemoteMcpEventServers,
@@ -487,6 +488,7 @@ async function handleAttach(
 				softDelete(ctx.db, "connector_handles", handleId, ctx.siteId);
 				softDelete(ctx.db, "tasks", taskId, ctx.siteId);
 				softDelete(ctx.db, "threads", threadId, ctx.siteId);
+				drainExternalWakeErasures(ctx.db, ctx.siteId);
 				const reason = err instanceof Error ? err.message : String(err);
 				return `Error: subscription rejected for (${serverName}, ${eventName}, ${JSON.stringify(eventArgs)}): ${reason}`;
 			}

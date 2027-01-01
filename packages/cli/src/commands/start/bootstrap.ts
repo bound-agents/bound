@@ -16,6 +16,7 @@ import type { AppContext } from "@bound/core";
 import {
 	createAppContext,
 	DEFERRED_ACK_KINDS,
+	drainExternalWakeErasures,
 	findHostRowForChangeLog,
 	findUserIdById,
 	INTERRUPTED_TOOL_USE_SCAN_SQL,
@@ -421,6 +422,8 @@ export async function initBootstrap(
 		// Inference request rows stay claimed while their stream runs; the relay
 		// processor answers abandoned ones with a retriable error on start rather
 		// than re-running them (re-running could replay delivered output).
+		// R-ET113: erasures recorded before a crash act on queued external wakes now.
+		drainExternalWakeErasures(appContext.db, appContext.siteId);
 		const durableDispatchReset = resetProcessingDurableWork(
 			appContext.db,
 			"local",

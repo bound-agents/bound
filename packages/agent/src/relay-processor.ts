@@ -13,6 +13,7 @@ import {
 	DURABLE_WORK_MAX_ATTEMPTS,
 	type DurableWorkRow,
 	deadLetterClaimedDurableWork,
+	EXTERNAL_WAKE_ERASED_REASON,
 	type ExecutorRunPolicy,
 	type ExecutorRunResult,
 	emitDurableWorkWritten,
@@ -20,6 +21,7 @@ import {
 	enqueueMessage,
 	expireClientToolCallIfInFlight,
 	expireClientToolCallReportingState,
+	externalWakeSourcesErased,
 	findChangeLogEntryByHlc,
 	findClientCallResult,
 	findClientToolCallByRelayRequest,
@@ -2316,12 +2318,20 @@ export class RelayProcessor {
 			// R-ET76: an incomplete external wake is refused, never defaulted. A complete one is
 			// refused too until this host has an external-turn provider, so it can never start
 			// a native turn by accident. Either way the sender learns it was not accepted.
-			const error =
-				classified.form === "external"
+			// Step 4 (D7): a wake whose erasure arrived before it is refused as erased.
+			const erased = externalWakeSourcesErased(this.db, entry.payload);
+			const error = erased
+				? "external wake refused: its text was erased"
+				: classified.form === "external"
 					? "external wake unsupported: no external-turn provider on this host"
 					: `external wake refused: ${classified.error}`;
 			this.logger.warn("[relay] External wake refused", { entryId: entry.id, error });
-			const body = { error, retriable: false, code: "external_wake_refused" };
+			const body = {
+				error,
+				retriable: false,
+				code: "external_wake_refused",
+				...(erased && { reason: EXTERNAL_WAKE_ERASED_REASON }),
+			};
 			// The refusal and the link's record of it commit together, so a repeat sends it again.
 			// A link that cannot take the refusal (gone, or no longer claimed) gets no reply.
 			const refused = withTx(

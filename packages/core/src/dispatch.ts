@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
+	EXTERNAL_WAKE_FIELDS,
 	isExternalNotifyWakeup,
 	type MessageOrder,
 	type NumberedMessage,
@@ -14,9 +15,12 @@ import {
 	consumePendingDispatchByIdempotencyKey,
 	type DurableWorkRow,
 	deadLetterClaimedDurableWork,
+	emitDurableWorkWritten,
 	insertDurableWork,
 	LOCAL_WORK_TARGET,
 } from "./durable-work";
+import { readExternalWakeSend, settleErasedExternalWake } from "./external-wake-sends";
+import { refuseErasedExternalWake } from "./external-wake-turns";
 import {
 	type BackgroundPlaceholderOwner,
 	countBackgroundToolCallsByThread,
@@ -2454,13 +2458,16 @@ export function eraseQueuedText(
 	db: Database,
 	threadId: string,
 	matches: (queued: QueuedText) => boolean,
+	options: { siteId?: string } = {},
 ): number {
 	const rows = db
 		.query(
-			`SELECT id, kind, payload, claim_state FROM durable_work
+			`SELECT id, kind, payload, claim_state, target_site_id FROM durable_work
 			 WHERE kind IN ('dispatch_message', 'notify_wakeup') AND instr(payload, ?) > 0`,
 		)
-		.all(threadId) as Array<Pick<DurableWorkRow, "id" | "kind" | "payload" | "claim_state">>;
+		.all(threadId) as Array<
+		Pick<DurableWorkRow, "id" | "kind" | "payload" | "claim_state" | "target_site_id">
+	>;
 	let erased = 0;
 	for (const row of rows) {
 		const payload = parseObject(row.payload);
@@ -2470,7 +2477,16 @@ export function eraseQueuedText(
 			// `payload` key would make it a native wake on this host and on older ones.
 			if (!matches({ ...queued, external: { messageIds: externalWakeMessageIds(payload) } }))
 				continue;
+			// A route host's inbox copy is refused before it goes: eraseExternalWakes does that.
+			if (
+				options.siteId !== undefined &&
+				row.target_site_id === options.siteId &&
+				readExternalWakeSend(db, row.id) === null
+			)
+				continue;
 			db.run("DELETE FROM durable_work WHERE id = ?", [row.id]);
+			// Step 4: the sender's ledger entry settles `erased` in this transaction.
+			settleErasedExternalWake(db, row.id, options.siteId);
 			erased++;
 			continue;
 		}
@@ -2516,4 +2532,184 @@ function externalWakeMessageIds(payload: Record<string, unknown>): string[] {
 	const context = payload.context as Record<string, unknown> | null | undefined;
 	collect(context?.history_sources, "id");
 	return [...ids];
+}
+
+/** What an erasure removed: a thread, stored messages, or repeated-source keys (D7). */
+export interface ErasedSources {
+	/** A deleted thread: matches a wake for it and one repeating its summary or title. */
+	threadId?: string;
+	messageIds?: readonly string[];
+	/** `thread:<id>` / `memory:<id>` keys, as built by `repeatedSourceKey`. */
+	keys?: readonly string[];
+}
+
+function repeatedKeysOf(payload: Record<string, unknown>): string[] {
+	const repeated = payload.repeated as { keys?: unknown } | null | undefined;
+	return Array.isArray(repeated?.keys)
+		? repeated.keys.filter((k): k is string => typeof k === "string")
+		: [];
+}
+
+/**
+ * Step 4 (R-ET113, D7): delete every queued external wake on this host that names
+ * one of `sources`, by its recorded keys (own thread, trigger and history message
+ * IDs, repeated keys). Native wakes and other work are untouched. Call it in the
+ * erasure's transaction. Returns rows deleted. Which copy a row is decides what
+ * happens to it:
+ * - starting host's own outgoing row: it has a ledger entry (`external_wake_sends`);
+ *   the entry settles `erased` (unchanged behaviour);
+ * - route host's inbox row: no ledger entry and `target_site_id` is this host. A
+ *   pending or dead-lettered row, or a processing row whose link is still
+ *   `claimed`, is refused (link `refused`, `external_wake_refused` reply with
+ *   `reason: "erased"`) before the delete. A row whose link is open, finished or
+ *   refused keeps its link and gets no reply, but loses its text (stub below);
+ * - hub's forwarded row: no ledger entry, addressed to another host. Deleted with
+ *   no reply (the hub cannot know whether a frame already left).
+ * A consumed row is kept for its duplicate fence (id, key, claim) but its payload
+ * becomes {@link erasedExternalWakeStub}: still external, no text. Replies
+ * written inside an open transaction are pushed to `options.replies` for the
+ * caller to announce after commit.
+ */
+export function eraseExternalWakes(
+	db: Database,
+	sources: ErasedSources,
+	options: {
+		siteId: string;
+		replies?: Array<{ id: string; target_site_id: string }>;
+	},
+): number {
+	const keys = new Set(sources.keys ?? []);
+	if (sources.threadId !== undefined) keys.add(`thread:${sources.threadId}`);
+	const messageIds = new Set(sources.messageIds ?? []);
+	if (keys.size === 0 && messageIds.size === 0) return 0;
+	const rows = db
+		.query<
+			{
+				id: string;
+				payload: string;
+				claim_state: string;
+				target_site_id: string;
+				source_site: string | null;
+			},
+			[]
+		>(
+			`SELECT id, payload, claim_state, target_site_id, source_site FROM durable_work
+			 WHERE kind = 'notify_wakeup' AND ${EXTERNAL_WAKE_WITH_TEXT}`,
+		)
+		.all();
+	let erased = 0;
+	const replies: Array<{ id: string; target_site_id: string }> = [];
+	const stub = (row: { id: string; payload: string }, payload: Record<string, unknown>) =>
+		db.run("UPDATE durable_work SET payload = ? WHERE id = ?", [
+			JSON.stringify(erasedExternalWakeStub(payload)),
+			row.id,
+		]);
+	for (const row of rows) {
+		const payload = parseObject(row.payload);
+		if (!isExternalNotifyWakeup(payload)) continue;
+		const named =
+			(sources.threadId !== undefined && payload.thread_id === sources.threadId) ||
+			repeatedKeysOf(payload).some((k) => keys.has(k)) ||
+			externalWakeMessageIds(payload).some((id) => messageIds.has(id));
+		if (!named) continue;
+		if (row.claim_state === "consumed") {
+			stub(row, payload);
+			continue;
+		}
+		const own = readExternalWakeSend(db, row.id) !== null;
+		const inbox = !own && row.target_site_id === options.siteId;
+		if (inbox) {
+			if (!["pending", "processing", "dead_letter"].includes(row.claim_state)) {
+				stub(row, payload);
+				continue;
+			}
+			const reply = refuseErasedExternalWake(db, row, options.siteId);
+			if (reply === false) {
+				stub(row, payload);
+				continue;
+			}
+			if (reply) replies.push(reply);
+		}
+		db.run("DELETE FROM durable_work WHERE id = ?", [row.id]);
+		if (own) settleErasedExternalWake(db, row.id, options.siteId);
+		erased++;
+	}
+	if (replies.length > 0) {
+		if (!db.inTransaction) emitDurableWorkWritten(replies);
+		else options.replies?.push(...replies);
+	}
+	return erased;
+}
+
+/**
+ * SQL: a `notify_wakeup` row in the external form that still carries text. The
+ * external form is the one {@link isExternalNotifyWakeup} decides: an object naming
+ * any of `EXTERNAL_WAKE_FIELDS`, so a malformed wake without `route_id` still
+ * matches. A native wake names none of them and never matches. A malformed payload
+ * never reaches `json_type` (the CASE guards it), so one bad row cannot fail a
+ * query or a trigger. Stubs (`erased`) are left out.
+ */
+export const EXTERNAL_WAKE_WITH_TEXT = `(CASE WHEN json_valid(payload) AND json_type(payload) = 'object'
+	THEN (${EXTERNAL_WAKE_FIELDS.map((field) => `json_type(payload, '$.${field}') IS NOT NULL`).join(" OR ")})
+		AND json_type(payload, '$.erased') IS NULL
+	ELSE 0 END)`;
+
+/**
+ * The payload an erased external wake keeps when its row must stay (fence): IDs
+ * only, never `payload` or `message_id` (it must stay external on every host).
+ */
+function erasedExternalWakeStub(payload: Record<string, unknown>): Record<string, unknown> {
+	return {
+		...(typeof payload.thread_id === "string" && { thread_id: payload.thread_id }),
+		route_id: typeof payload.route_id === "string" ? payload.route_id : "erased",
+		erased: true,
+	};
+}
+
+/**
+ * Step 4 (D7): a wake stored from a peer or claimed after its erasure already
+ * arrived. Derived from synced rows already here: a listed message or memory that
+ * is redacted or deleted, or a listed thread that is soft-deleted, is an erasure.
+ * A `thread:<id>` key whose thread has neither summary nor title is treated as
+ * erased (a needless refusal is acceptable, a leak is not). A missing row is not
+ * proof of erasure.
+ */
+export function externalWakeSourcesErased(db: Database, raw: string): boolean {
+	const payload = parseObject(raw);
+	if (!isExternalNotifyWakeup(payload)) return false;
+	const threadIds = new Set<string>();
+	if (typeof payload.thread_id === "string") threadIds.add(payload.thread_id);
+	const textThreads: string[] = [];
+	const memories: string[] = [];
+	for (const key of repeatedKeysOf(payload)) {
+		if (key.startsWith("thread:")) textThreads.push(key.slice(7));
+		else if (key.startsWith("memory:")) memories.push(key.slice(7));
+	}
+	for (const id of [...threadIds, ...textThreads]) {
+		const t = db
+			.query<{ deleted: number; summary: string | null; title: string | null }, [string]>(
+				"SELECT deleted, summary, title FROM threads WHERE id = ?",
+			)
+			.get(id);
+		if (!t) continue;
+		if (t.deleted === 1) return true;
+		if (textThreads.includes(id) && !t.summary && !t.title) return true;
+	}
+	for (const id of externalWakeMessageIds(payload)) {
+		const m = db
+			.query<{ deleted: number; content: string }, [string]>(
+				"SELECT deleted, content FROM messages WHERE id = ?",
+			)
+			.get(id);
+		if (m && (m.deleted === 1 || m.content === REDACTED_CONTENT)) return true;
+	}
+	for (const id of memories) {
+		const m = db
+			.query<{ deleted: number; value: string }, [string]>(
+				"SELECT deleted, value FROM semantic_memory WHERE id = ?",
+			)
+			.get(id);
+		if (m && (m.deleted === 1 || m.value === REDACTED_CONTENT)) return true;
+	}
+	return false;
 }

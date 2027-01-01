@@ -117,17 +117,20 @@ export {
 	countWaitingNotifications,
 	type DispatchEntry,
 	type DispatchWorkPayload,
+	type ErasedSources,
 	endMessageSyncWaits,
 	enqueueClientToolCall,
 	enqueueMessage,
 	enqueueNotification,
 	enqueueToolResult,
+	eraseExternalWakes,
 	eraseQueuedText,
 	expireClientToolCallIfInFlight,
 	expireClientToolCallReportingState,
 	expireClientToolCalls,
 	expireClientToolCallsForConnection,
 	expireRelayOwnedClientToolCalls,
+	externalWakeSourcesErased,
 	findClientCallResult,
 	findClientToolCallByRelayRequest,
 	findClientToolCallEntry,
@@ -230,6 +233,10 @@ export {
 	type WorkRetirementRule,
 } from "./durable-work";
 export {
+	drainExternalWakeErasures,
+	drainExternalWakeErasuresAfterCommit,
+} from "./external-wake-erasures";
+export {
 	classifyExternalWake,
 	EXTERNAL_WAKE_MIN_VERSION,
 	type ExternalWakeGate,
@@ -241,14 +248,17 @@ export {
 	externalWakePathSupported,
 	queueExternalWake,
 	readExternalWakeSend,
+	recordExternalWakeRefusal,
 	withdrawExternalWake,
 } from "./external-wake-sends";
 export {
+	EXTERNAL_WAKE_ERASED_REASON,
 	type ExternalWakeOutcomeRecord,
 	type ExternalWakeTurnRow,
 	interruptExternalWakeTurn,
 	parseExternalWakeOutcome,
 	readExternalWakeTurn,
+	refuseErasedExternalWake,
 	settleExternalWakeTurn,
 } from "./external-wake-turns";
 export {

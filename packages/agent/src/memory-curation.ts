@@ -12,6 +12,7 @@ import {
 	CANONICAL_RELATIONS,
 	countIncomingSummarizesEdges,
 	countPinnedMemoryInNamespace,
+	drainExternalWakeErasuresAfterCommit,
 	findActiveAgentByName,
 	findActiveMemoryEntryByKey,
 	findMemoryWriteTarget,
@@ -360,6 +361,8 @@ export function forgetCuratedMemory(
 	const row = findActiveMemoryEntryByKey(db, key, ns.value.agentId);
 	if (!row) return fail(404, `Memory not found: ${key}`);
 	const edges = forgetRow(db, siteId, row, ns.value.agentId);
+	// R-ET113: a queued or acknowledged external wake repeating this memory goes too.
+	drainExternalWakeErasuresAfterCommit(db, siteId);
 	return { ok: true, value: { deleted: 1, edges_removed: edges, keys: [key] } };
 }
 
@@ -381,6 +384,7 @@ export function forgetCuratedMemoryByPrefix(
 		const current = findActiveMemoryEntryByKey(db, row.key, ns.value.agentId);
 		if (current) edges += forgetRow(db, siteId, current, ns.value.agentId);
 	}
+	drainExternalWakeErasuresAfterCommit(db, siteId);
 	return {
 		ok: true,
 		value: { deleted: rows.length, edges_removed: edges, keys: rows.map((r) => r.key) },

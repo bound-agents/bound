@@ -398,52 +398,83 @@ export const contextSegmentSchema = z.union([
  * that lacks one and substitutes no default (R-ET76). Unknown extra fields are
  * ignored, so a newer sender's additions do not refuse the wake.
  */
-export const externalNotifyWakeupPayloadSchema = z.object({
-	thread_id: z.string().min(1),
-	model: z.string().min(1),
-	route_id: z.string().min(1),
-	/** One of the native effort values; anything else is refused (D4). */
-	thinking_level: z.enum(REASONING_EFFORT_LEVELS),
-	/** Each triggering message, with the sending client's ID and sequence where they exist. */
-	triggers: z.array(
-		z.object({
-			message_id: z.string().min(1),
-			client_id: z.string().min(1).optional(),
-			sequence: z.number().int().nonnegative().optional(),
+/**
+ * The key an erasure matches for repeated text (R-ET106, R-ET113): `thread:<id>` is a
+ * thread's summary or title, `memory:<id>` a semantic_memory row. Shared by the
+ * context assembler (agent), the queued-wake erasure (core) and the wake schema.
+ */
+export function repeatedSourceKey(kind: "thread" | "memory", id: string): string {
+	return `${kind}:${id}`;
+}
+
+const REPEATED_SOURCE_KEY = /^(thread|memory):.+$/;
+
+export const externalNotifyWakeupPayloadSchema = z
+	.object({
+		thread_id: z.string().min(1),
+		model: z.string().min(1),
+		route_id: z.string().min(1),
+		/** One of the native effort values; anything else is refused (D4). */
+		thinking_level: z.enum(REASONING_EFFORT_LEVELS),
+		/** Each triggering message, with the sending client's ID and sequence where they exist. */
+		triggers: z.array(
+			z.object({
+				message_id: z.string().min(1),
+				client_id: z.string().min(1).optional(),
+				sequence: z.number().int().nonnegative().optional(),
+			}),
+		),
+		/** How many triggers the wake was built with; erasure may later drop some (D7). */
+		trigger_count: z.number().int().nonnegative(),
+		/**
+		 * The summaries and memories whose text the context repeats (R-ET106), as
+		 * {@link repeatedSourceKey} keys. A context whose repeated sources are unknown
+		 * cannot be erased precisely and is refused (R-ET113, D7).
+		 */
+		repeated: z.object({
+			known: z.literal(true),
+			keys: z.array(z.string().regex(REPEATED_SOURCE_KEY)),
 		}),
-	),
-	owner_user_id: z.string().min(1),
-	/** The main agent is named as such; an aux agent by its ID. */
-	agent: z.discriminatedUnion("kind", [
-		z.object({ kind: z.literal("main") }),
-		z.object({ kind: z.literal("aux"), id: z.string().min(1) }),
-	]),
-	/** The tools the loop has, as tool definitions. */
-	tools: z.array(z.looseObject({ name: z.string().min(1) })),
-	/**
-	 * `all` for the system/operator principal, else the user IDs it reads for, stored
-	 * sorted and without duplicates. An empty list reads shared files only, as an empty
-	 * scope does for `canUserReadFile` (D3).
-	 */
-	file_read_scope: z.union([
-		z.literal("all"),
-		z.array(z.string().min(1)).transform((ids) => [...new Set(ids)].sort()),
-	]),
-	/** The assembled context, its parts kept separate (R-ET77, R-ET78). */
-	context: z.object({
-		identity: z.string(),
-		stable: z.string(),
-		/** Null when the session supplied no project instructions. */
-		project: z
-			.object({ text: z.string(), satellite: z.string().min(1), directory: z.string().min(1) })
-			.nullable(),
-		history: z.array(contextSegmentSchema),
-		/** The stored rows the history was made from, oldest first (R-ET79). */
-		history_sources: z.array(z.object({ id: z.string().min(1), content_hash: z.string().min(1) })),
-		varying: z.union([z.string(), z.array(z.unknown())]),
-	}),
-	idempotency_key: z.string().min(1).optional(),
-});
+		owner_user_id: z.string().min(1),
+		/** The main agent is named as such; an aux agent by its ID. */
+		agent: z.discriminatedUnion("kind", [
+			z.object({ kind: z.literal("main") }),
+			z.object({ kind: z.literal("aux"), id: z.string().min(1) }),
+		]),
+		/** The tools the loop has, as tool definitions. */
+		tools: z.array(z.looseObject({ name: z.string().min(1) })),
+		/**
+		 * `all` for the system/operator principal, else the user IDs it reads for, stored
+		 * sorted and without duplicates. An empty list reads shared files only, as an empty
+		 * scope does for `canUserReadFile` (D3).
+		 */
+		file_read_scope: z.union([
+			z.literal("all"),
+			z.array(z.string().min(1)).transform((ids) => [...new Set(ids)].sort()),
+		]),
+		/** The assembled context, its parts kept separate (R-ET77, R-ET78). */
+		context: z.object({
+			identity: z.string(),
+			stable: z.string(),
+			/** Null when the session supplied no project instructions. */
+			project: z
+				.object({ text: z.string(), satellite: z.string().min(1), directory: z.string().min(1) })
+				.nullable(),
+			history: z.array(contextSegmentSchema),
+			/** The stored rows the history was made from, oldest first (R-ET79). */
+			history_sources: z.array(
+				z.object({ id: z.string().min(1), content_hash: z.string().min(1) }),
+			),
+			varying: z.union([z.string(), z.array(z.unknown())]),
+		}),
+		idempotency_key: z.string().min(1).optional(),
+		/** Only an erased stub kept for its fence carries this; a wake never does. */
+		erased: z.never().optional(),
+	})
+	.refine((wake) => wake.trigger_count >= wake.triggers.length, {
+		path: ["trigger_count"],
+		message: "below the triggers carried",
+	});
 export type ExternalNotifyWakeupPayload = z.infer<typeof externalNotifyWakeupPayloadSchema>;
 export type LegacyNotifyWakeupPayload = z.infer<typeof notifyWakeupPayloadSchema>;
 
@@ -465,6 +496,8 @@ export const EXTERNAL_WAKE_FIELDS = [
 	"route_id",
 	"thinking_level",
 	"triggers",
+	"trigger_count",
+	"repeated",
 	"owner_user_id",
 	"agent",
 	"tools",
@@ -644,6 +677,9 @@ export const errorPayloadSchema = z.object({
 		.enum(["inference_modality_mismatch", "unsupported_relay_kind", "external_wake_refused"])
 		.optional()
 		.catch(undefined),
+	// With `external_wake_refused`: `erased` when the wake's text was erased (R-ET113).
+	// Older hosts strip the key and read a plain refusal; an unknown value decodes as absent.
+	reason: z.enum(["erased"]).optional().catch(undefined),
 	// True when the hub or originator can attest that the target tool DEFINITELY
 	// did not execute (e.g. hub fast-fail because target spoke was offline). The
 	// agent loop uses this to retry safely regardless of tool idempotency.

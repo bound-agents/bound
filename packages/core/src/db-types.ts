@@ -147,6 +147,15 @@ export const BOUND_TABLE_COLUMNS = {
 		trace_context: "text?",
 		reclassify_count: "integer",
 	},
+	external_wake_erasures: {
+		kind: "text",
+		source_id: "text",
+	},
+	external_wake_send_keys: {
+		wake_id: "text",
+		kind: "text",
+		source_id: "text",
+	},
 	external_wake_sends: {
 		wake_id: "text",
 		thread_id: "text",

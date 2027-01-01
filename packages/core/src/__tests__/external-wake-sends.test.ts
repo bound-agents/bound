@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { TypedEventEmitter } from "@bound/shared";
+import { eraseExternalWakes, eraseQueuedText } from "../dispatch";
 import {
 	acknowledgeDurableWorkTransfer,
 	beginDurableWorkTransfer,
@@ -15,6 +16,7 @@ import {
 	TRANSFER_EXHAUSTED_LAST_ERROR,
 } from "../durable-work";
 import {
+	applyExternalWakeSendsSchema,
 	classifyExternalWake,
 	EXTERNAL_WAKE_MIN_VERSION,
 	externalWakePathSupported,
@@ -282,6 +284,190 @@ describe("native durable work is unchanged", () => {
 			expect(getDurableWork(db, id)).toBeNull();
 		}
 		expect(db.query("SELECT COUNT(*) AS c FROM external_wake_sends").get()).toEqual({ c: 0 });
+	});
+});
+
+describe("step 4: erasure on the starting host", () => {
+	const thread = () =>
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, color, created_at, last_message_at, modified_at, deleted) VALUES ('t-1', 'u', 'web', 'A', 0, 'x', 'x', 'x', 0)",
+		);
+	const alerts = () =>
+		db.query("SELECT content FROM messages WHERE thread_id = 't-1' AND role = 'alert'").all();
+	const erase = () => eraseQueuedText(db, "t-1", (q) => q.threadId === "t-1", { siteId: "A" });
+
+	it.each([
+		["queued", false],
+		["sending", true],
+	] as const)(
+		"deletes a %s wake, settles it erased and tells the thread, together",
+		(_s, begin) => {
+			thread();
+			queue();
+			if (begin) expect(beginDurableWorkTransfer(db, "wake-1")).not.toBeNull();
+			expect(erase()).toBe(1);
+			expect(getDurableWork(db, "wake-1")).toBeNull();
+			expect(state()).toBe("erased");
+			// Erased never allows a resend or redirect, whether or not a frame left.
+			expect(classifyExternalWake(db, "wake-1")).toBe("erased");
+			expect(alerts()).toHaveLength(1);
+		},
+	);
+
+	it("rolls back the delete, the ledger and the alert with the caller's transaction", () => {
+		thread();
+		queue();
+		expect(() =>
+			db.transaction(() => {
+				erase();
+				throw new Error("redaction failed");
+			})(),
+		).toThrow("redaction failed");
+		expect(getDurableWork(db, "wake-1")).not.toBeNull();
+		expect(state()).toBe("queued");
+		expect(alerts()).toHaveLength(0);
+	});
+
+	it("leaves an already settled entry as it was", () => {
+		thread();
+		queue();
+		// Hub decision: accepted/uncertain now settle erased (external-wake-erasure-accepted.test.ts).
+		db.run("UPDATE external_wake_sends SET state = 'result_received' WHERE wake_id = 'wake-1'");
+		erase();
+		expect(state()).toBe("result_received");
+		expect(alerts()).toHaveLength(0);
+	});
+});
+
+describe("step 4: key-based erasure", () => {
+	const thread = () =>
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, color, created_at, last_message_at, modified_at, deleted) VALUES ('t-1', 'u', 'web', 'A', 0, 'x', 'x', 'x', 0)",
+		);
+	const queueWith = (id: string) => {
+		const w = wake(id);
+		const payload = JSON.stringify({
+			thread_id: "t-1",
+			route_id: "r",
+			triggers: [{ message_id: "m-trig" }],
+			trigger_count: 1,
+			repeated: { known: true, keys: ["memory:mem-1", "thread:t-other"] },
+			context: { history_sources: [{ id: "m-hist", content_hash: "h" }] },
+		});
+		expect(queueExternalWake(db, { ...w.row, payload }, w.send, GATE)).toBe(true);
+	};
+
+	it.each([
+		[{ messageIds: ["m-trig"] }],
+		[{ messageIds: ["m-hist"] }],
+		[{ keys: ["memory:mem-1"] }],
+		[{ keys: ["thread:t-other"] }],
+		[{ threadId: "t-1" }],
+		[{ threadId: "t-other" }],
+	])("erases a queued wake naming %j and settles it erased", (source) => {
+		thread();
+		queueWith("wake-1");
+		expect(eraseExternalWakes(db, source, { siteId: "A" })).toBe(1);
+		expect(getDurableWork(db, "wake-1")).toBeNull();
+		expect(state()).toBe("erased");
+	});
+
+	it("leaves a wake naming none of them, and a native wake naming the thread", () => {
+		thread();
+		queueWith("wake-1");
+		db.run(
+			"INSERT INTO durable_work (id, target_site_id, kind, payload, idempotency_key, expires_at, claim_state, attempt_count, created_at) VALUES ('native', 'x', 'notify_wakeup', ?, 'notify:native', 'z', 'pending', 0, 'c')",
+			[JSON.stringify({ thread_id: "t-other", payload: { note: "memory:mem-2" } })],
+		);
+		for (const source of [
+			{ messageIds: ["m-other"] },
+			{ keys: ["memory:mem-2"] },
+			{ threadId: "t-none" },
+			{},
+		])
+			expect(eraseExternalWakes(db, source, { siteId: "A" })).toBe(0);
+		expect(eraseExternalWakes(db, { threadId: "t-other" }, { siteId: "A" })).toBe(1);
+		expect(getDurableWork(db, "native")).not.toBeNull();
+	});
+});
+
+describe("step 4: state constraint on an existing table", () => {
+	it("widens a table created by the step 2 schema and keeps its rows", () => {
+		db.run("DROP TABLE external_wake_sends");
+		db.run(`CREATE TABLE external_wake_sends (
+			wake_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL,
+			turn_kind TEXT NOT NULL CHECK (turn_kind IN ('message', 'task', 'event', 'aux')),
+			owner_id TEXT,
+			state TEXT NOT NULL CHECK (state IN ('queued', 'sending', 'accepted', 'withdrawn', 'uncertain', 'refused')),
+			transfer_token TEXT, left_host INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL, modified_at TEXT NOT NULL) STRICT`);
+		db.run(
+			"INSERT INTO external_wake_sends (wake_id, thread_id, turn_kind, state, left_host, created_at, modified_at) VALUES ('old', 't', 'task', 'sending', 1, 'c', 'm')",
+		);
+		applyExternalWakeSendsSchema(db);
+		applyExternalWakeSendsSchema(db);
+		expect(readExternalWakeSend(db, "old")).toMatchObject({ state: "sending", left_host: 1 });
+		for (const s of ["erased", "result_received", "stopped"])
+			db.run("UPDATE external_wake_sends SET state = ? WHERE wake_id = 'old'", [s]);
+		expect(() => db.run("UPDATE external_wake_sends SET state = 'bogus'")).toThrow();
+	});
+});
+
+describe("step 4: ledger retention", () => {
+	const thread = () =>
+		db.run(
+			"INSERT INTO threads (id, user_id, interface, host_origin, color, created_at, last_message_at, modified_at, deleted) VALUES ('t-1', 'u', 'web', 'A', 0, 'x', 'x', 'x', 0)",
+		);
+	const settle = (id: string) => {
+		queue(id);
+		db.run("UPDATE external_wake_sends SET state = 'erased' WHERE wake_id = ?", [id]);
+	};
+
+	it("removes settled entries with the thread's soft deletion and keeps unsettled ones", () => {
+		thread();
+		settle("done");
+		db.run("DELETE FROM durable_work WHERE id = 'done'");
+		queue("open");
+		db.run("UPDATE threads SET deleted = 1 WHERE id = 't-1'");
+		expect(readExternalWakeSend(db, "done")).toBeNull();
+		expect(state("open")).toBe("queued");
+	});
+
+	it("keeps a settled entry while its durable_work row can still be redriven", () => {
+		thread();
+		settle("dead");
+		db.run("UPDATE durable_work SET claim_state = 'dead_letter' WHERE id = 'dead'");
+		db.run("UPDATE threads SET deleted = 1 WHERE id = 't-1'");
+		expect(state("dead")).toBe("erased");
+		redriveDeadLetterDurableWork(db, "dead");
+		expect(beginDurableWorkTransfer(db, "dead")).toBeNull();
+	});
+
+	it("keeps every entry on a hard thread delete (reseed)", () => {
+		thread();
+		settle("done");
+		db.run("DELETE FROM threads WHERE id = 't-1'");
+		expect(state("done")).toBe("erased");
+	});
+
+	it("keeps an erased entry whose thread row is missing (reseed), with no alert", () => {
+		queue("gone");
+		expect(eraseQueuedText(db, "t-1", (q) => q.threadId === "t-1", { siteId: "A" })).toBe(1);
+		expect(state("gone")).toBe("erased");
+		expect(db.query("SELECT COUNT(*) AS n FROM messages WHERE role = 'alert'").get()).toEqual({
+			n: 0,
+		});
+	});
+
+	it("removes an erased entry whose thread is soft-deleted, with no alert", () => {
+		thread();
+		queue("gone");
+		db.run("UPDATE threads SET deleted = 1 WHERE id = 't-1'");
+		expect(eraseQueuedText(db, "t-1", (q) => q.threadId === "t-1", { siteId: "A" })).toBe(1);
+		expect(readExternalWakeSend(db, "gone")).toBeNull();
+		expect(db.query("SELECT COUNT(*) AS n FROM messages WHERE role = 'alert'").get()).toEqual({
+			n: 0,
+		});
 	});
 });
 

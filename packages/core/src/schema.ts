@@ -6,7 +6,12 @@ import {
 	SYNCED_TABLE_NAMES,
 	validateColumnName,
 } from "./change-log.js";
-import { applyExternalWakeSendsSchema } from "./external-wake-sends";
+import { applyExternalWakeErasuresSchema } from "./external-wake-erasures";
+import {
+	applyExternalWakeSendKeysSchema,
+	applyExternalWakeSendsRetention,
+	applyExternalWakeSendsSchema,
+} from "./external-wake-sends";
 import {
 	applyExternalWakeTurnsRetention,
 	applyExternalWakeTurnsSchema,
@@ -727,6 +732,7 @@ export function applyDurableWorkSchema(db: Database): void {
 		ON durable_work(expires_at) WHERE expires_at IS NOT NULL`);
 	// The sender's record of each external wake, written with its durable_work row.
 	applyExternalWakeSendsSchema(db);
+	applyExternalWakeSendKeysSchema(db);
 	// The route host's link from each external wake it claimed to its turn.
 	applyExternalWakeTurnsSchema(db);
 }
@@ -1791,6 +1797,9 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 
 	applyDurableWorkSchema(db);
 	applyExternalWakeTurnsRetention(db);
+	applyExternalWakeSendsRetention(db);
+	// R-ET113: erasures from any writer are recorded for the external-wake drain.
+	applyExternalWakeErasuresSchema(db);
 	db.run(`
 		CREATE TABLE IF NOT EXISTS relay_cycles (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,

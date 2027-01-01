@@ -1,5 +1,7 @@
 import type { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import { compareSemver } from "@bound/shared";
+import { insertMessageRow, withTx } from "./change-log";
 import {
 	emitDurableWorkWritten,
 	insertDurableWork,
@@ -22,10 +24,22 @@ export const EXTERNAL_WAKE_MIN_VERSION: string | null = null;
  * `sending` means a frame may have left. Settled states are never sent again.
  */
 export type ExternalWakeSendState =
-	"queued" | "sending" | "accepted" | "withdrawn" | "uncertain" | "refused";
+	| "queued"
+	| "sending"
+	| "accepted"
+	| "withdrawn"
+	| "uncertain"
+	| "refused"
+	| "result_received"
+	| "stopped"
+	| "erased";
 
-/** R-ET81/R-ET82: only `not_accepted` allows a redirect. */
-export type ExternalWakeOutcome = "not_accepted" | "accepted" | "uncertain";
+/**
+ * R-ET81/R-ET82: only `not_accepted` allows a redirect. `erased` (step 4) never
+ * does: the wake's text was erased, so it is not sent anywhere again, whether or
+ * not a frame had left.
+ */
+export type ExternalWakeOutcome = "not_accepted" | "accepted" | "uncertain" | "erased";
 
 export type ExternalWakeTurnKind = "message" | "task" | "event" | "aux";
 
@@ -49,21 +63,197 @@ export interface ExternalWakeSend {
 	owner_id: string | null;
 }
 
-/** Host-local, unsynced: only the starting host can act on it (R-DW19 style). */
-export function applyExternalWakeSendsSchema(db: Database): void {
-	db.run(`
-		CREATE TABLE IF NOT EXISTS external_wake_sends (
+const EXTERNAL_WAKE_SENDS_STATES =
+	"'queued', 'sending', 'accepted', 'withdrawn', 'uncertain', 'refused', 'result_received', 'stopped', 'erased'";
+
+const externalWakeSendsTable = (name: string) => `
+		CREATE TABLE ${name} (
 			wake_id TEXT PRIMARY KEY,
 			thread_id TEXT NOT NULL,
 			turn_kind TEXT NOT NULL CHECK (turn_kind IN ('message', 'task', 'event', 'aux')),
 			owner_id TEXT,
-			state TEXT NOT NULL CHECK (state IN ('queued', 'sending', 'accepted', 'withdrawn', 'uncertain', 'refused')),
+			state TEXT NOT NULL CHECK (state IN (${EXTERNAL_WAKE_SENDS_STATES})),
 			transfer_token TEXT,
 			left_host INTEGER NOT NULL DEFAULT 0,
 			created_at TEXT NOT NULL,
 			modified_at TEXT NOT NULL
+		) STRICT`;
+
+/**
+ * Host-local, unsynced: only the starting host can act on it (R-DW19 style).
+ * A table created by an earlier schema (b2303b22, six states) is rebuilt with
+ * the wider state CHECK in one transaction, keeping every row.
+ */
+export function applyExternalWakeSendsSchema(db: Database): void {
+	const existing = db
+		.query<{ sql: string }, []>(
+			"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'external_wake_sends'",
+		)
+		.get();
+	if (!existing) {
+		db.run(externalWakeSendsTable("external_wake_sends"));
+		return;
+	}
+	if (existing.sql.includes("'erased'")) return;
+	db.transaction(() => {
+		db.run(externalWakeSendsTable("external_wake_sends_widened"));
+		db.run(
+			`INSERT INTO external_wake_sends_widened
+			 (wake_id, thread_id, turn_kind, owner_id, state, transfer_token, left_host, created_at, modified_at)
+			 SELECT wake_id, thread_id, turn_kind, owner_id, state, transfer_token, left_host, created_at, modified_at
+			 FROM external_wake_sends`,
+		);
+		db.run("DROP TABLE external_wake_sends");
+		db.run("ALTER TABLE external_wake_sends_widened RENAME TO external_wake_sends");
+	})();
+}
+
+/**
+ * Step 4 (D7): the erasure keys of each ledger entry (IDs only), local and
+ * unsynced. They go with their entry (trigger on its delete), so an acknowledged
+ * wake whose `durable_work` row is gone can still be settled `erased`.
+ */
+export function applyExternalWakeSendKeysSchema(db: Database): void {
+	db.run(`
+		CREATE TABLE IF NOT EXISTS external_wake_send_keys (
+			wake_id TEXT NOT NULL,
+			kind TEXT NOT NULL CHECK (kind IN ('message', 'memory', 'thread_text', 'thread_deleted')),
+			source_id TEXT NOT NULL,
+			PRIMARY KEY (kind, source_id, wake_id)
 		) STRICT
 	`);
+	db.run(
+		"CREATE INDEX IF NOT EXISTS idx_external_wake_send_keys_wake ON external_wake_send_keys(wake_id)",
+	);
+	db.run("DROP TRIGGER IF EXISTS external_wake_send_keys_entry_deleted");
+	db.run(`
+		CREATE TRIGGER external_wake_send_keys_entry_deleted
+		AFTER DELETE ON external_wake_sends
+		BEGIN DELETE FROM external_wake_send_keys WHERE wake_id = OLD.wake_id; END
+	`);
+}
+
+/**
+ * Retention: when a thread is soft-deleted (locally or by sync), its settled
+ * ledger entries go in that statement's transaction, unless the wake's
+ * `durable_work` row still exists (a dead letter can be redriven, and a begin
+ * without an entry would send it). An entry still `queued` or `sending` is kept;
+ * if erasure later settles it, {@link settleErasedExternalWake} removes it then. A
+ * late answer for a removed entry finds no entry and is not accepted (R-ET37).
+ * Needs `threads`.
+ */
+export function applyExternalWakeSendsRetention(db: Database): void {
+	db.run("DROP TRIGGER IF EXISTS external_wake_sends_thread_deleted");
+	db.run(`
+		CREATE TRIGGER external_wake_sends_thread_deleted
+		AFTER UPDATE OF deleted ON threads WHEN NEW.deleted = 1
+		BEGIN DELETE FROM external_wake_sends
+			WHERE thread_id = NEW.id AND state NOT IN ('queued', 'sending')
+			  AND NOT EXISTS (SELECT 1 FROM durable_work WHERE durable_work.id = external_wake_sends.wake_id); END
+	`);
+}
+
+/** Ledger states an erasure still settles (D7): nothing has answered for the wake yet. */
+export const UNSETTLED_SEND_STATES = "'queued', 'sending', 'accepted', 'uncertain'";
+
+/**
+ * The wake's erasure keys (IDs only, never text) for `external_wake_send_keys`:
+ * own thread and every repeated thread (`thread_deleted`), repeated thread text
+ * (`thread_text`), repeated memories (`memory`), trigger and history messages
+ * (`message`). Kinds match the `external_wake_erasures` records.
+ */
+function externalWakeErasureKeys(raw: string): Array<[string, string]> {
+	let payload: Record<string, unknown>;
+	try {
+		payload = JSON.parse(raw) as Record<string, unknown>;
+	} catch {
+		return [];
+	}
+	const keys = new Map<string, [string, string]>();
+	const add = (kind: string, id: unknown) => {
+		if (typeof id === "string" && id.length > 0) keys.set(`${kind}\u0000${id}`, [kind, id]);
+	};
+	add("thread_deleted", payload.thread_id);
+	const repeated = payload.repeated as { keys?: unknown } | null | undefined;
+	for (const key of Array.isArray(repeated?.keys) ? repeated.keys : []) {
+		if (typeof key !== "string") continue;
+		if (key.startsWith("thread:")) {
+			add("thread_text", key.slice(7));
+			add("thread_deleted", key.slice(7));
+		} else if (key.startsWith("memory:")) add("memory", key.slice(7));
+	}
+	const collect = (list: unknown, field: string) => {
+		if (!Array.isArray(list)) return;
+		for (const item of list) add("message", (item as Record<string, unknown> | null)?.[field]);
+	};
+	collect(payload.triggers, "message_id");
+	collect((payload.context as Record<string, unknown> | null | undefined)?.history_sources, "id");
+	return [...keys.values()];
+}
+
+const EXTERNAL_WAKE_ERASED_TEXT =
+	"A queued external turn for this thread was erased with the text it carried and will not be sent again.";
+
+/**
+ * Step 4 (D7), starting host: called for an external wake that erasure deletes,
+ * in the same transaction as the delete. An entry in `queued` or `sending` becomes
+ * `erased` and, when `siteId` is given and the thread is live, the thread gets one
+ * alert (R-ET82). `erased` means: from `queued`, never sent; from `sending`, a frame
+ * may have left, so the outcome is unknown. In both cases nothing sends it again or
+ * redirects it. An entry whose thread is soft-deleted and whose `durable_work` row
+ * is gone is removed instead (retention: nothing can read it, and no alert is
+ * written). A missing thread row is not proof of deletion (a reseed clears the
+ * synced tables): the entry is settled and kept, with no alert. Returns whether
+ * the entry was settled.
+ */
+export function settleErasedExternalWake(
+	db: Database,
+	wakeId: string,
+	siteId: string | undefined,
+	now = new Date().toISOString(),
+): boolean {
+	return withTx(db, () => {
+		const entry = db
+			.query<{ thread_id: string }, [string, string]>(
+				`UPDATE external_wake_sends SET state = 'erased', transfer_token = NULL, modified_at = ?
+				 WHERE wake_id = ? AND state IN (${UNSETTLED_SEND_STATES}) RETURNING thread_id`,
+			)
+			.get(now, wakeId);
+		if (!entry) return false;
+		const thread = db
+			.query<{ deleted: number | null }, [string]>("SELECT deleted FROM threads WHERE id = ?")
+			.get(entry.thread_id);
+		if (!thread) return true;
+		const live = thread.deleted !== 1;
+		if (!live) {
+			db.run(
+				"DELETE FROM external_wake_sends WHERE wake_id = ? AND NOT EXISTS (SELECT 1 FROM durable_work WHERE id = ?)",
+				[wakeId, wakeId],
+			);
+			return true;
+		}
+		if (siteId === undefined) return true;
+		if (live)
+			insertMessageRow(
+				db,
+				{
+					id: randomUUID(),
+					thread_id: entry.thread_id,
+					role: "alert",
+					content: EXTERNAL_WAKE_ERASED_TEXT,
+					model_id: null,
+					tool_name: null,
+					created_at: now,
+					modified_at: now,
+					host_origin: siteId,
+					deleted: 0,
+					exit_code: null,
+					metadata: null,
+				},
+				siteId,
+			);
+		return true;
+	});
 }
 
 function releaseAtLeast(version: string | null | undefined, minimum: string | null): boolean {
@@ -125,6 +315,14 @@ export function queueExternalWake(
 			 VALUES (?, ?, ?, ?, 'queued', NULL, 0, ?, ?)`,
 			[row.id, send.thread_id, send.turn_kind, send.owner_id, now, now],
 		);
+		// Step 4 (D7): the keys outlive the durable_work row, so an erasure that
+		// arrives after the next hop acknowledged still finds this record.
+		for (const [kind, sourceId] of externalWakeErasureKeys(row.payload)) {
+			db.run(
+				"INSERT OR IGNORE INTO external_wake_send_keys (wake_id, kind, source_id) VALUES (?, ?, ?)",
+				[row.id, kind, sourceId],
+			);
+		}
 		return true;
 	})();
 	if (inserted && !outer)
@@ -147,7 +345,10 @@ function outcomeOf(state: ExternalWakeSendState): ExternalWakeOutcome {
 		case "refused":
 			return "not_accepted";
 		case "accepted":
+		case "result_received":
 			return "accepted";
+		case "erased":
+			return "erased";
 		default:
 			return "uncertain";
 	}
@@ -161,6 +362,30 @@ function outcomeOf(state: ExternalWakeSendState): ExternalWakeOutcome {
 export function classifyExternalWake(db: Database, wakeId: string): ExternalWakeOutcome | null {
 	const entry = readExternalWakeSend(db, wakeId);
 	return entry ? outcomeOf(entry.state) : null;
+}
+
+/**
+ * Step 4 (D7), starting host: an `external_wake_refused` error arrived for a wake.
+ * With `reason: "erased"` the entry settles `erased` from any unsettled state,
+ * including after an acknowledgement, and never permits a redirect. Any other
+ * refusal settles `refused` (known not accepted). An entry already settled keeps
+ * its state (an `erased` one is never turned into a redirectable `refused`).
+ * Returns the entry's outcome, or null when it has none.
+ */
+export function recordExternalWakeRefusal(
+	db: Database,
+	wakeId: string,
+	error: { code?: string; reason?: string },
+	now = new Date().toISOString(),
+): ExternalWakeOutcome | null {
+	if (error.code !== "external_wake_refused") return classifyExternalWake(db, wakeId);
+	const next = error.reason === "erased" ? "erased" : "refused";
+	db.run(
+		`UPDATE external_wake_sends SET state = ?, transfer_token = NULL, modified_at = ?
+		 WHERE wake_id = ? AND state IN ('queued', 'sending', 'accepted', 'uncertain')`,
+		[next, now, wakeId],
+	);
+	return classifyExternalWake(db, wakeId);
 }
 
 /**

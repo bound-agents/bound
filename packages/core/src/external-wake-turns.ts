@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { isExternalNotifyWakeup } from "@bound/shared";
 import { insertMessageRow, updateRowIf, withTx } from "./change-log";
+import { insertDurableWork, LOCAL_WORK_TARGET } from "./durable-work";
 
 /**
  * Route-host link from an external wake to its turn (Antigravity piece 13, step 3;
@@ -187,6 +188,62 @@ export function finishExternalWakeTurnByTurn(
 		body: { wake_id: link.wake_id, turn_id: turnId, status },
 	};
 	settleExternalWakeTurn(db, link.wake_id, "finished", JSON.stringify(outcome), now);
+}
+
+/** Optional `reason` on the `external_wake_refused` error payload for an erasure. */
+export const EXTERNAL_WAKE_ERASED_REASON = "erased";
+
+/**
+ * Step 4 (D7), route host: an inbox wake that an erasure is about to delete is
+ * refused first, in the caller's transaction. A `claimed` link becomes `refused`;
+ * a missing link is created `refused`, so a later resend gets the same refusal.
+ * The `external_wake_refused` reply (with `reason: "erased"`) is written to
+ * `source_site`. Returns `false` when the link is `open`, `finished` or `refused`:
+ * the caller must then leave the row alone. Otherwise returns the reply row to
+ * announce after commit (null when there is no source or the fence held a copy).
+ */
+export function refuseErasedExternalWake(
+	db: Database,
+	row: { id: string; payload: string; source_site: string | null },
+	siteId: string,
+	now = new Date().toISOString(),
+): { id: string; target_site_id: string } | null | false {
+	const body = {
+		error: "external wake refused: its text was erased",
+		retriable: false,
+		code: "external_wake_refused",
+		reason: EXTERNAL_WAKE_ERASED_REASON,
+	};
+	const outcome = JSON.stringify({ kind: "error", body });
+	const link = readExternalWakeTurn(db, row.id);
+	if (link) {
+		if (!settleExternalWakeTurn(db, row.id, "refused", outcome, now)) return false;
+	} else {
+		db.run(
+			`INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, outcome, claimed_at, settled_at)
+			 VALUES (?, ?, ?, 'refused', ?, ?, ?)`,
+			[row.id, externalThreadId(row.payload) ?? "", row.source_site, outcome, now, now],
+		);
+	}
+	if (!row.source_site) return null;
+	const target = row.source_site === siteId ? LOCAL_WORK_TARGET : row.source_site;
+	const inserted = insertDurableWork(db, {
+		id: randomUUID(),
+		target_site_id: target,
+		kind: "error",
+		payload: JSON.stringify(body),
+		idempotency_key: `response:${row.id}`,
+		expires_at: new Date(Date.parse(now) + 5 * 60 * 1000).toISOString(),
+		ref_id: row.id,
+		source_site: siteId,
+	});
+	if (!inserted) return null;
+	const written = db
+		.query<{ id: string }, [string, string]>(
+			"SELECT id FROM durable_work WHERE kind = 'error' AND idempotency_key = ? AND ref_id = ?",
+		)
+		.get(`response:${row.id}`, row.id);
+	return written ? { id: written.id, target_site_id: target } : null;
 }
 
 const EXTERNAL_WAKE_INTERRUPTED_TEXT =

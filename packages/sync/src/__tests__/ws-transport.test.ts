@@ -274,6 +274,67 @@ describe("WsTransport", () => {
 			const cursor = getPeerCursor(db, "peer-1");
 			expect(cursor?.last_received).toBe("2026-03-22T10:00:00.000Z_0001_peer-1");
 		});
+
+		it("applies and acknowledges a push whose external wake erasure drain throws, and logs it", () => {
+			const warnings: string[] = [];
+			const logged = new WsTransport({
+				db,
+				siteId: "hub",
+				eventBus,
+				logger: {
+					debug: () => {},
+					info: () => {},
+					warn: (message: string) => warnings.push(message),
+					error: () => {},
+				} as never,
+			});
+			// A recorded erasure on a schema the drain cannot act on: the drain throws.
+			db.run("CREATE TABLE external_wake_erasures (kind TEXT NOT NULL, source_id TEXT NOT NULL)");
+			db.run("INSERT INTO external_wake_erasures VALUES ('message', 'm-x')");
+			const sendFrames: Uint8Array[] = [];
+			const key = new Uint8Array(32).fill(1);
+			logged.addPeer(
+				"peer-1",
+				(frame: Uint8Array) => {
+					sendFrames.push(frame);
+					return true;
+				},
+				key,
+			);
+			try {
+				logged.handleChangelogPush("peer-1", {
+					entries: [
+						{
+							hlc: "2026-03-22T10:00:00.000Z_0001_peer-1",
+							table_name: "semantic_memory",
+							row_id: "mem-1",
+							site_id: "peer-1",
+							row_data: {
+								id: "mem-1",
+								key: "test",
+								value: "value",
+								source: "test",
+								created_at: "2026-03-22T10:00:00Z",
+								modified_at: "2026-03-22T10:00:00Z",
+								last_accessed_at: null,
+							},
+						},
+					],
+				});
+			} finally {
+				logged.stop();
+			}
+			expect(db.query("SELECT value FROM semantic_memory WHERE id = 'mem-1'").get()).toEqual({
+				value: "value",
+			});
+			const decoded = decodeFrame(sendFrames[0], key);
+			expect(decoded.ok && decoded.value.type).toBe(WsMessageType.CHANGELOG_ACK);
+			expect(getPeerCursor(db, "peer-1")?.last_received).toBe(
+				"2026-03-22T10:00:00.000Z_0001_peer-1",
+			);
+			expect(warnings.some((w) => w.includes("External wake erasure drain failed"))).toBe(true);
+			expect(db.query("SELECT COUNT(*) AS n FROM external_wake_erasures").get()).toEqual({ n: 1 });
+		});
 	});
 
 	describe("handleChangelogAck", () => {

@@ -1,4 +1,5 @@
 import {
+	drainExternalWakeErasures,
 	findActiveAgentByName,
 	findMemoryWriteTarget,
 	insertRow,
@@ -187,6 +188,8 @@ function handleForget(args: MemoryInput, ctx: ToolContext): string {
 			softDelete(ctx.db, "semantic_memory", entry.id, ctx.siteId);
 			totalEdges += cascadeDeleteEdges(ctx.db, entry.key, ctx.siteId, agentId);
 		}
+		// R-ET113: a queued external wake that repeats a forgotten memory goes too.
+		drainExternalWakeErasures(ctx.db, ctx.siteId);
 
 		const edgeSuffix = totalEdges > 0 ? ` (${totalEdges} edge(s) also removed)` : "";
 		return `Deleted ${entries.length} memories with prefix: ${prefix}${edgeSuffix}`;
@@ -224,6 +227,7 @@ function handleForget(args: MemoryInput, ctx: ToolContext): string {
 	}
 
 	softDelete(ctx.db, "semantic_memory", existing.id, ctx.siteId);
+	drainExternalWakeErasures(ctx.db, ctx.siteId);
 
 	const edgesCascaded = cascadeDeleteEdges(ctx.db, key, ctx.siteId, agentId);
 

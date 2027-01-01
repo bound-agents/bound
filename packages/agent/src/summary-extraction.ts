@@ -49,7 +49,7 @@ import { getClientSessions } from "./delegation";
 import { normalizeFilePathForKey } from "./file-thread-tracker";
 import { graphSeededRetrieval, MAX_GRAPH_KEYWORDS } from "./graph-queries";
 import { memoryEntryId } from "./memory-curation";
-import { clearStaleSummary } from "./redaction";
+import { clearStaleSummary, finishLocalErasure } from "./redaction";
 import {
 	describeListedThreadAgent,
 	describeThreadAgent,
@@ -432,6 +432,8 @@ function recordSummaryFailure(
 			supersede: true,
 		});
 	});
+	// The stale-summary clear above ran in this transaction; its erasure drain runs now.
+	finishLocalErasure(db, siteId);
 }
 
 export async function extractSummaryAndMemories(
@@ -643,6 +645,7 @@ Keep the summary under 500 tokens. Focus on information that helps continue the 
 			);
 			return true;
 		});
+		finishLocalErasure(db, siteId);
 		failureContext = null;
 		if (!stored) return { ok: true, value: { summaryGenerated: false, memoriesExtracted: 0 } };
 

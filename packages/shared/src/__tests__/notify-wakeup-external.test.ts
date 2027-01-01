@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { errorPayloadSchema, isExternalNotifyWakeup, parseNotifyWakeup } from "../relay-schemas";
+import {
+	errorPayloadSchema,
+	isExternalNotifyWakeup,
+	parseNotifyWakeup,
+	repeatedSourceKey,
+} from "../relay-schemas";
 
 // Antigravity piece 13, first slice (R-ET75 to R-ET79): the external form of
 // `notify_wakeup`. Legacy forms must parse exactly as before.
@@ -11,6 +16,8 @@ function externalWake(): Record<string, unknown> {
 		route_id: "site-a:antigravity:gemini-4-neon",
 		thinking_level: "high",
 		triggers: [{ message_id: "m1", client_id: "c1", sequence: 3 }, { message_id: "m2" }],
+		trigger_count: 2,
+		repeated: { known: true, keys: ["memory:k1", "thread:other"] },
 		owner_user_id: "user-1",
 		agent: { kind: "main" },
 		tools: [{ name: "memory", description: "d", parameters: {} }],
@@ -54,6 +61,14 @@ describe("parseNotifyWakeup legacy forms", () => {
 		const bothMissing = parseNotifyWakeup(JSON.stringify({ thread_id: "t" }));
 		expect(bothMissing.form).toBe("legacy-invalid");
 		expect(parseNotifyWakeup("{not json").form).toBe("legacy-invalid");
+	});
+});
+
+describe("external wake schema and erased stubs", () => {
+	it("rejects a payload that carries erased", () => {
+		const parsed = parseNotifyWakeup(JSON.stringify({ ...externalWake(), erased: true }));
+		expect(parsed.form).toBe("external-invalid");
+		if (parsed.form === "external-invalid") expect(parsed.error).toContain("erased");
 	});
 });
 
@@ -108,6 +123,8 @@ describe("parseNotifyWakeup external form", () => {
 		"route_id",
 		"thinking_level",
 		"triggers",
+		"trigger_count",
+		"repeated",
 		"owner_user_id",
 		"agent",
 		"tools",
@@ -196,6 +213,36 @@ describe("parseNotifyWakeup external form", () => {
 		if (parsed.form !== "external-invalid") return;
 		expect(parsed.error).toContain("owner_user_id");
 		expect(parsed.error).not.toContain(MARKER);
+	});
+
+	// Step 4 (R-ET113, D7): a wake's text must be erasable precisely.
+	it("refuses a wake whose repeated sources are unknown", () => {
+		const wake = { ...externalWake(), repeated: { known: false } };
+		expect(parseNotifyWakeup(JSON.stringify(wake)).form).toBe("external-invalid");
+	});
+
+	it("refuses a repeated key that is neither a thread nor a memory key", () => {
+		for (const key of ["file:x", "thread:", "memory"]) {
+			const wake = { ...externalWake(), repeated: { known: true, keys: [key] } };
+			expect(parseNotifyWakeup(JSON.stringify(wake)).form).toBe("external-invalid");
+		}
+	});
+
+	it("refuses an original trigger count below the triggers it carries", () => {
+		const wake = { ...externalWake(), trigger_count: 1 };
+		expect(parseNotifyWakeup(JSON.stringify(wake)).form).toBe("external-invalid");
+	});
+
+	it("keeps an empty trigger list valid, with its original count", () => {
+		const wake = { ...externalWake(), triggers: [], trigger_count: 0 };
+		expect(parseNotifyWakeup(JSON.stringify(wake)).form).toBe("external");
+		const erased = { ...externalWake(), triggers: [], trigger_count: 2 };
+		expect(parseNotifyWakeup(JSON.stringify(erased)).form).toBe("external");
+	});
+
+	it("builds the repeated-source keys", () => {
+		expect(repeatedSourceKey("thread", "x")).toBe("thread:x");
+		expect(repeatedSourceKey("memory", "y")).toBe("memory:y");
 	});
 });
 

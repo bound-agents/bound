@@ -1,4 +1,5 @@
 import {
+	drainExternalWakeErasures,
 	findLiveThreadById,
 	findThreadArchiveBlocker,
 	listLiveThreadIdsOlderThan,
@@ -102,6 +103,8 @@ export function createArchiveTool(ctx: ToolContext): RegisteredTool {
 
 					// Soft-delete the thread
 					softDelete(ctx.db, "threads", threadId, ctx.siteId);
+					// R-ET113: a queued external wake for the thread goes with it.
+					drainExternalWakeErasures(ctx.db, ctx.siteId);
 
 					return `Thread archived: ${threadId}`;
 				}
@@ -130,6 +133,7 @@ export function createArchiveTool(ctx: ToolContext): RegisteredTool {
 					for (const thread of archivable) {
 						softDelete(ctx.db, "threads", thread.id, ctx.siteId);
 					}
+					drainExternalWakeErasures(ctx.db, ctx.siteId);
 
 					const suffix =
 						skipped > 0

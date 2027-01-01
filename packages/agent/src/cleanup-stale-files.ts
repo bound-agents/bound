@@ -2,6 +2,7 @@
 
 import type { Database } from "bun:sqlite";
 import {
+	drainExternalWakeErasures,
 	listActiveMemoryIdsByKeyPrefix,
 	listPrunableEmptyThreadIds,
 	softDelete,
@@ -30,7 +31,7 @@ export function cleanupStaleFiles(db: Database, siteId: string): { pruned: numbe
 	for (const row of rows) {
 		softDelete(db, "files", row.id, siteId);
 	}
-
+	drainExternalWakeErasures(db, siteId);
 	return { pruned: rows.length };
 }
 
@@ -57,6 +58,7 @@ export function cleanupOutboxAuditEntries(
 	for (const row of rows) {
 		softDelete(db, "semantic_memory", row.id, siteId);
 	}
+	drainExternalWakeErasures(db, siteId);
 	return { pruned: rows.length };
 }
 
@@ -99,5 +101,7 @@ export function cleanupEmptyThreads(
 	for (const row of rows) {
 		softDelete(db, "threads", row.id, siteId);
 	}
+	// R-ET113: a queued external wake for a deleted thread goes with it.
+	drainExternalWakeErasures(db, siteId);
 	return { pruned: rows.length };
 }

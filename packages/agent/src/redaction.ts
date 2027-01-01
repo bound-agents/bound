@@ -1,6 +1,10 @@
 import type { Database } from "bun:sqlite";
 import {
 	BACKGROUND_RESULT_EVENT,
+	drainExternalWakeErasuresAfterCommit,
+	type ErasedSources,
+	emitDurableWorkWritten,
+	eraseExternalWakes,
 	eraseQueuedText,
 	findFileIdContentDeletedByPath,
 	findFirstMessageIdByThreadAndRole,
@@ -18,11 +22,60 @@ import {
 	withTx,
 } from "@bound/core";
 import type { Message, Result, Thread } from "@bound/shared";
-import { createLogger, offloadToolResultPath, parseOffloadPointer } from "@bound/shared";
+import {
+	createLogger,
+	offloadToolResultPath,
+	parseOffloadPointer,
+	repeatedSourceKey,
+} from "@bound/shared";
 import { cascadeDeleteEdges } from "./graph-queries";
 import { notificationMessageId } from "./notification-injection";
 
 const logger = createLogger("@bound/agent", "redaction");
+
+/**
+ * Route-host refusals (R-ET113) written inside a redaction's transaction, per
+ * database; they are announced by {@link finishLocalErasure} after the commit. A
+ * reply whose row a rollback removed is never announced.
+ */
+const pendingReplies = new WeakMap<Database, Array<{ id: string; target_site_id: string }>>();
+
+function repliesFor(db: Database): Array<{ id: string; target_site_id: string }> {
+	let list = pendingReplies.get(db);
+	if (!list) {
+		list = [];
+		pendingReplies.set(db, list);
+	}
+	return list;
+}
+
+function eraseWakes(db: Database, sources: ErasedSources, siteId: string): void {
+	eraseExternalWakes(db, sources, { siteId, replies: repliesFor(db) });
+}
+
+/**
+ * After a local erasure commits: announce its refusals, then drain the erasure
+ * records its writes left (an acknowledged wake is settled from them). Does
+ * nothing inside an open transaction; the caller runs it after its own commit.
+ * Neither step can make the erasure fail or look failed: errors are logged and
+ * the records wait for the next drain.
+ */
+export function finishLocalErasure(db: Database, siteId: string): void {
+	if (db.inTransaction) return;
+	const held = pendingReplies.get(db)?.splice(0) ?? [];
+	const exists = db.query<{ n: number }, [string]>(
+		"SELECT COUNT(*) AS n FROM durable_work WHERE id = ?",
+	);
+	const replies = held.filter((reply) => (exists.get(reply.id)?.n ?? 0) > 0);
+	try {
+		emitDurableWorkWritten(replies);
+	} catch (error) {
+		logger.warn("Announcing an external wake refusal failed after a redaction", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+	drainExternalWakeErasuresAfterCommit(db, siteId, logger);
+}
 
 export interface RedactionResult {
 	messagesRedacted: number;
@@ -97,6 +150,8 @@ function eraseMemory(db: Database, memory: ErasableMemory, siteId: string): numb
 		siteId,
 		SUPERSEDE,
 	);
+	// R-ET113: a queued external wake that repeats this memory goes too.
+	eraseWakes(db, { keys: [repeatedSourceKey("memory", memory.id)] }, siteId);
 	if (memory.deleted === 1) return 0;
 	return cascadeDeleteEdges(db, memory.key, siteId, memory.agent_id);
 }
@@ -108,6 +163,8 @@ function clearThreadText(
 	siteId: string,
 ): void {
 	if (!clear.summary && !clear.title) return;
+	// R-ET113: a queued external wake that repeats this summary or title goes too.
+	eraseWakes(db, { keys: [repeatedSourceKey("thread", threadId)] }, siteId);
 	updateRow(
 		db,
 		"threads",
@@ -153,10 +210,13 @@ const AFTER_COMMIT = {
 		}),
 };
 
-function attempt<T>(db: Database, run: () => T): Result<T, Error> {
+function attempt<T>(db: Database, siteId: string, run: () => T): Result<T, Error> {
 	try {
-		return { ok: true, value: withTx(db, run, AFTER_COMMIT) };
+		const value = withTx(db, run, AFTER_COMMIT);
+		finishLocalErasure(db, siteId);
+		return { ok: true, value };
 	} catch (error) {
+		if (!db.inTransaction) pendingReplies.delete(db);
 		return { ok: false, error: error instanceof Error ? error : new Error("Unknown error") };
 	}
 }
@@ -285,11 +345,12 @@ export function redactMessage(
 	messageId: string,
 	siteId: string,
 ): Result<void, Error> {
-	return attempt(db, () => {
+	return attempt(db, siteId, () => {
 		const message = findMessageById(db, messageId);
 		if (!message) throw new Error("Message not found");
 		const threadId = message.thread_id;
-		eraseQueuedText(db, threadId, isQueuedFrom(db, message));
+		eraseQueuedText(db, threadId, isQueuedFrom(db, message), { siteId });
+		eraseWakes(db, { messageIds: [messageId] }, siteId);
 		// Follow up on earlier redactions first: what is cleared below would hide them.
 		clearStaleSummary(db, threadId, siteId);
 		const thread = findThreadById(db, threadId);
@@ -315,14 +376,15 @@ export function redactThread(
 	threadId: string,
 	siteId: string,
 ): Result<RedactionResult, Error> {
-	return attempt(db, () => {
+	return attempt(db, siteId, () => {
 		const messages = db
 			.prepare("SELECT id, role, content, tool_name FROM messages WHERE thread_id = ?")
 			.all(threadId) as RedactableMessage[];
 		const thread = findThreadById(db, threadId);
 		for (const message of messages)
 			eraseMessage(db, threadId, thread?.user_id ?? null, message, siteId);
-		eraseQueuedText(db, threadId, isThreadsQueuedText(threadId));
+		eraseQueuedText(db, threadId, isThreadsQueuedText(threadId), { siteId });
+		eraseWakes(db, { threadId, messageIds: messages.map((m) => m.id) }, siteId);
 
 		if (thread) clearThreadText(db, threadId, { summary: true, title: true }, siteId);
 
@@ -368,6 +430,7 @@ export function clearStaleSummary(db: Database, threadId: string, siteId: string
 		},
 		AFTER_COMMIT,
 	);
+	finishLocalErasure(db, siteId);
 	return true;
 }
 

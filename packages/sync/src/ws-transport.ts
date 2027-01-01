@@ -15,6 +15,7 @@ import {
 	type DurableWorkRow,
 	deadLetterDurableWork,
 	deadLetterExpiredDurableWork,
+	drainExternalWakeErasuresAfterCommit,
 	findAdvisoryById,
 	findChangeLogEntryByHlc,
 	findConnectorHandleForSyncNotification,
@@ -1718,6 +1719,8 @@ export class WsTransport {
 	 */
 	applySnapshotChunk(tableName: string, rows: Array<Record<string, unknown>>): number {
 		const counts = applySnapshotRowsWithCounts(this.config.db, tableName, rows, this.config.logger);
+		// R-ET113: erasures the apply recorded act on queued external wakes after commit.
+		drainExternalWakeErasuresAfterCommit(this.config.db, this.config.siteId, this.config.logger);
 		// Forbidden system messages (invariant #19) are dropped by design, not missing.
 		const forbidden =
 			tableName === "messages" ? rows.filter((row) => row.role === "system").length : 0;
@@ -2152,6 +2155,8 @@ export class WsTransport {
 				}
 			},
 		});
+		// R-ET113: erasures the replay recorded act on queued external wakes after commit.
+		drainExternalWakeErasuresAfterCommit(this.config.db, this.config.siteId, this.config.logger);
 		this.config.logger?.debug("WsTransport changelog_push received", {
 			peerSiteId,
 			entryCount: entries.length,
@@ -6274,6 +6279,7 @@ export class WsTransport {
 				written,
 			);
 			state.counts.applied += counts.applied;
+			drainExternalWakeErasuresAfterCommit(this.config.db, this.config.siteId, this.config.logger);
 			state.counts.skipped += counts.skipped;
 			state.counts.failed += counts.failed;
 			return counts.applied;

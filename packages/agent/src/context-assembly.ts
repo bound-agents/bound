@@ -615,10 +615,10 @@ interface AssembledContextParts {
 	repeated: { known: true; keys: string[] } | { known: false };
 }
 
-/** The key `repeated` and the agy session ledger use for a thread's summary or title, or a memory row. */
-export function repeatedSourceKey(kind: "thread" | "memory", id: string): string {
-	return `${kind}:${id}`;
-}
+/** The key `repeated` and the agy session ledger use; defined in shared so core can match it. */
+import { repeatedSourceKey } from "@bound/shared";
+
+export { repeatedSourceKey };
 
 /**
  * Task types whose wakeup payload copies other stored text without its key: a

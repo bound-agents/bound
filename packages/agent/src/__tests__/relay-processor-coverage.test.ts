@@ -675,6 +675,8 @@ describe("RelayProcessor - handleNotifyWakeup", () => {
 		route_id: "site-a:antigravity:gemini-4-neon",
 		thinking_level: "high",
 		triggers: [{ message_id: "m1" }],
+		trigger_count: 1,
+		repeated: { known: true, keys: [] },
 		owner_user_id: "user-1",
 		agent: { kind: "main" },
 		tools: [{ name: "memory" }],
@@ -723,6 +725,16 @@ describe("RelayProcessor - handleNotifyWakeup", () => {
 		expect(hasPending(db, "thread-x")).toBe(false);
 		expect(emitted.some((e) => e.event === "notify:enqueued")).toBe(false);
 	}
+
+	it("refuses a wake whose trigger was already redacted here with reason erased", async () => {
+		db.run(
+			"INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin, deleted) VALUES ('m1', 'thread-x', 'user', '[redacted]', 'x', 'x', 'A', 0)",
+		);
+		const { id, emitted } = await runWake(externalWake());
+		expectRefused(id, emitted, /erased/);
+		const body = JSON.parse(readResponse(db, id, "error")?.payload ?? "{}");
+		expect(body.reason).toBe("erased");
+	});
 
 	it("refuses a complete external wake as unsupported", async () => {
 		const { id, emitted } = await runWake(externalWake());
