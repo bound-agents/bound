@@ -41,7 +41,6 @@ import {
 	acknowledgeBatch,
 	claimPending,
 	countBackgroundToolCallsByThread,
-	createExternalWakeUnstartedProbe,
 	DEFAULT_MODEL_HINT,
 	type DispatchEntry,
 	type ExecutorRunResult,
@@ -150,6 +149,7 @@ import { createSyncServer, createWebServer } from "@bound/web";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { resolveThreadModel, runLocalAgentLoop } from "../../lib/message-handler";
 import type { AgentLoopFactory } from "./agent-factory.js";
+import { createExternalTurnDeps, type ExternalTurnDeps } from "./external-turn-deps.js";
 import { McpEventServerSync } from "./mcp-events.js";
 import {
 	type ConnectorToolSource,
@@ -588,6 +588,11 @@ export interface ServerResult {
 	 */
 	syncMcpEventServers: () => Promise<void>;
 	wsTransportHolder: WsTransportHolder;
+	/**
+	 * Piece 13 step 9 S5w: the forwarder wiring for external-turn callers, built once per
+	 * process. Nothing reads it in production yet. Absent only on the no-server fallback.
+	 */
+	externalTurnDeps?: ExternalTurnDeps;
 }
 
 export interface ServerDeps {
@@ -793,6 +798,14 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		onQuiet: endTurnRun,
 	});
 	const backgroundAuxRunTimeoutMs = deps.backgroundAuxRunTimeoutMs ?? UNWATCHED_RUN_DEADLINE_MS;
+	// S5w: one holder per process; the forwarder is attached with the web server below.
+	// Closed on server stop even when the web server never started.
+	const externalTurnDeps = createExternalTurnDeps({
+		db: appContext.db,
+		siteId: appContext.siteId,
+		hubSiteId,
+	});
+	scanIntervalStops.push(() => externalTurnDeps.close());
 	const handleMessageTracker = new HandleMessageTracker();
 	handleMessageTracker.startWatchdog();
 
@@ -1020,8 +1033,11 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		// Message sweep (R-ET82): asks a route host, only if not started, about an expired wake.
 		// Called only for an expired `accepted` message-turn record, so it costs nothing otherwise.
 		relayProcessor.setExternalWakeUnstartedProbe?.(
-			createExternalWakeUnstartedProbe(
+			externalTurnDeps.attachForwarder(
 				createThreadCancelForwarder(appContext, {
+					...(deps.threadCancelForwardTimeoutMs !== undefined && {
+						timeoutMs: deps.threadCancelForwardTimeoutMs,
+					}),
 					...(relayProcessor.stopOwnExternalWake && {
 						stopOwnExternalWake: (wakeId: string, threadId: string, onlyIfUnstarted?: boolean) =>
 							relayProcessor.stopOwnExternalWake?.(wakeId, threadId, onlyIfUnstarted) ??
@@ -2765,6 +2781,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		syncMcpEventServers: () =>
 			mcpEventSync && deps.mcpClients ? mcpEventSync.sync(deps.mcpClients) : Promise.resolve(),
 		wsTransportHolder,
+		externalTurnDeps,
 	};
 }
 

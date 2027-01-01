@@ -1195,6 +1195,9 @@ async function bootNode(
 			schedulerHandle?.pauseIntake();
 			serverResult.threadExecutor.beginDrain();
 			relayProcessor.pauseRemoteClaims();
+			// Releases any run waiting on an external turn; never stops the turn (D9-5). The
+			// no-server fallback has no holder.
+			if ("externalTurnDeps" in serverResult) serverResult.externalTurnDeps?.drain();
 		},
 		inFlight: () => ({
 			turns: serverResult.threadExecutor.activeThreads.size,
