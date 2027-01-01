@@ -244,13 +244,13 @@ follow [Connect an ACP editor](/bound/interfaces/acp-editor/).
 
 ### Git fails inside the Windows sandbox
 
-Git for Windows needs access to a few host objects that AppContainer processes can't open by default, so Git can fail with `could not open '/dev/null'` or `Unable to read current working directory`. Run this once from an elevated terminal:
+Git for Windows needs access to a few host objects that AppContainer processes can't open by default, so Git can fail with `could not open '/dev/null'` or `Unable to read current working directory`. A workspace on a drive other than the system drive also needs its drive root opened to the sandbox, or Node and Biome fail with `EPERM: operation not permitted, lstat 'P:\'`. Run this once from an elevated terminal:
 
 ```powershell
 boundless --setup-sandbox
 ```
 
-It installs the lowbox helper and applies the required grants, and re-applies them after each reboot. `boundless --uninstall-sandbox-setup` removes the helper and boot task; grants already applied stay in place.
+It installs the lowbox helper and applies the required grants, including read-attributes access on the root of every fixed drive, and re-applies them after each reboot. The drive-root grant doesn't let the sandbox list the drive. Run it again after adding a drive. `boundless --uninstall-sandbox-setup` removes the helper and boot task; grants already applied stay in place.
 
 When a grant is missing, `boundless` logs a warning naming it, such as `lowbox sandbox is missing host grants (device:MountPointManager)`. Run `bound-lowbox.exe check-host` to print the state of every host grant. `bound-lowbox.exe revoke-grants` removes the ACL changes the sandbox made.
 

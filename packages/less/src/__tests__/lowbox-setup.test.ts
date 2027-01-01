@@ -3,6 +3,7 @@ import { resetMissingGrantsWarningForTest, warnMissingGrantsOnce } from "../tool
 import {
 	installedHelperPath,
 	LOWBOX_SETUP_TASK_NAME,
+	missingHostGrants,
 	setupSandbox,
 	uninstallSandboxSetup,
 } from "../tools/lowbox-setup";
@@ -106,6 +107,44 @@ describe("setupSandbox", () => {
 		const result = setupSandbox({ ...base, run });
 		expect(result.ok).toBe(false);
 		expect(result.message).toContain("missing");
+	});
+
+	it("names a non-system drive root setup-host could not grant (#1108)", () => {
+		const target = installedHelperPath("C:\\Program Files");
+		const { run } = fakeRun({
+			[`${target} setup-host`]: {
+				status: 3,
+				stdout:
+					'{"ok":false,"nul":"present","mountPointManager":"present","systemDriveRoot":"present","usersRoot":"present","driveRoots":{"D:":"present","P:":"missing"}}',
+			},
+		});
+		const result = setupSandbox({ ...base, run });
+		expect(result.ok).toBe(false);
+		expect(result.message).toContain("missing ancestor:P:\\");
+		expect(result.message).not.toContain("D:");
+	});
+});
+
+describe("missingHostGrants", () => {
+	it("lists every missing device and directory grant, including non-system drive roots (#1108)", () => {
+		const stdout =
+			'{"ok":false,"nul":"missing","mountPointManager":"granted","systemDriveRoot":"present","usersRoot":"missing","driveRoots":{"E:":"granted","P:":"missing"}}\n';
+		expect(missingHostGrants(stdout, "C:")).toEqual([
+			"device:NUL",
+			"ancestor:C:\\Users",
+			"ancestor:P:\\",
+		]);
+	});
+
+	it("reports nothing missing for a complete report and null for non-JSON output", () => {
+		expect(
+			missingHostGrants(
+				'{"ok":true,"nul":"present","mountPointManager":"present","systemDriveRoot":"present","usersRoot":"present","driveRoots":{}}',
+			),
+		).toEqual([]);
+		expect(missingHostGrants('{"ok":false,"nul":"missing"}')).toEqual(["device:NUL"]);
+		expect(missingHostGrants("Access is denied.")).toBeNull();
+		expect(missingHostGrants("null")).toBeNull();
 	});
 });
 

@@ -4,13 +4,19 @@ import { join } from "node:path";
 import { resolveLowboxHelperPath } from "./lowbox-runtime";
 
 /**
- * One-time elevated host setup for the Windows lowbox (#335, #338).
+ * One-time elevated host setup for the Windows lowbox (#335, #338, #1108).
  *
  * Two device objects refuse AppContainer opens by default and only an elevated
  * token can add the ACE: `\\.\NUL` (git opens /dev/null at startup) and
  * `\\.\MountPointManager` (git's getcwd asks it for the DOS volume name). The
  * ACEs live in memory until reboot, so setup grants them now and registers a
  * boot-time task that runs `bound-lowbox setup-host` as SYSTEM.
+ *
+ * setup-host also adds a non-inheritable traverse/read-attributes ACE to the
+ * system drive root, `<SystemDrive>\Users`, and the root of every other fixed
+ * drive. Node's `realpathSync` lstats the drive root, so a workspace on `P:\`
+ * cannot run scripts until `P:\` carries it, and only an administrator can
+ * change a drive root's DACL.
  *
  * The task runs a copy of the helper under %ProgramFiles%\bound, which only
  * administrators can write. Pointing a SYSTEM task at the per-user copy under
@@ -64,6 +70,38 @@ export function installedHelperPath(programFiles: string): string {
 	return join(programFiles, "bound", "bound-lowbox.exe");
 }
 
+interface HostGrantReport {
+	nul?: string;
+	mountPointManager?: string;
+	systemDriveRoot?: string;
+	usersRoot?: string;
+	driveRoots?: Record<string, string>;
+}
+
+/**
+ * Names every grant a `setup-host` / `check-host` JSON report lists as missing,
+ * in the `device:` / `ancestor:` form the spawn-time warning uses. Returns null
+ * when stdout is not a report.
+ */
+export function missingHostGrants(stdout: string, systemDrive = "C:"): string[] | null {
+	let report: HostGrantReport;
+	try {
+		report = JSON.parse(stdout.trim()) as HostGrantReport;
+	} catch {
+		return null;
+	}
+	if (report === null || typeof report !== "object") return null;
+	const missing: string[] = [];
+	if (report.nul === "missing") missing.push("device:NUL");
+	if (report.mountPointManager === "missing") missing.push("device:MountPointManager");
+	if (report.systemDriveRoot === "missing") missing.push(`ancestor:${systemDrive}\\`);
+	if (report.usersRoot === "missing") missing.push(`ancestor:${systemDrive}\\Users`);
+	for (const [drive, state] of Object.entries(report.driveRoots ?? {})) {
+		if (state === "missing") missing.push(`ancestor:${drive}\\`);
+	}
+	return missing;
+}
+
 function isElevated(run: ReturnType<typeof resolveDeps>["run"]): boolean {
 	// `net session` succeeds only from an elevated token.
 	return run("net", ["session"]).status === 0;
@@ -93,9 +131,14 @@ export function setupSandbox(deps: LowboxSetupDeps = {}): LowboxSetupResult {
 	}
 	const grant = d.run(target, ["setup-host"]);
 	if (grant.status !== 0) {
+		const missing = missingHostGrants(grant.stdout, process.env.SystemDrive ?? "C:");
+		const detail =
+			missing && missing.length > 0
+				? `missing ${missing.join(", ")}`
+				: grant.stdout.trim() || grant.stderr.trim();
 		return {
 			ok: false,
-			message: `bound-lowbox setup-host failed (exit ${grant.status}): ${grant.stdout.trim() || grant.stderr.trim()}`,
+			message: `bound-lowbox setup-host failed (exit ${grant.status}): ${detail}`,
 		};
 	}
 	const task = d.run("schtasks", [

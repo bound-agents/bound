@@ -2270,10 +2270,12 @@ int inspectCleanupFatal(const wchar_t* phase, unsigned long status) {
 //    getcwd uses, asks the mount manager for the DOS volume name. Without access the call fails
 //    with ERROR_ACCESS_DENIED and git reports "Unable to read current working directory" (#338).
 //    The grant is FILE_GENERIC_EXECUTE (FX), the mask Everyone and Restricted already hold.
-// Two directories also block path resolution for profiles rooted under C:\Users\<user>:
-// <SystemDrive>:\ and <SystemDrive>:\Users are owned by TrustedInstaller/SYSTEM, so an unelevated
-// per-spawn grantAncestorTraverse cannot add its ACE. setup-host adds one non-inheritable
-// list/traverse ACE for ALL APPLICATION PACKAGES on each, which grantAncestorTraverse then finds.
+// Directories also block path resolution: <SystemDrive>:\ and <SystemDrive>:\Users (profiles live
+// under C:\Users\<user>) and the root of every other fixed drive (a workspace on P:\bound needs
+// P:\; Node's realpathSync lstats the drive root, #1108). Those are owned by
+// TrustedInstaller/SYSTEM or carry admin-only WRITE_DAC, so an unelevated per-spawn
+// grantAncestorTraverse cannot add its ACE. setup-host adds one non-inheritable list/traverse
+// ACE for ALL APPLICATION PACKAGES on each, which grantAncestorTraverse then finds.
 // Device ACEs live until reboot; directory ACEs persist. Writing them needs WRITE_DAC, which
 // BUILTIN\Administrators holds only in an elevated token. An unelevated helper records missing
 // grants in readiness JSON instead of failing silently; `bound-lowbox setup-host` (run elevated,
@@ -2386,11 +2388,32 @@ std::wstring systemDrive() {
 	return std::wstring(drive, length);
 }
 
+// Fixed local drives other than the system drive, as "X:" (#1108). A drive whose root cannot
+// be queried for a reason other than access (a locked or absent volume) is skipped rather than
+// reported missing, so it cannot fail setup-host.
+std::vector<std::wstring> fixedNonSystemDrives() {
+	std::vector<std::wstring> drives;
+	const std::wstring system = systemDrive();
+	const DWORD mask = GetLogicalDrives();
+	for (int index = 0; index < 26; ++index) {
+		if (!(mask & (1u << index))) continue;
+		const std::wstring drive{static_cast<wchar_t>(L'A' + index), L':'};
+		if (_wcsicmp(drive.c_str(), system.c_str()) == 0) continue;
+		const std::wstring root = drive + L"\\";
+		if (GetDriveTypeW(root.c_str()) != DRIVE_FIXED) continue;
+		if (GetFileAttributesW(root.c_str()) == INVALID_FILE_ATTRIBUTES &&
+			GetLastError() != ERROR_ACCESS_DENIED) continue;
+		drives.push_back(drive);
+	}
+	return drives;
+}
+
 struct HostGrants {
 	DeviceGrant nul;
 	DeviceGrant mountPointManager;
 	DeviceGrant systemDriveRoot;
 	DeviceGrant usersRoot;
+	std::vector<std::pair<std::wstring, DeviceGrant>> driveRoots;
 };
 
 HostGrants ensureHostDeviceGrants(bool mutate) {
@@ -2399,22 +2422,34 @@ HostGrants ensureHostDeviceGrants(bool mutate) {
 	const DWORD usersAttributes = GetFileAttributesW(users.c_str());
 	const bool usersExists = usersAttributes != INVALID_FILE_ATTRIBUTES &&
 		(usersAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-	return {
+	HostGrants grants{
 		ensureDeviceAppContainerAccess(L"\\\\.\\NUL", nullDeviceAppContainerAccess, mutate),
 		ensureDeviceAppContainerAccess(L"\\\\.\\MountPointManager", mountManagerAppContainerAccess,
 			mutate),
 		ensureDirectoryAppContainerTraverse(drive + L"\\", mutate),
 		usersExists ? ensureDirectoryAppContainerTraverse(users, mutate) : DeviceGrant::Present,
+		{},
 	};
+	for (const auto& other : fixedNonSystemDrives()) {
+		grants.driveRoots.emplace_back(other, ensureDirectoryAppContainerTraverse(other + L"\\", mutate));
+	}
+	return grants;
 }
 
 int reportHostGrants(const HostGrants& grants) {
-	const bool ok = grants.nul != DeviceGrant::Missing && grants.mountPointManager != DeviceGrant::Missing &&
+	bool ok = grants.nul != DeviceGrant::Missing && grants.mountPointManager != DeviceGrant::Missing &&
 		grants.systemDriveRoot != DeviceGrant::Missing && grants.usersRoot != DeviceGrant::Missing;
+	for (const auto& root : grants.driveRoots) ok = ok && root.second != DeviceGrant::Missing;
 	std::cout << "{\"ok\":" << (ok ? "true" : "false") << ",\"nul\":\"" << deviceGrantName(grants.nul)
 		<< "\",\"mountPointManager\":\"" << deviceGrantName(grants.mountPointManager)
 		<< "\",\"systemDriveRoot\":\"" << deviceGrantName(grants.systemDriveRoot)
-		<< "\",\"usersRoot\":\"" << deviceGrantName(grants.usersRoot) << "\"}" << std::endl;
+		<< "\",\"usersRoot\":\"" << deviceGrantName(grants.usersRoot) << "\",\"driveRoots\":{";
+	for (size_t index = 0; index < grants.driveRoots.size(); ++index) {
+		const auto& root = grants.driveRoots[index];
+		std::cout << (index ? "," : "") << "\"" << static_cast<char>(root.first[0]) << ":\":\""
+			<< deviceGrantName(root.second) << "\"";
+	}
+	std::cout << "}}" << std::endl;
 	return ok ? 0 : 3;
 }
 
@@ -2779,7 +2814,7 @@ bool stampAce(const std::wstring& path, const Capability& cap, DWORD mask, DWORD
 }
 
 // Grants cap `mask` on every ancestor of path (non-inheritable). Ancestors already open to ALL
-// APPLICATION PACKAGES (setup-host's C:\ and C:\Users) are skipped; failures become
+// APPLICATION PACKAGES (setup-host's drive roots and C:\Users) are skipped; failures become
 // missingGrants entries instead of failing the spawn.
 void stampAncestors(const std::wstring& rawPath, const Capability& cap, DWORD mask,
 	PSID allApplicationPackages) {
