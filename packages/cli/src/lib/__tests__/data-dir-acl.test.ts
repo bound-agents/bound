@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, win32 } from "node:path";
+import { serviceAccountSid } from "@bound/core";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import {
 	type AclRunOptions,
@@ -28,7 +29,6 @@ import {
 	prepareDataDir,
 	recordDataDirOperator,
 	restrictedDacl,
-	serviceAccountSid,
 } from "../data-dir-acl";
 
 const USER = "S-1-5-21-1004336348-1177238915-682003330-1001";

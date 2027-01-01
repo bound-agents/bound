@@ -392,6 +392,11 @@ Current defenses:
   by default only administrators and SYSTEM can write. The service uses it to keep that account's
   access in the repair command it prints, and prints no command without it.
 - On macOS and Linux, key files are written owner-only.
+- On Windows, `vault.key` does not inherit access. The account that wrote it and Administrators have
+  Full Control. The Bound service and the recorded operator each get Read and Delete on a file the
+  other wrote. An account's own write gives the service access only when the install record names that
+  data directory. Service install grants on an existing `vault.key` only if it is a regular file with one
+  name, because the service can create links in the data directory.
 
 Gaps:
 
@@ -410,6 +415,11 @@ Gaps:
 - A service installed under a user profile probably cannot read the permissions of the folders above
   it, so its check is incomplete at every start.
 - The check does not report grants to AppContainer SIDs and does not evaluate deny entries.
+- Service install checks `vault.key` for links just before the grant. The file could be swapped between
+  the two steps.
+- The install record matches a data directory by path text. If a foreground start reaches the directory
+  by another spelling, such as a junction, and rewrites `vault.key`, the service loses access until
+  `bound service install` runs again.
 - The printed repair changes the data directory only. Access granted directly on files inside, on
   folders above, or on the config directory remains until the operator removes it.
 - On macOS and Linux, Bound sets no mode on the data directory or `bound.db`. Access depends on the

@@ -63,6 +63,10 @@ using the embedded helper, and sets Windows ACLs with `icacls`:
 - `<data_dir>\service.env`: disables inherited permissions, grants Full Control to the installing
   user, `SYSTEM`, and `Administrators`, and grants Read to `NT SERVICE\Bound`.
 - `config/`, `data/`, and `logs/`: grants Modify to `NT SERVICE\Bound`.
+- `<data_dir>\vault.key`, when an earlier `bound start` created it: grants Read and Delete to
+  `NT SERVICE\Bound`. The file does not inherit the grant on `data/`. Delete lets the service
+  replace the file when keys change. The replacement grants the same access to the account that
+  installed the service.
 - `bound.exe`, `bound-service.exe`, their directories, and the working directory (parent of
   `config/`): grants Read & Execute to `NT SERVICE\Bound`.
 

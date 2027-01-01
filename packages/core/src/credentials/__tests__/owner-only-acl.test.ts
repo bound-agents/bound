@@ -1,9 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
-import { type AclCommandRunner, enforceOwnerOnlyAcl, parseWhoamiUserSid } from "../owner-only-acl";
+import {
+	type AclCommandRunner,
+	dataDirFingerprint,
+	enforceOwnerOnlyAcl,
+	parseServiceOperator,
+	parseWhoamiUserSid,
+	serviceAccountSid,
+} from "../owner-only-acl";
 import {
 	emptyVaultKeyRing,
 	loadVaultKeyRingFile,
@@ -12,6 +20,15 @@ import {
 } from "../vault-key-ring";
 
 const SID = "S-1-5-21-1004336348-1177238915-682003330-1001";
+const SERVICE_SID = serviceAccountSid("Bound");
+
+/** `reg.exe query` output for a service installed by `SID` for `dir`. */
+function installRecord(dir: string) {
+	return {
+		status: 0,
+		stdout: `    DataDirOperator    REG_SZ    ${SID};${dataDirFingerprint(dir)}\r\n`,
+	};
+}
 
 function recordingRunner(
 	overrides: Partial<Record<string, { status: number; stdout?: string; stderr?: string }>> = {},
@@ -44,6 +61,41 @@ describe("parseWhoamiUserSid", () => {
 	});
 });
 
+describe("parseServiceOperator", () => {
+	it("reads the record from full reg.exe output with CRLF line endings", () => {
+		const stdout = `\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\X\r\n    DataDirOperator    REG_SZ    ${SID};abc123\r\n\r\n`;
+		expect(parseServiceOperator(stdout)).toEqual({ sid: SID, fingerprint: "abc123" });
+	});
+
+	it("ends the SID at the first semicolon", () => {
+		const stdout = `    DataDirOperator    REG_SZ    ${SID};abc;def\r\n`;
+		expect(parseServiceOperator(stdout)).toEqual({ sid: SID, fingerprint: "abc;def" });
+	});
+
+	it("returns null without a separator or a fingerprint", () => {
+		expect(parseServiceOperator(`    DataDirOperator    REG_SZ    ${SID}\r\n`)).toBeNull();
+		expect(parseServiceOperator(`    DataDirOperator    REG_SZ    ${SID};\r\n`)).toBeNull();
+	});
+});
+
+describe("dataDirFingerprint", () => {
+	const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+
+	it("ignores case, slash direction and trailing separators", () => {
+		for (const dir of [
+			"C:\\Bound\\data",
+			"c:/bound/DATA",
+			"C:\\Bound\\data\\",
+			"C:\\Bound\\data\\\\//",
+		])
+			expect(dataDirFingerprint(dir)).toBe(sha("c:\\bound\\data"));
+	});
+
+	it("strips the separator of a drive root", () => {
+		expect(dataDirFingerprint("C:\\")).toBe(sha("c:"));
+	});
+});
+
 describe("enforceOwnerOnlyAcl (R-CS3)", () => {
 	it("is a no-op off Windows", () => {
 		const { run, calls } = recordingRunner();
@@ -52,8 +104,8 @@ describe("enforceOwnerOnlyAcl (R-CS3)", () => {
 		expect(calls).toEqual([]);
 	});
 
-	it("drops inheritance and grants full control to the current user's SID only", () => {
-		const { run, calls } = recordingRunner();
+	it("drops inheritance and grants the user, Administrators and this directory's service", () => {
+		const { run, calls } = recordingRunner({ reg: installRecord("c:\\DATA\\") });
 		enforceOwnerOnlyAcl("C:\\data\\vault.key", { platform: "win32", run });
 		expect(calls).toEqual([
 			{
@@ -62,9 +114,87 @@ describe("enforceOwnerOnlyAcl (R-CS3)", () => {
 			},
 			{
 				command: expect.stringMatching(/System32\\icacls\.exe$/),
-				args: ["C:\\data\\vault.key", "/inheritance:r", "/grant:r", `*${SID}:(F)`],
+				args: [
+					"C:\\data\\vault.key",
+					"/inheritance:r",
+					"/grant:r",
+					`*${SID}:(F)`,
+					"/grant:r",
+					"*S-1-5-32-544:(F)",
+				],
+			},
+			{
+				command: expect.stringMatching(/System32\\reg\.exe$/),
+				args: [
+					"query",
+					"HKLM\\SYSTEM\\CurrentControlSet\\Services\\Bound\\Parameters",
+					"/v",
+					"DataDirOperator",
+				],
+			},
+			{
+				command: expect.stringMatching(/System32\\icacls\.exe$/),
+				args: ["C:\\data\\vault.key", "/grant:r", `*${SERVICE_SID}:(R,D)`],
 			},
 		]);
+	});
+
+	it("gives the service nothing without an install record for this directory", () => {
+		for (const reg of [{ status: 1 }, installRecord("C:\\other\\data")]) {
+			const { run, calls } = recordingRunner({ reg });
+			const warnings: string[] = [];
+			enforceOwnerOnlyAcl("C:\\data\\vault.key", {
+				platform: "win32",
+				run,
+				warn: (m) => warnings.push(m),
+			});
+			expect(calls.some((c) => c.args.some((a) => a.includes(SERVICE_SID)))).toBe(false);
+			expect(warnings).toEqual([]);
+		}
+	});
+
+	it("warns and still succeeds when the service cannot be granted access", () => {
+		const { run: ok } = recordingRunner({ reg: installRecord("C:\\data") });
+		const run: AclCommandRunner = (command, args) =>
+			args.some((a) => a.includes(SERVICE_SID))
+				? { status: 5, stdout: "", stderr: "grant refused" }
+				: ok(command, args);
+		const warnings: string[] = [];
+		enforceOwnerOnlyAcl("C:\\data\\vault.key", {
+			platform: "win32",
+			run,
+			warn: (m) => warnings.push(m),
+		});
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("the Bound service");
+		expect(warnings[0]).toContain("grant refused");
+	});
+
+	it("keeps the recorded operator's access when the service writes the file", () => {
+		const { run, calls } = recordingRunner({
+			whoami: { status: 0, stdout: `"NT SERVICE\\Bound","${SERVICE_SID}"\r\n` },
+			reg: { status: 0, stdout: `    DataDirOperator    REG_SZ    ${SID};fingerprint\r\n` },
+		});
+		enforceOwnerOnlyAcl("C:\\data\\vault.key", { platform: "win32", run });
+		const acls = calls.filter((c) => /icacls\.exe$/.test(c.command));
+		expect(acls).toHaveLength(2);
+		expect(acls[0]?.args).toContain(`*${SERVICE_SID}:(F)`);
+		expect(acls[0]?.args).toContain("*S-1-5-32-544:(F)");
+		expect(acls[1]?.args).toEqual(["C:\\data\\vault.key", "/grant:r", `*${SID}:(R,D)`]);
+	});
+
+	it("grants nobody else when the recorded operator is missing or a group", () => {
+		for (const reg of [
+			{ status: 1 },
+			{ status: 0, stdout: "    DataDirOperator    REG_SZ    S-1-1-0;fingerprint\r\n" },
+		]) {
+			const { run, calls } = recordingRunner({
+				whoami: { status: 0, stdout: `"NT SERVICE\\Bound","${SERVICE_SID}"\r\n` },
+				reg,
+			});
+			enforceOwnerOnlyAcl("C:\\data\\vault.key", { platform: "win32", run });
+			expect(calls.filter((c) => /icacls\.exe$/.test(c.command))).toHaveLength(1);
+		}
 	});
 
 	it("fails closed when the SID cannot be resolved", () => {

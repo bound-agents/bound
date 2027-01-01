@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { spawnSync } from "node:child_process";
 import {
 	copyFileSync,
 	existsSync,
+	linkSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -10,16 +12,19 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
+import { emptyVaultKeyRing, mintVaultKey, writeVaultKeyRingFile } from "@bound/core";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { checkDataDirAccess } from "../../../lib/data-dir-acl";
 import { resolveServicePaths, sameWin32File } from "../paths";
 import {
 	aclCommands,
 	createWindowsScmManager,
+	isUnlinkedFile,
 	parseBinPath,
 	parseScQueryex,
 	SERVICE_ACCOUNT,
+	vaultKeyAclCommand,
 } from "../windows-scm";
 import { mockRunner } from "./mock-runner";
 
@@ -37,6 +42,7 @@ function manager(
 	runner = mockRunner(),
 	opts: {
 		exists?: (p: string) => boolean;
+		unlinked?: boolean;
 		copyFails?: boolean;
 		prepare?: (dir: string) => Promise<string[]>;
 	} = {},
@@ -51,6 +57,7 @@ function manager(
 		helperPath: () => HELPER,
 		mkdir: (p) => dirs.push(p),
 		exists: opts.exists ?? (() => true),
+		isUnlinkedFile: () => opts.unlinked ?? true,
 		prepareDataDir: opts.prepare,
 		installBinaries: (copies) => {
 			if (opts.copyFails) throw new Error("EACCES: copy");
@@ -302,6 +309,60 @@ describe("windows-scm", () => {
 		expect(cmds).toContain(`icacls C:\\Users\\me\\bound /grant ${SERVICE_ACCOUNT}:(RX)`);
 		expect(cmds.some((c) => c.includes("Program Files"))).toBe(false);
 	});
+
+	it("grants the service an existing vault key before starting, and skips a missing one", async () => {
+		const vaultKey = `${paths.dataDir}\\vault.key`;
+		const grant = `icacls ${vaultKey} /grant:r ${SERVICE_ACCOUNT}:(R,D) /L`;
+		for (const present of [true, false]) {
+			const { mgr, runner } = manager(mockRunner(), { exists: (p) => present || p !== vaultKey });
+			const bin = mgr.render(paths, { home: "", path: "" });
+			const result = await mgr.install(bin, { linger: true, replace: false });
+			expect(result).toEqual({ ok: true, value: [] });
+			const joined = runner.calls.map((c) => c.join(" "));
+			expect(joined.includes(grant)).toBe(present);
+			expect(joined.at(-1)).toBe("sc.exe start Bound");
+		}
+	});
+
+	it("warns with the command when the vault key grant is refused, and still starts", async () => {
+		const vaultKey = `${paths.dataDir}\\vault.key`;
+		const { mgr, runner } = manager(
+			mockRunner({ [`icacls ${vaultKey}`]: { code: 5, stderr: "Access is denied." } }),
+		);
+		const bin = mgr.render(paths, { home: "", path: "" });
+		const result = await mgr.install(bin, { linger: true, replace: false });
+		expect(result.ok).toBe(true);
+		const warnings = result.ok ? result.value : [];
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain(vaultKey);
+		expect(warnings[0]).toContain("will not start");
+		expect(runner.calls.at(-1)?.join(" ")).toBe("sc.exe start Bound");
+	});
+
+	it("does not grant on a vault key that is a link", async () => {
+		const { mgr, runner } = manager(mockRunner(), { unlinked: false });
+		const bin = mgr.render(paths, { home: "", path: "" });
+		const result = await mgr.install(bin, { linger: true, replace: false });
+		const warnings = result.ok ? result.value : [];
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("was not given access");
+		expect(runner.calls.some((c) => c[0] === "icacls" && c[1]?.endsWith("vault.key"))).toBe(false);
+	});
+
+	it("isUnlinkedFile accepts a plain file and rejects hard links, directories and missing paths", () => {
+		const root = mkdtempSync(join(tmpdir(), "unlinked-file-"));
+		try {
+			const file = join(root, "vault.key");
+			writeFileSync(file, "test");
+			expect(isUnlinkedFile(file)).toBe(true);
+			linkSync(file, join(root, "second"));
+			expect(isUnlinkedFile(file)).toBe(false);
+			expect(isUnlinkedFile(root)).toBe(false);
+			expect(isUnlinkedFile(join(root, "absent"))).toBe(false);
+		} finally {
+			cleanupTmpDirSync(root);
+		}
+	});
 });
 
 describe.skipIf(process.platform !== "win32")(
@@ -347,6 +408,41 @@ describe.skipIf(process.platform !== "win32")(
 				);
 			writeFileSync(join(p.dataDir, "operator-can-write"), "test");
 		});
+
+		it("needs a grant on the vault key itself, because the directory's grant does not reach it", () => {
+			const system32 = win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+			const icacls = (args: string[]) => {
+				const r = spawnSync(win32.join(system32, "icacls.exe"), args, {
+					encoding: "utf8",
+					windowsHide: true,
+				});
+				expect(r.status, r.stdout + r.stderr).toBe(0);
+			};
+			const sddl = (path: string) =>
+				spawnSync(
+					win32.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe"),
+					["-NoProfile", "-NonInteractive", "-Command", "(Get-Acl -LiteralPath $env:P).Sddl"],
+					{ encoding: "utf8", windowsHide: true, env: { ...process.env, P: path } },
+				).stdout.trim();
+			// BUILTIN\Guests stands in for the service, which is not installed on a runner.
+			const account = "*S-1-5-32-546";
+			const key = join(root, "vault.key");
+			writeVaultKeyRingFile(key, mintVaultKey(emptyVaultKeyRing()).ring);
+			const written = sddl(key);
+			expect(written).toMatch(/D:P(AI)?\(/);
+			expect(written).toContain("(A;;FA;;;BA)");
+
+			icacls([root, "/grant", `${account}:(OI)(CI)M`]);
+			writeFileSync(join(root, "plain"), "test");
+			expect(sddl(join(root, "plain"))).toContain(";;;BG)");
+			expect(sddl(key)).toBe(written);
+
+			icacls(vaultKeyAclCommand(key, account).slice(1));
+			const granted = sddl(key);
+			expect(granted).toMatch(/D:P(AI)?\(/);
+			// FILE_GENERIC_READ (0x120089) plus DELETE (0x10000), and nothing that writes.
+			expect(granted).toContain("(A;;0x130089;;;BG)");
+		}, 30_000);
 
 		/** `<root>\link` is a junction to `<root>\real`, which holds config and data\bin. */
 		function linkedInstall() {

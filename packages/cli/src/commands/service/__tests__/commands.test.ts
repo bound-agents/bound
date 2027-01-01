@@ -14,13 +14,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
+import { serviceAccountSid } from "@bound/core";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import type { CliIO } from "../../../lib/cli-app";
 import {
 	type AsyncAclRunner,
 	checkDataDirAccess,
 	createAclRunner,
-	serviceAccountSid,
 } from "../../../lib/data-dir-acl";
 import {
 	runServiceCommand,
