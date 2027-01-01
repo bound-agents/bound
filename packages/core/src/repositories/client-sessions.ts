@@ -184,6 +184,33 @@ export interface SatelliteMeta {
 	features?: string[];
 }
 
+/**
+ * The satellite ref and directory a connection's session declared (#1085 R-ET78),
+ * from its freshest `client_sessions` row on any thread, deleted rows included: a
+ * run keeps the frozen prompt its session sent after the satellite disconnects, and
+ * an auxiliary run inherits its parent's connection. Null when the connection left no
+ * row with both a satellite ref and a `cwd`.
+ */
+export function findClientSessionOriginByConnectionId(
+	db: Database,
+	connectionId: string,
+): { satellite: string; directory: string } | null {
+	const row = getOne(
+		db,
+		queryBuilder
+			.selectFrom("client_sessions")
+			.select(["satellite_ref", "satellite_meta"])
+			.where("connection_id", "=", connectionId)
+			.where("satellite_ref", "is not", null)
+			.orderBy("deleted", "asc")
+			.orderBy("modified_at", "desc")
+			.limit(1),
+	);
+	const directory = parseSatelliteMeta(row?.satellite_meta).cwd;
+	if (!row?.satellite_ref || !directory) return null;
+	return { satellite: row.satellite_ref, directory };
+}
+
 /** Parse a synced satellite descriptor; malformed or non-string fields are dropped. */
 export function parseSatelliteMeta(raw: string | null | undefined): SatelliteMeta {
 	if (!raw) return {};

@@ -43,8 +43,10 @@ import {
 	buildAssemblyTiming,
 	buildVolatileContext,
 	type ContextAssemblyPhaseTimings,
+	type ContextParams,
 	computeBaseTruncationTarget,
 	computeVolatileTailSection,
+	frozenClock,
 	loadPersona,
 	realTimeClock,
 	rebuildWarmSections,
@@ -763,35 +765,23 @@ export class MainAgentLoop extends BoundAgentLoop {
 		const history = readThreadHistoryMark(this.ctx.db, this.config.threadId);
 		const result = await context.with(
 			trace.setSpan(context.active(), assembleContextSpan),
-			async () => {
-				const syncResult = this.ctx.optionalConfig?.sync;
-				const syncConfig = syncResult?.ok ? syncResult.value : undefined;
-				const topologyRole: "hub" | "spoke" = syncConfig?.hub ? "spoke" : "hub";
-				return assembleContext({
-					...this.tailInput,
-					operatorUserId: hostOperatorUserId(this.ctx.config),
-					currentModel: resolvedModelForDebug,
-					contextWindow,
-					topologyRole,
-					relayInfo,
-					targetCapabilities: resolvedCaps ?? undefined,
-					toolTokenEstimate,
-					truncationTargetTokens,
-					recentHardCeilingDeflator,
-					runStartedAt: this.config.runStartedAt,
-					runId: this.runId,
-					wakeupMessageId: this.config.wakeupMessageId,
-					intakeMessageId: this.config.intakeMessageId,
-					systemPromptSuffix,
-					frozenSessionPrompt: currentFrozenSessionPrompt,
-					commandRegistry: this.ctx.commandRegistry,
-					stableSubsectionCache: sharedStableSubsectionCache,
-					clock: assemblyClock,
+			async () =>
+				assembleContext({
+					...this.coldAssemblyParams({
+						currentModel: resolvedModelForDebug,
+						contextWindow,
+						relayInfo,
+						targetCapabilities: resolvedCaps ?? undefined,
+						toolTokenEstimate,
+						truncationTargetTokens,
+						recentHardCeilingDeflator,
+						systemPromptSuffix,
+						clock: assemblyClock,
+					}),
 					onPhaseTimings: (timings) => {
 						phaseTimings = timings;
 					},
-				});
-			},
+				}),
 		);
 		assembleContextSpan.end();
 		const assemblyTiming = buildAssemblyTiming(phaseTimings, performance.now() - assemblyStartedAt);
@@ -933,6 +923,89 @@ export class MainAgentLoop extends BoundAgentLoop {
 				frame.cacheMarkerCaps ?? undefined,
 			);
 		}
+	}
+
+	/**
+	 * The parameters of a cold assembly, shared by `assembleFrame` and
+	 * `assembleExternalContext` so the two cannot drift (#1085 S5d).
+	 */
+	private coldAssemblyParams(
+		p: Pick<
+			ContextParams,
+			| "currentModel"
+			| "contextWindow"
+			| "relayInfo"
+			| "targetCapabilities"
+			| "toolTokenEstimate"
+			| "truncationTargetTokens"
+			| "recentHardCeilingDeflator"
+			| "systemPromptSuffix"
+			| "clock"
+		>,
+	): ContextParams {
+		const syncResult = this.ctx.optionalConfig?.sync;
+		const syncConfig = syncResult?.ok ? syncResult.value : undefined;
+		return {
+			...this.tailInput,
+			...p,
+			operatorUserId: hostOperatorUserId(this.ctx.config),
+			topologyRole: syncConfig?.hub ? "spoke" : "hub",
+			runStartedAt: this.config.runStartedAt,
+			runId: this.runId,
+			wakeupMessageId: this.config.wakeupMessageId,
+			intakeMessageId: this.config.intakeMessageId,
+			frozenSessionPrompt: this.config.frozenSessionPrompt || undefined,
+			commandRegistry: this.ctx.commandRegistry,
+			stableSubsectionCache: sharedStableSubsectionCache,
+		};
+	}
+
+	/**
+	 * #1085 S5d: the cold assembly of `assembleFrame` with parts, for an external turn.
+	 * Same parameters (`coldAssemblyParams`); reads only. No cached turn state, context
+	 * debug, tail, edit seq or frame sources are written, no detail entry's access time
+	 * is bumped, and no event intake is folded.
+	 */
+	protected override assembleExternalContext(resolution: BoundPreparedFrame["resolution"]) {
+		const {
+			relayInfo,
+			resolvedCaps,
+			contextWindow,
+			mergedTools,
+			toolTokenEstimate,
+			resolvedModelForDebug,
+			maxOutputTokens,
+		} = this.prepareSharedFrameInputs(resolution);
+		const base = computeBaseTruncationTarget(contextWindow, maxOutputTokens);
+		const { target: truncationTargetTokens, inflation } = resolveAdaptiveTruncationTarget(
+			this.ctx.db,
+			this.config.threadId,
+			base,
+		);
+		const nowMs = this.assemblyClock.nowMs();
+		const assembled = assembleContext({
+			...this.coldAssemblyParams({
+				currentModel: resolvedModelForDebug,
+				contextWindow,
+				relayInfo,
+				targetCapabilities: resolvedCaps ?? undefined,
+				toolTokenEstimate,
+				truncationTargetTokens,
+				recentHardCeilingDeflator:
+					inflation !== null ? Math.min(1, 1 / Math.max(1.0, inflation)) : 1,
+				systemPromptSuffix: composeModelSystemPromptSuffix(
+					this.lastModelResolution?.kind === "local"
+						? this.lastModelResolution.systemPromptSuffix
+						: undefined,
+					resolveModelPromptAdditionText(this.ctx.db, this.logicalModelOf(resolution)),
+				),
+				clock: frozenClock(nowMs),
+			}),
+			withParts: true,
+			bumpDetailAccess: false,
+			projectInstructionsOrigin: this.projectInstructionsOrigin(),
+		});
+		return { assembled, nowMs, tools: mergedTools };
 	}
 
 	protected override async reassembleFrame(

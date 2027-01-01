@@ -179,17 +179,23 @@ export function resolveThreadClientTools(
 	connectionId: string | undefined;
 	systemPromptAddition: string | undefined;
 	frozenSessionPrompt: string | undefined;
+	/** The connection that declared `frozenSessionPrompt` (#1085 R-ET78). */
+	frozenSessionPromptConnectionId: string | undefined;
 } {
 	const registered = wsRegistry?.getClientToolsForThread(threadId);
 	const clientTools = registered && registered.size > 0 ? registered : undefined;
 	const firstToolName = clientTools?.keys().next().value;
+	const frozen = wsRegistry?.getFrozenSessionPromptSourceForThread?.(threadId);
 	return {
 		clientTools,
 		connectionId: firstToolName
 			? wsRegistry?.getConnectionForTool(threadId, firstToolName)
 			: undefined,
 		systemPromptAddition: wsRegistry?.getSystemPromptAdditionForThread(threadId),
-		frozenSessionPrompt: wsRegistry?.getFrozenSessionPromptForThread?.(threadId),
+		frozenSessionPrompt: frozen
+			? frozen.prompt
+			: wsRegistry?.getFrozenSessionPromptForThread?.(threadId),
+		frozenSessionPromptConnectionId: frozen?.connectionId,
 	};
 }
 
@@ -1376,8 +1382,13 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						// client tool registry. For boundless this includes the frozen cwd,
 						// git context, and injected context-file bodies. For connector/event
 						// surfaces it includes their platform-authored instructions.
-						const { clientTools, connectionId, systemPromptAddition, frozenSessionPrompt } =
-							resolveThreadClientTools(wsRegistry, seed.parentThreadId);
+						const {
+							clientTools,
+							connectionId,
+							systemPromptAddition,
+							frozenSessionPrompt,
+							frozenSessionPromptConnectionId,
+						} = resolveThreadClientTools(wsRegistry, seed.parentThreadId);
 						const platformInstructions = platformMcpRegistry?.getInstructionsForThread(
 							seed.parentThreadId,
 						);
@@ -1393,6 +1404,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							platform,
 							systemPromptAddition,
 							frozenSessionPrompt,
+							frozenSessionPromptConnectionId,
 							platformInstructions,
 							abortSignal,
 						});
@@ -1762,6 +1774,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 								connectionId: resolvedConnectionId,
 								systemPromptAddition,
 								frozenSessionPrompt,
+								frozenSessionPromptConnectionId,
 							} = resolveThreadClientTools(wsRegistry, thread_id);
 
 							// Emit "thinking" status so WebSocket clients (TUI) show thinking indicator
@@ -1796,7 +1809,12 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 										agentLoopFactory:
 											frozenSessionPrompt === undefined
 												? agentLoopFactory
-												: (loopConfig) => agentLoopFactory({ ...loopConfig, frozenSessionPrompt }),
+												: (loopConfig) =>
+														agentLoopFactory({
+															...loopConfig,
+															frozenSessionPrompt,
+															frozenSessionPromptConnectionId,
+														}),
 										shouldYield,
 										abortSignal,
 										platform,

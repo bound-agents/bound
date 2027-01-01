@@ -31,7 +31,9 @@ import {
 	assembleContext,
 	buildAssemblyTiming,
 	type ContextAssemblyPhaseTimings,
+	type ContextParams,
 	computeBaseTruncationTarget,
+	frozenClock,
 	realTimeClock,
 } from "./context-assembly";
 import { resolveClientSessionHost } from "./delegation";
@@ -203,10 +205,6 @@ export class AuxAgentLoop extends BoundAgentLoop {
 		const assemblyClock = realTimeClock();
 		const assemblyNowMs = assemblyClock.nowMs();
 
-		const syncResult = this.ctx.optionalConfig?.sync;
-		const syncConfig = syncResult?.ok ? syncResult.value : undefined;
-		const topologyRole: "hub" | "spoke" = syncConfig?.hub ? "spoke" : "hub";
-
 		// #583: model-group and logical-model prompt additions (#568) ride the aux
 		// system prompt exactly as they do in MainAgentLoop. Every aux frame is a
 		// cold build, so re-resolving here per frame is the cache invalidation: an
@@ -223,38 +221,19 @@ export class AuxAgentLoop extends BoundAgentLoop {
 		const assemblyStartedAt = performance.now();
 		this.frameEditSeq = findLatestMessageEditSeq(this.ctx.db, this.config.threadId);
 		const result = assembleContext({
+			...this.coldAssemblyParams({
+				currentModel: resolvedModelForDebug,
+				contextWindow,
+				targetCapabilities: resolvedCaps ?? undefined,
+				toolTokenEstimate,
+				errandQueryAvailable: mergedTools?.some((tool) => tool.function.name === "query"),
+				truncationTargetTokens,
+				systemPromptSuffix,
+				clock: assemblyClock,
+			}),
 			onPhaseTimings: (timings) => {
 				phaseTimings = timings;
 			},
-			db: this.ctx.db,
-			threadId: this.config.threadId,
-			taskId: this.config.taskId,
-			operatorUserId: hostOperatorUserId(this.ctx.config),
-			userId: this.config.userId,
-			currentModel: resolvedModelForDebug,
-			contextWindow,
-			noHistory: this.config.noHistory,
-			hostName: this.ctx.hostName,
-			siteId: this.ctx.siteId,
-			topologyRole,
-			targetCapabilities: resolvedCaps ?? undefined,
-			toolTokenEstimate,
-			errandQueryAvailable: mergedTools?.some((tool) => tool.function.name === "query"),
-			truncationTargetTokens,
-			recentHardCeilingDeflator: 1,
-			platformInstructions: this.config.platformInstructions,
-			systemPromptAddition: this.config.systemPromptAddition,
-			systemPromptSuffix,
-			// Inherited session-frozen bytes (boundless git-context +
-			// context-files) ride the aux system prompt once, like the parent's.
-			frozenSessionPrompt: this.config.frozenSessionPrompt,
-			// The aux identity IS the persona: replaces the main persona in the
-			// stable prefix instead of riding as a suffix under it (aux threads
-			// used to speak as the main agent).
-			personaOverride: this.config.personaOverride,
-			commandRegistry: this.ctx.commandRegistry,
-			stableSubsectionCache: sharedStableSubsectionCache,
-			clock: assemblyClock,
 		});
 		this.currentTail = result.tailMessage;
 		this.frameSources = { prompt: result.promptSources, tail: result.tailSources };
@@ -304,6 +283,89 @@ export class AuxAgentLoop extends BoundAgentLoop {
 			measuredInflation: null,
 			cacheTtl,
 		};
+	}
+
+	/**
+	 * The parameters of a cold assembly, shared by `prepareFrame` and
+	 * `assembleExternalContext` so the two cannot drift (#1085 S5d).
+	 */
+	private coldAssemblyParams(
+		p: Pick<
+			ContextParams,
+			| "currentModel"
+			| "contextWindow"
+			| "targetCapabilities"
+			| "toolTokenEstimate"
+			| "errandQueryAvailable"
+			| "truncationTargetTokens"
+			| "systemPromptSuffix"
+			| "clock"
+		>,
+	): ContextParams {
+		const syncResult = this.ctx.optionalConfig?.sync;
+		const syncConfig = syncResult?.ok ? syncResult.value : undefined;
+		return {
+			...p,
+			db: this.ctx.db,
+			threadId: this.config.threadId,
+			taskId: this.config.taskId,
+			operatorUserId: hostOperatorUserId(this.ctx.config),
+			userId: this.config.userId,
+			noHistory: this.config.noHistory,
+			hostName: this.ctx.hostName,
+			siteId: this.ctx.siteId,
+			topologyRole: syncConfig?.hub ? "spoke" : "hub",
+			recentHardCeilingDeflator: 1,
+			platformInstructions: this.config.platformInstructions,
+			systemPromptAddition: this.config.systemPromptAddition,
+			// Inherited session-frozen bytes (boundless git-context +
+			// context-files) ride the aux system prompt once, like the parent's.
+			frozenSessionPrompt: this.config.frozenSessionPrompt,
+			// The aux identity IS the persona: replaces the main persona in the
+			// stable prefix instead of riding as a suffix under it.
+			personaOverride: this.config.personaOverride,
+			commandRegistry: this.ctx.commandRegistry,
+			stableSubsectionCache: sharedStableSubsectionCache,
+		};
+	}
+
+	/**
+	 * #1085 S5d: the cold assembly of `prepareFrame` with parts, for an external turn.
+	 * Same parameters (`coldAssemblyParams`); reads only. Pending notifications are not
+	 * drained, no detail entry's access time is bumped, and no tail, edit seq, frame
+	 * sources or context debug are written.
+	 */
+	protected override assembleExternalContext(resolution: BoundPreparedFrame["resolution"]) {
+		const {
+			resolvedCaps,
+			contextWindow,
+			mergedTools,
+			toolTokenEstimate,
+			resolvedModelForDebug,
+			maxOutputTokens,
+		} = this.prepareSharedFrameInputs(resolution);
+		const nowMs = realTimeClock().nowMs();
+		const assembled = assembleContext({
+			...this.coldAssemblyParams({
+				currentModel: resolvedModelForDebug,
+				contextWindow,
+				targetCapabilities: resolvedCaps ?? undefined,
+				toolTokenEstimate,
+				errandQueryAvailable: mergedTools?.some((tool) => tool.function.name === "query"),
+				truncationTargetTokens: computeBaseTruncationTarget(contextWindow, maxOutputTokens),
+				systemPromptSuffix: composeModelSystemPromptSuffix(
+					this.lastModelResolution?.kind === "local"
+						? this.lastModelResolution.systemPromptSuffix
+						: undefined,
+					resolveModelPromptAdditionText(this.ctx.db, this.logicalModelOf(resolution)),
+				),
+				clock: frozenClock(nowMs),
+			}),
+			withParts: true,
+			bumpDetailAccess: false,
+			projectInstructionsOrigin: this.projectInstructionsOrigin(),
+		});
+		return { assembled, nowMs, tools: mergedTools };
 	}
 
 	protected override reassembleFrame(

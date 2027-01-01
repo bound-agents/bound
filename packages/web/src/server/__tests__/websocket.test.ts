@@ -1837,6 +1837,28 @@ describe("ClientConnection type and WS message schemas", () => {
 			expect(handler.registry.getFrozenSessionPromptForThread("t1")).toBeUndefined();
 			handler.cleanup();
 		});
+
+		it("returns the frozen prompt with the connection that declared it", () => {
+			const handler = createWebSocketHandler({ eventBus: new TypedEventEmitter() });
+			const plain = new MockWebSocket() as unknown as ServerWebSocket<unknown>;
+			const frozen = new MockWebSocket() as unknown as ServerWebSocket<unknown>;
+			handler.open(plain);
+			handler.open(frozen);
+			send(handler, plain, { type: "thread:subscribe", thread_id: "t1" });
+			send(handler, plain, { type: "session:configure", tools: [] });
+			send(handler, frozen, { type: "thread:subscribe", thread_id: "t1" });
+			send(handler, frozen, { type: "session:configure", tools: [], frozenSessionPrompt: FROZEN });
+			const source = handler.registry.getFrozenSessionPromptSourceForThread?.("t1");
+			expect(source?.prompt).toBe(FROZEN);
+			expect(typeof source?.connectionId).toBe("string");
+			expect(handler.registry.getFrozenSessionPromptForThread("t1")).toBe(FROZEN);
+			// The plain session leaving does not change the prompt's source; the frozen one leaving clears it.
+			send(handler, plain, { type: "thread:unsubscribe", thread_id: "t1" });
+			expect(handler.registry.getFrozenSessionPromptSourceForThread?.("t1")).toEqual(source);
+			send(handler, frozen, { type: "thread:unsubscribe", thread_id: "t1" });
+			expect(handler.registry.getFrozenSessionPromptSourceForThread?.("t1")).toBeUndefined();
+			handler.cleanup();
+		});
 	});
 
 	describe("systemPromptAddition (AC2.1-AC2.7)", () => {

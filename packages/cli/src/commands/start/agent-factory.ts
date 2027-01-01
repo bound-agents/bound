@@ -117,6 +117,8 @@ interface AuxLoopParentContext {
 	 * dispatching session declared; the aux system prompt carries them once.
 	 */
 	frozenSessionPrompt?: string;
+	/** The connection that declared `frozenSessionPrompt` (#1085 R-ET78). */
+	frozenSessionPromptConnectionId?: string;
 	/**
 	 * The dispatching loop's watchdog progress sink (#559). A synchronous aux
 	 * turn is real work on the parent's behalf, so the nested loop's activity
@@ -694,6 +696,7 @@ export function createAgentLoopFactory(
 				// notably boundless cwd/git/context-file blocks.
 				systemPromptAddition: auxSystemPromptAddition,
 				frozenSessionPrompt: parent.frozenSessionPrompt,
+				frozenSessionPromptConnectionId: parent.frozenSessionPromptConnectionId,
 				// The aux identity replaces the main persona in the stable prefix.
 				personaOverride: params.persona,
 				platformInstructions: parent.platformInstructions,
@@ -791,6 +794,7 @@ export function createAgentLoopFactory(
 			platform: config.platform,
 			systemPromptAddition: config.systemPromptAddition,
 			frozenSessionPrompt: config.frozenSessionPrompt,
+			frozenSessionPromptConnectionId: config.frozenSessionPromptConnectionId,
 			platformInstructions: config.platformInstructions,
 			abortSignal: config.abortSignal,
 			onActivity: config.onActivity,

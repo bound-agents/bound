@@ -1115,6 +1115,8 @@ export interface SchedulerClientToolResolution {
 	connectionId: string | undefined;
 	systemPromptAddition: string | undefined;
 	frozenSessionPrompt: string | undefined;
+	/** The connection that declared `frozenSessionPrompt` (#1085 R-ET78). */
+	frozenSessionPromptConnectionId?: string | undefined;
 }
 
 export class Scheduler {
@@ -3071,6 +3073,7 @@ export class Scheduler {
 					}
 					if (session.frozenSessionPrompt !== undefined) {
 						loopConfig.frozenSessionPrompt = session.frozenSessionPrompt;
+						loopConfig.frozenSessionPromptConnectionId = session.frozenSessionPromptConnectionId;
 					}
 				}
 

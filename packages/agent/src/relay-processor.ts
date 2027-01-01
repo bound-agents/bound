@@ -561,6 +561,10 @@ export interface ClientToolResolver {
 	 * predate the field.
 	 */
 	getFrozenSessionPromptForThread?(threadId: string): string | undefined;
+	/** The same prompt with the connection that declared it (#1085 R-ET78). */
+	getFrozenSessionPromptSourceForThread?(
+		threadId: string,
+	): { prompt: string; connectionId: string } | undefined;
 }
 
 export class RelayProcessor {
@@ -5215,9 +5219,12 @@ export class RelayProcessor {
 			if (sessionSysPrompt !== undefined) {
 				loopConfig.systemPromptAddition = sessionSysPrompt;
 			}
-			const frozenSessionPrompt = this.wsRegistry.getFrozenSessionPromptForThread?.(req.threadId);
+			const frozenSource = this.wsRegistry.getFrozenSessionPromptSourceForThread?.(req.threadId);
+			const frozenSessionPrompt =
+				frozenSource?.prompt ?? this.wsRegistry.getFrozenSessionPromptForThread?.(req.threadId);
 			if (frozenSessionPrompt !== undefined) {
 				loopConfig.frozenSessionPrompt = frozenSessionPrompt;
+				loopConfig.frozenSessionPromptConnectionId = frozenSource?.connectionId;
 			}
 		}
 

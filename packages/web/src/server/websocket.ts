@@ -562,6 +562,13 @@ export interface ConnectionRegistry {
 	getSystemPromptAdditionForThread(threadId: string): string | undefined;
 	/** Get the session-frozen prompt for a thread from the first subscribed connection that has one */
 	getFrozenSessionPromptForThread(threadId: string): string | undefined;
+	/**
+	 * The prompt `getFrozenSessionPromptForThread` returns, with the connection that
+	 * declared it (#1085 R-ET78): its satellite and directory label the prompt.
+	 */
+	getFrozenSessionPromptSourceForThread?(
+		threadId: string,
+	): { prompt: string; connectionId: string } | undefined;
 }
 
 export interface WebSocketHandlerConfig {
@@ -1160,6 +1167,18 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			!conn.observedThreads.has(threadId) &&
 			!conn.deferredThreads.has(threadId)
 		);
+	}
+
+	/** The first serving connection's frozen prompt for `threadId`, with that connection (#1085 R-ET78). */
+	function frozenSessionPromptSource(
+		threadId: string,
+	): { prompt: string; connectionId: string } | undefined {
+		for (const [, conn] of clients) {
+			if (!servesThreadTools(conn, threadId)) continue;
+			const frozen = conn.threadFrozenSessionPrompts.get(threadId);
+			if (frozen !== undefined) return { prompt: frozen, connectionId: conn.connectionId };
+		}
+		return undefined;
 	}
 
 	/**
@@ -2835,15 +2854,13 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 		},
 
 		getFrozenSessionPromptForThread(threadId: string): string | undefined {
-			for (const [, conn] of clients) {
-				if (servesThreadTools(conn, threadId)) {
-					const frozen = conn.threadFrozenSessionPrompts.get(threadId);
-					if (frozen !== undefined) {
-						return frozen;
-					}
-				}
-			}
-			return undefined;
+			return frozenSessionPromptSource(threadId)?.prompt;
+		},
+
+		getFrozenSessionPromptSourceForThread(
+			threadId: string,
+		): { prompt: string; connectionId: string } | undefined {
+			return frozenSessionPromptSource(threadId);
 		},
 	};
 

@@ -314,7 +314,29 @@ export interface ExternalTurnHookInput {
 	redirected: boolean;
 	/** The redirect's `take`: pass it as `redirectedFrom` (undefined before a redirect). */
 	redirectedFrom: string | null | undefined;
+	/**
+	 * Assembles the thread cold, with parts, from the same inputs a native cold assembly
+	 * of this run would use, and returns the builder input: pass it as
+	 * `runExternalTurn`'s `assemble`. Synchronous; writes no loop, cache or database
+	 * state. Each call reads the rows afresh, so a rebuild sees what changed. The loop
+	 * fills the context, thread, model, route, route host, agent, tools and clock; the
+	 * wake's thinking level is the resolution's effort when it names a native level,
+	 * else `caller.thinkingLevel`. Throws when the route has no RouteId. An event
+	 * task's intake is not folded here (S5e).
+	 */
+	assemble: (caller: ExternalTurnAssembleCaller) => ExternalWakeBuildInput;
 }
+
+/** The builder inputs only the caller of a run knows (R-ET75, R-ET76). */
+export type ExternalTurnAssembleCaller = Pick<
+	ExternalWakeBuildInput,
+	| "triggers"
+	| "triggerCount"
+	| "ownerUserId"
+	| "fileReadScope"
+	| "thinkingLevel"
+	| "confirmedWatermark"
+>;
 
 /**
  * Injected into a loop (`AgentLoopConfig.externalTurn`) by the caller that owns a run

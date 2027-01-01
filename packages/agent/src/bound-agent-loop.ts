@@ -4,6 +4,7 @@ import {
 	countToolResultRows,
 	enqueueClientToolCall,
 	enqueueToolResult,
+	findClientSessionOriginByConnectionId,
 	findMessageById,
 	findTaskById,
 	findToolResultByThreadAndCallId,
@@ -58,6 +59,7 @@ import {
 	INLINE_MEDIA_METADATA_KEY,
 	injectTraceContext,
 	inlineMediaReplyMarker,
+	isReasoningEffortLevel,
 } from "@bound/shared";
 import type { Context, Span } from "@opentelemetry/api";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
@@ -87,17 +89,20 @@ import {
 import type { BashLike } from "./bash-like";
 import { dispatchAwaitableClientTool } from "./client-tool-dispatch";
 import { clientToolWaitMs } from "./client-tool-wait";
-import { applyActualUsageToContextDebug } from "./context-assembly";
+import { applyActualUsageToContextDebug, type ContextAssemblyResult } from "./context-assembly";
 import {
 	candidatesRenderSenderMetadata,
 	getCandidateConfirmedWatermark,
 	segmentConfirmedMessages,
 } from "./delegation-segments";
 import {
+	type ExternalTurnAssembleCaller,
 	type ExternalTurnHook,
+	type ExternalTurnHookInput,
 	type ExternalTurnRunResult,
 	externalTurnLoopEnd,
 } from "./external-turn-runner";
+import type { ExternalWakeBuildInput } from "./external-wake-builder";
 import { trackFilePath } from "./file-thread-tracker";
 import { reportFriction } from "./friction";
 import { describeHeldDeletions } from "./held-deletions";
@@ -1019,6 +1024,60 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		return this.lastModelResolution;
 	}
 
+	/**
+	 * A cold assembly with parts for an external turn, from the inputs a native cold
+	 * assembly of `resolution` would use, writing no loop, cache or database state
+	 * (#1085 S5d). `nowMs` is the one instant the assembly was annotated with.
+	 */
+	protected assembleExternalContext(_resolution: BoundPreparedFrame["resolution"]): {
+		assembled: ContextAssemblyResult;
+		nowMs: number;
+		tools: ToolDefinition[] | undefined;
+	} {
+		throw new Error("external turn assembly is not supported by this loop");
+	}
+
+	/**
+	 * Where the session's frozen prompt was read (R-ET78): the satellite ref and `cwd`
+	 * of the connection that declared it (`frozenSessionPromptConnectionId`), never the
+	 * tool-routing connection. Undefined without a frozen prompt or its source
+	 * connection; the wake is then refused as `invalid` rather than given an invented origin.
+	 */
+	protected projectInstructionsOrigin(): { satellite: string; directory: string } | undefined {
+		const source = this.config.frozenSessionPromptConnectionId;
+		if (!this.config.frozenSessionPrompt || source === undefined) return undefined;
+		return findClientSessionOriginByConnectionId(this.ctx.db, source) ?? undefined;
+	}
+
+	/** The hook's `assemble`: the builder input for one external attempt (#1085 S5d). */
+	private externalWakeInput(
+		res: ExternalTurnHookInput["resolution"],
+		routeId: string | null,
+		routeSiteId: string,
+		caller: ExternalTurnAssembleCaller,
+	): ExternalWakeBuildInput {
+		if (routeId === null) throw new Error("external turn: the resolved route has no RouteId");
+		const { assembled, nowMs, tools } = this.assembleExternalContext(res);
+		const agentId = threadReader(this.ctx.db, this.config.threadId).agentId;
+		const effort = (res as { effort?: unknown }).effort;
+		return {
+			...caller,
+			assembled,
+			threadId: this.config.threadId,
+			model: this.logicalModelOf(res) ?? res.modelId,
+			routeId,
+			routeHostSiteId: routeSiteId,
+			thinkingLevel: isReasoningEffortLevel(effort) ? effort : caller.thinkingLevel,
+			agent: agentId ? { kind: "aux", id: agentId } : { kind: "main" },
+			tools: (tools ?? []).map((t) => ({
+				name: t.function.name,
+				description: t.function.description,
+				parameters: t.function.parameters,
+			})),
+			nowMs,
+		};
+	}
+
 	/** Set by `run()`; consumed by the run's first resolution (#1085 S5d). */
 	private externalTurnPending = false;
 	/** Set when the run ended through the hook; read by afterRun's summary selection. */
@@ -1155,6 +1214,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					routeSiteId,
 					redirected,
 					redirectedFrom,
+					assemble: (caller) => this.externalWakeInput(res, routeId, routeSiteId, caller),
 				});
 			} catch (error) {
 				// A wake may already be queued: end the run with no retry and no native turn,

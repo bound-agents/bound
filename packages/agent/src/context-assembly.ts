@@ -566,6 +566,11 @@ export interface ContextParams {
 	 * in. Copied into `parts.project`; assembly does not derive it.
 	 */
 	projectInstructionsOrigin?: { satellite: string; directory: string };
+	/**
+	 * #1085: an external turn's assembly reads only, so it passes `false` and rendered
+	 * detail entries keep their `last_accessed_at`. Native assembly bumps (default).
+	 */
+	bumpDetailAccess?: boolean;
 }
 
 /** One stored row an assembled history was made from (R-ET79). */
@@ -1249,7 +1254,7 @@ export type VaryingTailInput = Pick<
 >;
 
 type BuildVolatileContextParams = VaryingTailInput &
-	Pick<ContextParams, "currentModel" | "relayInfo"> & {
+	Pick<ContextParams, "currentModel" | "relayInfo" | "bumpDetailAccess"> & {
 		/**
 		 * Recent assistant-side text + reasoning, for keyword seeding on
 		 * tool-loop / keyword-barren-user turns. See `extractAssistantSeedText`.
@@ -1384,7 +1389,7 @@ function buildVolatileContextInner(params: BuildVolatileContextParams): Volatile
 	// outbox) — see bumpRenderedDetailEntries for the documented
 	// exception to invariant #1.
 	// No-history runs never bump.
-	if (!noHistory) {
+	if (!noHistory && params.bumpDetailAccess !== false) {
 		withChildSpan(
 			"context.helper.bump-rendered-detail-entries",
 			() => bumpRenderedDetailEntries(params.db, detailEntries.entries, nowMs),
@@ -2277,6 +2282,7 @@ function assembleContextInner(
 		systemPromptAddition: params.systemPromptAddition,
 		assistantMessageText: extractAssistantSeedText(messages),
 		nowMs: assemblyNowMs,
+		bumpDetailAccess: params.bumpDetailAccess,
 	};
 	const volatileCtx = buildVolatileContext(tailParams);
 	let tailSources = volatileCtx.varyingSources;

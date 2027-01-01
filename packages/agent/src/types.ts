@@ -16,6 +16,12 @@ export interface AgentLoopConfig extends LoopAgentLoopConfig {
 	 */
 	frozenSessionPrompt?: string;
 	/**
+	 * The connection that declared `frozenSessionPrompt` (#1085 R-ET78). An external
+	 * wake labels the prompt with this connection's satellite and directory; tool
+	 * routing keeps using `connectionId`.
+	 */
+	frozenSessionPromptConnectionId?: string;
+	/**
 	 * #748: an event firing's intake fold, deferred to the loop. The loop calls
 	 * `fold` once, after it has assembled the rest of the turn, with the tokens
 	 * that remain under the turn's truncation target. The scheduler's closure
