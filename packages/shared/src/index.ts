@@ -47,6 +47,7 @@ export * from "./search.js";
 export * from "./shell-complexity.js";
 export * from "./shell-tool.js";
 export * from "./site-id-span-processor.js";
+export * from "./spool-limits.js";
 export * from "./strings.js";
 export * from "./syntax.js";
 export * from "./telemetry.js";

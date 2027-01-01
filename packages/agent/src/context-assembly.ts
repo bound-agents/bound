@@ -606,6 +606,8 @@ interface AssembledContextParts {
 	 * places the summary on its own takes this message out of `history`.
 	 */
 	summaryIndex?: number;
+	/** The thread summary the marker at `summaryIndex` rendered, when it rendered one. */
+	ownSummary?: string;
 	/**
 	 * Summaries and memories whose text the context repeats, in the system
 	 * prompt, history, or tail (R-ET106). `thread:<id>` is a thread's summary or
@@ -666,7 +668,7 @@ function buildAssembledParts(input: {
 	pinned: string | undefined;
 	threadId: string;
 	summaryMarker: LLMMessage | undefined;
-	ownSummaryShown: boolean;
+	ownSummary: string | undefined;
 	sources: readonly PromptSources[];
 }): AssembledContextParts {
 	const history = input.sent.filter((m) => m !== input.tail);
@@ -715,11 +717,14 @@ function buildAssembledParts(input: {
 		historySources,
 		varying: input.tail.content,
 		...(input.summaryMarker && history.includes(input.summaryMarker)
-			? { summaryIndex: history.indexOf(input.summaryMarker) }
+			? {
+					summaryIndex: history.indexOf(input.summaryMarker),
+					...(input.ownSummary ? { ownSummary: input.ownSummary } : {}),
+				}
 			: {}),
 		repeated: repeatedKeys(
 			input.threadId,
-			input.ownSummaryShown,
+			Boolean(input.ownSummary),
 			input.sources,
 			unkeyedWakeupShown,
 		),
@@ -1947,7 +1952,7 @@ function assembleContextInner(
 	let pinnedSourceId: string | undefined;
 	// The ancient marker, and whether it carries this thread's summary (R-ET94).
 	let summaryMarker: LLMMessage | undefined;
-	let ownSummaryShown = false;
+	let ownSummary: string | undefined;
 	const messagesFiltered = collapseTaskWakeups(
 		messagesAfterPurge
 			.filter((m) => !DROP_ROLES.has(m.role))
@@ -2410,7 +2415,7 @@ function assembleContextInner(
 						pinned: pinnedSourceId,
 						threadId: params.threadId,
 						summaryMarker,
-						ownSummaryShown,
+						ownSummary,
 						sources: [promptSources, tailSources],
 					}),
 				}
@@ -2723,7 +2728,7 @@ function assembleContextInner(
 			if (tieredResult.ancientMarker) {
 				truncationMarker.push(tieredResult.ancientMarker);
 				summaryMarker = tieredResult.ancientMarker;
-				ownSummaryShown = Boolean(threadRow?.summary);
+				ownSummary = threadRow?.summary || undefined;
 			}
 			if (tieredResult.middleDigestMsg) truncationMarker.push(tieredResult.middleDigestMsg);
 			if (errandPin) truncationMarker.push({ role: "developer", content: errandPin.content });

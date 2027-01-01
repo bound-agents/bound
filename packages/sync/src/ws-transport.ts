@@ -82,6 +82,7 @@ import {
 	HLC_ZERO,
 	isAdvisoryReopen,
 	reExportSpans,
+	SPOOL_TRANSFER_MAX_FRAME_BYTES,
 	VAULT_KEY_SYNC_TIMEOUT_MS,
 	type VaultKeyRing,
 } from "@bound/shared";
@@ -457,13 +458,6 @@ const MAX_CHANGELOG_FRAME_BYTES = 1 * 1024 * 1024;
  * below the default 2 MiB backpressureLimit like changelog frames.
  */
 const MAX_SPOOL_FRAME_BYTES = 1 * 1024 * 1024;
-/**
- * Default hard ceiling for one SPOOL_TRANSFER frame: Bun's WebSocket
- * `maxPayloadLength` (16 MiB), which neither sync endpoint overrides. A larger
- * message is rejected by the receiving socket, so sending it would only loop.
- */
-const SPOOL_TRANSFER_MAX_FRAME_BYTES = 16 * 1024 * 1024;
-
 /**
  * Default encoded-byte budget for one ROW_PULL_REQUEST frame (#1102). The hub
  * rejects a message over Bun's 16 MiB `maxPayloadLength` by closing the socket,
@@ -2790,7 +2784,7 @@ export class WsTransport {
 		// retries; no attempt is charged (nothing went over the wire). A racing ack
 		// that retired this generation first makes the rollback a no-op via the fence.
 		const begunRow: DurableWorkRow = { ...row, claim_state: "transferring", claim_token: token };
-		const sent = this.sendSpoolTransfer(nextHop, [begunRow]);
+		const sent = this.sendSpoolTransfer(nextHop, [begunRow], new Set([row.id]));
 		if (sent === "refused") {
 			rollbackUnsentDurableWorkTransfer(this.config.db, row.id, token);
 			// #456: nothing else re-drives a pending row on a live, persistently
@@ -2950,11 +2944,15 @@ export class WsTransport {
 	/**
 	 * Encode rows into budgeted SPOOL_TRANSFER frames (#664) and dead-letter any
 	 * row too large for the transport limit. Rows must already be `transferring`.
+	 * `freshlyBegun`: rows whose generation began in this call path, so no frame
+	 * under their token was handed to a socket; an oversized one is dead-lettered
+	 * with that proof (an external wake's record then settles `withdrawn`).
 	 */
 	private planSpoolTransferFrames(
 		peerSiteId: string,
 		peer: PeerConnection,
 		rows: DurableWorkRow[],
+		freshlyBegun: ReadonlySet<string> = new Set(),
 	): EncodedSpoolFrame[] {
 		const limit = this.config.spoolTransferMaxFrameBytes ?? SPOOL_TRANSFER_MAX_FRAME_BYTES;
 		const budget = Math.min(
@@ -2966,7 +2964,9 @@ export class WsTransport {
 			// The peer socket would reject this frame on every retry, so park the row
 			// where the operator can see it instead of looping on the wire.
 			const error = `spool transfer frame too large: ${frameBytes} encoded bytes exceeds the ${limit}-byte WebSocket payload limit to peer ${peerSiteId}; shrink the ${row.kind} payload (for inference, trim attachments or context) and redrive`;
-			deadLetterDurableWork(this.config.db, row.id, error);
+			deadLetterDurableWork(this.config.db, row.id, error, undefined, {
+				unsentToken: freshlyBegun.has(row.id) ? row.claim_token : null,
+			});
 			this.config.logger?.error("WsTransport spool row too large to transfer; dead-lettered", {
 				peerSiteId,
 				id: row.id,
@@ -3010,10 +3010,11 @@ export class WsTransport {
 	private sendSpoolTransfer(
 		peerSiteId: string,
 		rows: DurableWorkRow[],
+		freshlyBegun: ReadonlySet<string> = new Set(),
 	): "sent" | "refused" | "oversized" {
 		const peer = this.peerConnections.get(peerSiteId);
 		if (!peer) return "refused";
-		const frames = this.planSpoolTransferFrames(peerSiteId, peer, rows);
+		const frames = this.planSpoolTransferFrames(peerSiteId, peer, rows, freshlyBegun);
 		if (frames.length === 0) return "oversized";
 		for (const frame of frames) {
 			if (!this.sendSpoolFrame(peerSiteId, peer, frame)) return "refused";
@@ -3124,6 +3125,7 @@ export class WsTransport {
 		}
 
 		const all = [...transferring, ...begun];
+		const begunIds = new Set(begun.map((row) => row.id));
 		if (all.length === 0) {
 			this.settleSpoolBackoff(peerSiteId, resendTransferring);
 			return;
@@ -3140,7 +3142,7 @@ export class WsTransport {
 		let frameIndex = 0;
 		drain: for (let i = 0; i < all.length; i += batchSize) {
 			const batch = all.slice(i, i + batchSize);
-			const frames = this.planSpoolTransferFrames(peerSiteId, peer, batch);
+			const frames = this.planSpoolTransferFrames(peerSiteId, peer, batch, begunIds);
 			const framed = new Set(frames.flatMap((frame) => frame.rows.map((row) => row.id)));
 			// Rows dropped from the plan were dead-lettered as oversized.
 			for (const row of batch) if (!framed.has(row.id)) settled.add(row.id);

@@ -67,16 +67,16 @@ export function listMemoryValues(db: Database): Array<{ value: string }> {
 	);
 }
 
-/** A memory row's value and tombstone by ID (piece 13 step 5: repeated-source hash check). */
+/** A memory row's value, tombstone and version by ID (piece 13 steps 5 and 8: repeated-source hashes). */
 export function findMemoryValueById(
 	db: Database,
 	id: string,
-): { value: string; deleted: number } | null {
+): { value: string; deleted: number; modified_at: string } | null {
 	return getOne(
 		db,
 		queryBuilder
 			.selectFrom("semantic_memory")
-			.select(["value", sql<number>`coalesce(deleted, 0)`.as("deleted")])
+			.select(["value", "modified_at", sql<number>`coalesce(deleted, 0)`.as("deleted")])
 			.where("id", "=", id),
 	);
 }

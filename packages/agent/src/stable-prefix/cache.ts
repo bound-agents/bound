@@ -71,16 +71,19 @@ export interface QuotedSummary {
 	threadId: string;
 	through: string;
 	redactions: string | null;
+	/** The stored title rendered beside the summary when quoted. */
+	title: string | null;
 }
 
 export function quoteSummaries(
 	db: Database,
-	rows: ReadonlyArray<{ id: string; summary_through: string }>,
+	rows: ReadonlyArray<{ id: string; summary_through: string; title: string | null }>,
 ): QuotedSummary[] {
-	return rows.map(({ id, summary_through }) => ({
+	return rows.map(({ id, summary_through, title }) => ({
 		threadId: id,
 		through: summary_through,
 		redactions: readRedactionMark(db, id, summary_through),
+		title,
 	}));
 }
 

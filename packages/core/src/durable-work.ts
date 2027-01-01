@@ -887,7 +887,18 @@ function transferStaleBefore(now: string): string {
 
 const DEAD_LETTER_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** Apply the common terminal representation; callers keep their predicates and instrumentation. */
+/**
+ * Apply the common terminal representation; callers keep their predicates and instrumentation.
+ *
+ * A dead-lettered `notify_wakeup` row's unsettled `external_wake_sends` record
+ * settles in the same transaction: `queued` (never begun, or rolled back because
+ * the socket refused the frame) becomes `withdrawn`. `sending` becomes `withdrawn`
+ * only with `unsentToken`, the caller's proof that no frame of this generation
+ * was handed to the socket, and only when no earlier generation may have left
+ * (`left_host = 0`) and the record still carries that token. Any other `sending`
+ * becomes `uncertain`: begin sets `sending` before the frame is sent, so the frame
+ * may have reached the next hop without an acknowledgement.
+ */
 function deadLetterDurableWorkRows(
 	db: Database,
 	now: string,
@@ -896,13 +907,60 @@ function deadLetterDurableWorkRows(
 	preserveExistingError = false,
 	...params: SQLQueryBindings[]
 ): number {
+	return deadLetterDurableWorkRowsProven(
+		db,
+		now,
+		lastError,
+		where,
+		preserveExistingError,
+		null,
+		...params,
+	);
+}
+
+function deadLetterDurableWorkRowsProven(
+	db: Database,
+	now: string,
+	lastError: string | null,
+	where: string,
+	preserveExistingError: boolean,
+	unsentToken: string | null,
+	...params: SQLQueryBindings[]
+): number {
 	const retention = new Date(Date.parse(now) + DEAD_LETTER_RETENTION_MS).toISOString();
 	const errorSql = preserveExistingError ? "COALESCE(last_error, 'expired')" : "?";
-	return db.run(
-		`UPDATE durable_work SET claim_state = 'dead_letter', claim_token = NULL, claimed_at = NULL,
-	 last_error = ${errorSql}, dead_lettered_at = ?, expires_at = ? WHERE ${where}`,
-		preserveExistingError ? [now, retention, ...params] : [lastError, now, retention, ...params],
-	).changes;
+	return db.transaction(() => {
+		const rows = db
+			.query<{ id: string; kind: string }, SQLQueryBindings[]>(
+				`UPDATE durable_work SET claim_state = 'dead_letter', claim_token = NULL, claimed_at = NULL,
+	 last_error = ${errorSql}, dead_lettered_at = ?, expires_at = ? WHERE ${where} RETURNING id, kind`,
+			)
+			.all(
+				...(preserveExistingError
+					? [now, retention, ...params]
+					: [lastError, now, retention, ...params]),
+			);
+		const wakes = rows.filter((row) => row.kind === "notify_wakeup").map((row) => row.id);
+		if (wakes.length > 0) settleDeadLetteredExternalWakes(db, wakes, now, unsentToken);
+		return rows.length;
+	})();
+}
+
+function settleDeadLetteredExternalWakes(
+	db: Database,
+	ids: string[],
+	now: string,
+	unsentToken: string | null,
+): void {
+	db.run(
+		`UPDATE external_wake_sends SET transfer_token = NULL, modified_at = ?,
+		 state = CASE
+		   WHEN state = 'queued' THEN 'withdrawn'
+		   WHEN state = 'sending' AND left_host = 0 AND ? IS NOT NULL AND transfer_token = ? THEN 'withdrawn'
+		   ELSE 'uncertain' END
+		 WHERE wake_id IN (SELECT value FROM json_each(?)) AND state IN ('queued', 'sending')`,
+		[now, unsentToken, unsentToken, JSON.stringify(ids)],
+	);
 }
 
 /**
@@ -950,22 +1008,29 @@ export function pruneMisfiledConsumedDeadLetters(db: Database): number {
 	);
 }
 
+/**
+ * `proof.unsentToken`: the caller handed no frame of the generation under this
+ * token to the socket (for example, the row is too large to encode). It lets an
+ * external wake's `sending` record settle `withdrawn` instead of `uncertain`.
+ */
 export function deadLetterDurableWork(
 	db: Database,
 	id: string,
 	error: string,
 	now = new Date().toISOString(),
+	proof: { unsentToken?: string | null } = {},
 ): boolean {
 	return instrument(
 		"dead-letter",
 		"unknown",
 		() =>
-			deadLetterDurableWorkRows(
+			deadLetterDurableWorkRowsProven(
 				db,
 				now,
 				error,
 				"id = ? AND claim_state != 'dead_letter'",
 				false,
+				proof.unsentToken ?? null,
 				id,
 			) === 1,
 	);
