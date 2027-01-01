@@ -382,7 +382,9 @@ export function recordExternalWakeRefusal(
 	now = new Date().toISOString(),
 ): ExternalWakeOutcome | null {
 	if (error.code !== "external_wake_refused") return classifyExternalWake(db, wakeId);
-	const next = error.reason === "erased" ? "erased" : "refused";
+	// `erased` and `stale` (step 5) both mean: the content must be assembled again and
+	// never sent anywhere as it is. The ledger records both as `erased`.
+	const next = error.reason === "erased" || error.reason === "stale" ? "erased" : "refused";
 	db.run(
 		`UPDATE external_wake_sends SET state = ?, transfer_token = NULL, modified_at = ?
 		 WHERE wake_id = ? AND state IN ('queued', 'sending', 'accepted', 'uncertain')`,

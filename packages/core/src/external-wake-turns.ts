@@ -192,6 +192,12 @@ export function finishExternalWakeTurnByTurn(
 
 /** Optional `reason` on the `external_wake_refused` error payload for an erasure. */
 export const EXTERNAL_WAKE_ERASED_REASON = "erased";
+/**
+ * Step 5: `reason` for a wake whose carried context no longer matches the rows on the
+ * route host. Its stored text is dropped like an erased wake's (the starting host must
+ * assemble again and never send the same content to another host).
+ */
+export const EXTERNAL_WAKE_STALE_REASON = "stale";
 
 /**
  * Step 4 (D7), route host: an inbox wake that an erasure is about to delete is

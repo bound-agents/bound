@@ -676,7 +676,7 @@ describe("RelayProcessor - handleNotifyWakeup", () => {
 		thinking_level: "high",
 		triggers: [{ message_id: "m1" }],
 		trigger_count: 1,
-		repeated: { known: true, keys: [] },
+		repeated: { known: true, keys: [], hashes: {} },
 		owner_user_id: "user-1",
 		agent: { kind: "main" },
 		tools: [{ name: "memory" }],

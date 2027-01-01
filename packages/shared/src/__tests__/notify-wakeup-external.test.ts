@@ -17,7 +17,11 @@ function externalWake(): Record<string, unknown> {
 		thinking_level: "high",
 		triggers: [{ message_id: "m1", client_id: "c1", sequence: 3 }, { message_id: "m2" }],
 		trigger_count: 2,
-		repeated: { known: true, keys: ["memory:k1", "thread:other"] },
+		repeated: {
+			known: true,
+			keys: ["memory:k1", "thread:other"],
+			hashes: { "memory:k1": { value: "h1" }, "thread:other": { summary: "h2", title: "h3" } },
+		},
 		owner_user_id: "user-1",
 		agent: { kind: "main" },
 		tools: [{ name: "memory", description: "d", parameters: {} }],
@@ -223,9 +227,84 @@ describe("parseNotifyWakeup external form", () => {
 
 	it("refuses a repeated key that is neither a thread nor a memory key", () => {
 		for (const key of ["file:x", "thread:", "memory"]) {
-			const wake = { ...externalWake(), repeated: { known: true, keys: [key] } };
+			const wake = {
+				...externalWake(),
+				repeated: { known: true, keys: [key], hashes: { [key]: { value: "h" } } },
+			};
 			expect(parseNotifyWakeup(JSON.stringify(wake)).form).toBe("external-invalid");
 		}
+	});
+
+	// Step 5: every repeated key carries the hash of exactly the text it repeats.
+	const withRepeated = (repeated: Record<string, unknown>) =>
+		parseNotifyWakeup(
+			JSON.stringify({ ...externalWake(), repeated: { known: true, ...repeated } }),
+		);
+
+	it("accepts no repeated keys with an empty hash map", () => {
+		expect(withRepeated({ keys: [], hashes: {} }).form).toBe("external");
+	});
+
+	it("refuses repeated keys without the hash map", () => {
+		const parsed = withRepeated({ keys: ["memory:k1"] });
+		expect(parsed.form).toBe("external-invalid");
+		if (parsed.form === "external-invalid") expect(parsed.error).toContain("hashes");
+		expect(withRepeated({ keys: [] }).form).toBe("external-invalid");
+	});
+
+	it("refuses a key without an entry, or with an entry that has no hash", () => {
+		expect(withRepeated({ keys: ["memory:k1"], hashes: {} }).form).toBe("external-invalid");
+		expect(withRepeated({ keys: ["memory:k1"], hashes: { "memory:k1": {} } }).form).toBe(
+			"external-invalid",
+		);
+		expect(withRepeated({ keys: ["thread:t"], hashes: { "thread:t": {} } }).form).toBe(
+			"external-invalid",
+		);
+	});
+
+	it("refuses a thread key with a value hash and a memory key with a summary or title hash", () => {
+		const thread = withRepeated({
+			keys: ["thread:t"],
+			hashes: { "thread:t": { summary: "h", value: "h" } },
+		});
+		expect(thread.form).toBe("external-invalid");
+		for (const field of ["summary", "title"]) {
+			const memory = withRepeated({
+				keys: ["memory:m"],
+				hashes: { "memory:m": { value: "h", [field]: "h" } },
+			});
+			expect(memory.form).toBe("external-invalid");
+		}
+	});
+
+	it("accepts a thread key with only a title, or only a summary", () => {
+		for (const field of ["summary", "title"]) {
+			const parsed = withRepeated({ keys: ["thread:t"], hashes: { "thread:t": { [field]: "h" } } });
+			expect(parsed.form).toBe("external");
+		}
+	});
+
+	it("refuses a hash entry for a key the wake does not list", () => {
+		const parsed = withRepeated({
+			keys: ["memory:k1"],
+			hashes: { "memory:k1": { value: "h" }, "memory:k2": { value: "h" } },
+		});
+		expect(parsed.form).toBe("external-invalid");
+	});
+
+	it("refuses an empty hash string", () => {
+		const parsed = withRepeated({ keys: ["memory:k1"], hashes: { "memory:k1": { value: "" } } });
+		expect(parsed.form).toBe("external-invalid");
+	});
+
+	it("names no key or hash value in the refusal's error", () => {
+		const parsed = withRepeated({
+			keys: ["memory:zz-secret-key"],
+			hashes: { "memory:zz-secret-key": { summary: "zz-secret-hash" } },
+		});
+		expect(parsed.form).toBe("external-invalid");
+		if (parsed.form !== "external-invalid") return;
+		expect(parsed.error).not.toContain("zz-secret");
 	});
 
 	it("refuses an original trigger count below the triggers it carries", () => {

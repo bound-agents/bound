@@ -314,10 +314,11 @@ describe("external wake erasure across connected hosts", () => {
 		expect(sendState(origin.db)).toBe("erased");
 		expect(alerts(origin.db)).toBe(1);
 
-		// A late resend of the same wake (the hub's copy was pruned) is stored again as a
-		// pending inbox row; the link still holds the stored refusal.
+		// A late resend of the same wake through the hub (the hub's copy was pruned,
+		// then redriven): the hub already has the redaction, so it stores and forwards
+		// only the stub, and the route host stores only the stub.
 		const payload = payloadFor([]);
-		route.wsTransport.handleSpoolTransfer(hub.siteId, {
+		const resend = (token: string) => ({
 			entries: [
 				{
 					id: WAKE,
@@ -327,12 +328,53 @@ describe("external wake erasure across connected hosts", () => {
 					idempotency_key: `notify:${WAKE}`,
 					expires_at: expiresAt(),
 					source_site: origin.siteId,
-					token: "late-resend",
+					token,
 				},
 			],
-		} as never);
+		});
+		const stub = { thread_id: "t-1", route_id: "route:agy:m", erased: true };
+		const stored = (db: Database) =>
+			db
+				.query<{ payload: string }, [string]>("SELECT payload FROM durable_work WHERE id = ?")
+				.get(WAKE)?.payload ?? null;
+		await waitFor({
+			description: "the hub to apply the redaction",
+			observe: () => column(hub.db, "messages", "m-1", "content"),
+			isReady: (v) => v === REDACTED,
+			...WAIT,
+		});
+		const hubWrites: string[] = [];
+		hub.eventBus.on("durable_work:written", (row) => {
+			if (row.id === WAKE) hubWrites.push(stored(hub.db) ?? "gone");
+		});
+		hub.wsTransport.handleSpoolTransfer(origin.siteId, resend("late-hub") as never, true);
+		expect(hubWrites.map((p) => JSON.parse(p))).toEqual([stub]);
+		await waitFor({
+			description: "the hub to forward the stub to the route host",
+			observe: () => ({ hub: wakeRow(hub.db), route: stored(route.db) }),
+			isReady: (s) => s.hub === null && s.route !== null,
+			...WAIT,
+		});
+		expect(JSON.parse(stored(route.db) ?? "null")).toEqual(stub);
 		expect(wakeRow(route.db)?.claim_state).toBe("pending");
-		expect(externalWakeSourcesErased(route.db, JSON.stringify(payload))).toBe(true);
+
+		// A direct resend to the route host: the fence holds, the row stays the stub.
+		route.wsTransport.handleSpoolTransfer(hub.siteId, resend("late-resend") as never);
+		expect(JSON.parse(stored(route.db) ?? "null")).toEqual(stub);
+		expect(externalWakeSourcesErased(route.db, stored(route.db) ?? "")).toBe(true);
+		// Store time, fence pruned: only the stub is written.
+		route.db.run("DELETE FROM durable_work WHERE id = ?", [WAKE]);
+		route.wsTransport.handleSpoolTransfer(hub.siteId, resend("late-resend-2") as never);
+		expect(JSON.parse(stored(route.db) ?? "null")).toEqual(stub);
+		for (const db of [origin.db, hub.db, route.db]) {
+			expect(
+				db
+					.query<{ n: number }, [string]>(
+						"SELECT COUNT(*) AS n FROM durable_work WHERE instr(payload, ?) > 0",
+					)
+					.get("trigger_count")?.n,
+			).toBe(0);
+		}
 
 		// An erasure naming the resent row leaves the refused link as it is, writes no
 		// second refusal, and keeps the row only as a stub (its fence).
@@ -430,5 +472,42 @@ describe("external wake erasure across connected hosts", () => {
 		expect(sendState(origin.db)).toBe("accepted");
 		expect(alerts(origin.db)).toBe(0);
 		expect(replies(origin.db)).toEqual([]);
+	});
+
+	it("a resend whose link was refused as stale is stored on the route host only as its stub", async () => {
+		const { hub, origin, route } = await start();
+		const body = { error: "e", retriable: false, code: "external_wake_refused", reason: "stale" };
+		rawInsert(route.db, "external_wake_turns", {
+			wake_id: WAKE,
+			thread_id: "t-1",
+			source_site: origin.siteId,
+			state: "refused",
+			turn_id: null,
+			outcome: JSON.stringify({ kind: "error", body }),
+			claimed_at: T0,
+			settled_at: T0,
+		});
+		route.wsTransport.handleSpoolTransfer(hub.siteId, {
+			entries: [
+				{
+					id: WAKE,
+					target_site_id: route.siteId,
+					kind: "notify_wakeup",
+					payload: payloadFor([]),
+					idempotency_key: `notify:${WAKE}`,
+					expires_at: expiresAt(),
+					source_site: origin.siteId,
+					token: "late-stale",
+				},
+			],
+		} as never);
+		const stored = route.db
+			.query<{ payload: string }, [string]>("SELECT payload FROM durable_work WHERE id = ?")
+			.get(WAKE);
+		expect(JSON.parse(stored?.payload ?? "null")).toEqual({
+			thread_id: "t-1",
+			route_id: "route:agy:m",
+			erased: true,
+		});
 	});
 });

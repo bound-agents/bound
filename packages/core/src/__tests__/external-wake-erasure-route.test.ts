@@ -443,6 +443,15 @@ describe("starting host: a late refusal", () => {
 		);
 	});
 
+	it("a stale refusal (step 5) never permits a redirect of the same content", () => {
+		const db = setup();
+		queued(db);
+		db.run("UPDATE external_wake_sends SET state = 'accepted'");
+		expect(
+			recordExternalWakeRefusal(db, "wake-1", { code: "external_wake_refused", reason: "stale" }),
+		).not.toBe("not_accepted");
+	});
+
 	it("a refusal without the reason (an older host) is a plain refusal", () => {
 		const db = setup();
 		queued(db);

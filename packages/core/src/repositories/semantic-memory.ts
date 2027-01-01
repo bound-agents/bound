@@ -67,6 +67,20 @@ export function listMemoryValues(db: Database): Array<{ value: string }> {
 	);
 }
 
+/** A memory row's value and tombstone by ID (piece 13 step 5: repeated-source hash check). */
+export function findMemoryValueById(
+	db: Database,
+	id: string,
+): { value: string; deleted: number } | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("semantic_memory")
+			.select(["value", sql<number>`coalesce(deleted, 0)`.as("deleted")])
+			.where("id", "=", id),
+	);
+}
+
 /** Value of the live entry for a key in one namespace (null = main agent). */
 export function findMemoryValueByKey(
 	db: Database,

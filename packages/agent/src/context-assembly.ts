@@ -646,7 +646,8 @@ function repeatedKeys(
 	return { known: true, keys: [...keys].sort() };
 }
 
-function hashStoredRow(row: Message): string {
+/** R-ET79: the content hash of a stored history row, as `history_sources` carries it. */
+export function hashStoredRow(row: Pick<Message, "role" | "tool_name" | "content">): string {
 	return hashSystemPromptString(JSON.stringify([row.role, row.tool_name ?? null, row.content]));
 }
 

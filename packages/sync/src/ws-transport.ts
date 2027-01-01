@@ -16,6 +16,7 @@ import {
 	deadLetterDurableWork,
 	deadLetterExpiredDurableWork,
 	drainExternalWakeErasuresAfterCommit,
+	externalWakePayloadToStore,
 	findAdvisoryById,
 	findChangeLogEntryByHlc,
 	findConnectorHandleForSyncNotification,
@@ -3365,7 +3366,9 @@ export class WsTransport {
 					id: entry.id,
 					target_site_id: entry.target_site_id,
 					kind: entry.kind,
-					payload: JSON.stringify(entry.payload),
+					// Step 5: a wake this host already knows is erased is stored as its stub
+					// (still acked, fence kept); every other row is stored as sent.
+					payload: JSON.stringify(externalWakePayloadToStore(this.config.db, entry)),
 					idempotency_key: entry.idempotency_key,
 					expires_at: entry.expires_at ?? null,
 					ref_id: entry.ref_id ?? null,

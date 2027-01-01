@@ -20,7 +20,13 @@ import {
 	LOCAL_WORK_TARGET,
 } from "./durable-work";
 import { readExternalWakeSend, settleErasedExternalWake } from "./external-wake-sends";
-import { refuseErasedExternalWake } from "./external-wake-turns";
+import {
+	EXTERNAL_WAKE_ERASED_REASON,
+	EXTERNAL_WAKE_STALE_REASON,
+	parseExternalWakeOutcome,
+	readExternalWakeTurn,
+	refuseErasedExternalWake,
+} from "./external-wake-turns";
 import {
 	type BackgroundPlaceholderOwner,
 	countBackgroundToolCallsByThread,
@@ -2655,6 +2661,27 @@ export const EXTERNAL_WAKE_WITH_TEXT = `(CASE WHEN json_valid(payload) AND json_
 	ELSE 0 END)`;
 
 /**
+ * Step 5: replace a held external wake's payload with its erased stub (IDs only), so a
+ * late resend of an erased wake does not keep its text on this host. Call it in the
+ * refusal's transaction. Returns whether a row changed.
+ */
+export function stubExternalWakeText(db: Database, id: string): boolean {
+	const row = db
+		.query<{ payload: string }, [string]>(
+			`SELECT payload FROM durable_work WHERE id = ? AND kind = 'notify_wakeup' AND ${EXTERNAL_WAKE_WITH_TEXT}`,
+		)
+		.get(id);
+	if (!row) return false;
+	const payload = parseObject(row.payload);
+	if (!isExternalNotifyWakeup(payload)) return false;
+	db.run("UPDATE durable_work SET payload = ? WHERE id = ?", [
+		JSON.stringify(erasedExternalWakeStub(payload)),
+		id,
+	]);
+	return true;
+}
+
+/**
  * The payload an erased external wake keeps when its row must stay (fence): IDs
  * only, never `payload` or `message_id` (it must stay external on every host).
  */
@@ -2677,6 +2704,8 @@ function erasedExternalWakeStub(payload: Record<string, unknown>): Record<string
 export function externalWakeSourcesErased(db: Database, raw: string): boolean {
 	const payload = parseObject(raw);
 	if (!isExternalNotifyWakeup(payload)) return false;
+	// Step 5: a stub stored in place of a known-erased wake is itself proof of erasure.
+	if (payload.erased === true) return true;
 	const threadIds = new Set<string>();
 	if (typeof payload.thread_id === "string") threadIds.add(payload.thread_id);
 	const textThreads: string[] = [];
@@ -2712,4 +2741,32 @@ export function externalWakeSourcesErased(db: Database, raw: string): boolean {
 		if (m && (m.deleted === 1 || m.value === REDACTED_CONTENT)) return true;
 	}
 	return false;
+}
+
+/**
+ * Step 5, store time: the payload to store for a row arriving from a peer. An external
+ * wake this host already knows must keep no text (its link was refused with reason
+ * `erased` or `stale`, or {@link externalWakeSourcesErased} matches) is stored as its
+ * erased stub, so its text never lands here; the row (and its fence) is kept and
+ * acknowledged as usual. A payload naming `erased` at all (any value) is stored as the
+ * stub too: {@link EXTERNAL_WAKE_WITH_TEXT} never matches such a row, so text kept in
+ * it could never be erased later. On the route host the stub's claim is refused with
+ * reason `erased` (a repeat with a link is answered from the link, `stale` included);
+ * the hub forwards the stub and never the text. Every other row is returned unchanged
+ * after a kind check and, for `notify_wakeup`, a field-name check.
+ */
+export function externalWakePayloadToStore(
+	db: Database,
+	row: { id: string; kind: string; payload: unknown },
+): unknown {
+	if (row.kind !== "notify_wakeup" || !isExternalNotifyWakeup(row.payload)) return row.payload;
+	const payload = row.payload as Record<string, unknown>;
+	if (payload.erased !== undefined) return erasedExternalWakeStub(payload);
+	const recorded = parseExternalWakeOutcome(readExternalWakeTurn(db, row.id));
+	const reason =
+		recorded?.kind === "error" ? (recorded.body as { reason?: unknown }).reason : undefined;
+	const textless = reason === EXTERNAL_WAKE_ERASED_REASON || reason === EXTERNAL_WAKE_STALE_REASON;
+	if (textless || externalWakeSourcesErased(db, JSON.stringify(payload)))
+		return erasedExternalWakeStub(payload);
+	return payload;
 }

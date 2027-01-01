@@ -342,25 +342,36 @@ export function resolveSegments(
 			out.push(segment.message as LLMMessage);
 			continue;
 		}
-
-		// range: the first `count` live, non-Yard rows up to the anchor, counted from
-		// the start of the newest-HARD_LIMIT window. Reads stop at the last row.
-		const window = listLiveMessageProjectionRange(
-			db,
-			segment.thread_id,
-			{ anchorCreatedAt: segment.anchor_created_at, count: segment.count },
-			HARD_LIMIT,
-			isYardClientBookkeepingRow,
-		);
-		// A short read holds every matching row, so its length is the legacy count.
-		if (window.length < segment.count) {
-			throw new Error(
-				`resolveSegments: range for thread ${segment.thread_id} expects ${segment.count} rows up to ${segment.anchor_created_at} but only ${window.length} are present (the confirmed-synced history prefix has not reached this host yet)`,
-			);
-		}
+		const window = resolveRangeRows(segment, db);
 		for (const m of annotateRange(window, nowMs, segment.sender_metadata === true)) {
 			out.push(m);
 		}
 	}
 	return out;
+}
+
+/**
+ * The stored rows a range segment names, exactly as {@link resolveSegments} reads
+ * them. Throws when fewer rows are present than the range expects.
+ */
+export function resolveRangeRows(
+	segment: Extract<ContextSegment, { kind: "range" }>,
+	db: Database,
+): Message[] {
+	// range: the first `count` live, non-Yard rows up to the anchor, counted from
+	// the start of the newest-HARD_LIMIT window. Reads stop at the last row.
+	const window = listLiveMessageProjectionRange(
+		db,
+		segment.thread_id,
+		{ anchorCreatedAt: segment.anchor_created_at, count: segment.count },
+		HARD_LIMIT,
+		isYardClientBookkeepingRow,
+	);
+	// A short read holds every matching row, so its length is the legacy count.
+	if (window.length < segment.count) {
+		throw new Error(
+			`resolveSegments: range for thread ${segment.thread_id} expects ${segment.count} rows up to ${segment.anchor_created_at} but only ${window.length} are present (the confirmed-synced history prefix has not reached this host yet)`,
+		);
+	}
+	return window;
 }

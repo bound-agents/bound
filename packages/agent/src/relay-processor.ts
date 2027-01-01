@@ -14,6 +14,7 @@ import {
 	type DurableWorkRow,
 	deadLetterClaimedDurableWork,
 	EXTERNAL_WAKE_ERASED_REASON,
+	EXTERNAL_WAKE_STALE_REASON,
 	type ExecutorRunPolicy,
 	type ExecutorRunResult,
 	emitDurableWorkWritten,
@@ -51,6 +52,7 @@ import {
 	reopenIntakeAwaitingSync,
 	settleExternalWakeTurn,
 	startThreadRun,
+	stubExternalWakeText,
 	type ThreadExecutor,
 	type ThreadRun,
 	takeUndeliveredIntake,
@@ -168,6 +170,7 @@ import { reconcileDarkConnectorHandles } from "./connector-handle-reconciler.js"
 import { resolveSegments } from "./delegation-segments.js";
 import { DURABLE_WORK_REGISTRY } from "./durable-work-registry.js";
 import { resolveRuntimeEffort } from "./effort-resolution.js";
+import { checkExternalWake } from "./external-wake-checks.js";
 import {
 	type InferenceRequestPart,
 	InferenceRequestPartAssembler,
@@ -2280,7 +2283,21 @@ export class RelayProcessor {
 					entryId: entry.id,
 					state: link.state,
 				});
-				this.writeResponse(entry, recorded.kind, JSON.stringify(recorded.body));
+				// Step 5: a late resend of an erased or stale wake keeps no text here. The reply
+				// and the stub commit together; the reply is announced only after the commit.
+				const reason = recorded.kind === "error" ? recorded.body.reason : undefined;
+				const textless =
+					reason === EXTERNAL_WAKE_ERASED_REASON || reason === EXTERNAL_WAKE_STALE_REASON;
+				const resent = withTx(
+					this.db,
+					() => {
+						const written = this.writeResponse(entry, recorded.kind, JSON.stringify(recorded.body));
+						if (textless) stubExternalWakeText(this.db, entry.id);
+						return written;
+					},
+					{ immediate: true },
+				);
+				if (resent) emitDurableWorkWritten([resent]);
 				throw new PayloadParseError();
 			}
 			if (link?.state === "open") {
@@ -2320,17 +2337,25 @@ export class RelayProcessor {
 			// a native turn by accident. Either way the sender learns it was not accepted.
 			// Step 4 (D7): a wake whose erasure arrived before it is refused as erased.
 			const erased = externalWakeSourcesErased(this.db, entry.payload);
+			// Step 5: agent, thread and history checks, before the unsupported refusal.
+			const check =
+				!erased && classified.form === "external"
+					? checkExternalWake(this.db, classified.value, this.logger)
+					: null;
 			const error = erased
 				? "external wake refused: its text was erased"
-				: classified.form === "external"
-					? "external wake unsupported: no external-turn provider on this host"
-					: `external wake refused: ${classified.error}`;
+				: check
+					? check.error
+					: classified.form === "external"
+						? "external wake unsupported: no external-turn provider on this host"
+						: `external wake refused: ${classified.error}`;
 			this.logger.warn("[relay] External wake refused", { entryId: entry.id, error });
 			const body = {
 				error,
 				retriable: false,
 				code: "external_wake_refused",
 				...(erased && { reason: EXTERNAL_WAKE_ERASED_REASON }),
+				...(check?.reason && { reason: check.reason }),
 			};
 			// The refusal and the link's record of it commit together, so a repeat sends it again.
 			// A link that cannot take the refusal (gone, or no longer claimed) gets no reply.
@@ -2343,6 +2368,9 @@ export class RelayProcessor {
 						"refused",
 						JSON.stringify({ kind: "error", body }),
 					);
+					// Step 5: a (late resend of an) erased or stale wake keeps no text here.
+					if (settled && (erased || check?.reason === EXTERNAL_WAKE_STALE_REASON))
+						stubExternalWakeText(this.db, entry.id);
 					return settled ? this.writeResponse(entry, "error", JSON.stringify(body)) : null;
 				},
 				{ immediate: true },

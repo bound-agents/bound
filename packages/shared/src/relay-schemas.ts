@@ -409,6 +409,40 @@ export function repeatedSourceKey(kind: "thread" | "memory", id: string): string
 
 const REPEATED_SOURCE_KEY = /^(thread|memory):.+$/;
 
+/** The hashes one repeated key carries; only the fields its kind allows (checked below). */
+const repeatedHashEntrySchema = z.strictObject({
+	summary: z.string().min(1).optional(),
+	title: z.string().min(1).optional(),
+	value: z.string().min(1).optional(),
+});
+export type RepeatedHashEntry = z.infer<typeof repeatedHashEntrySchema>;
+
+/**
+ * Step 5: `repeated.hashes` is required. Every key has an entry with at least one hash;
+ * a `thread:` key carries only `summary`/`title`, a `memory:` key only `value`; no entry
+ * without a key. Issues name the path `repeated.hashes` only, never a key or a hash.
+ */
+function repeatedHashesProblem(
+	keys: readonly string[],
+	hashes: Record<string, unknown>,
+): string | null {
+	const listed = new Set(keys);
+	if (Object.keys(hashes).some((key) => !listed.has(key))) return "entry without a key";
+	for (const key of keys) {
+		if (!Object.hasOwn(hashes, key)) return "key without an entry";
+		const entry = repeatedHashEntrySchema.safeParse(hashes[key]);
+		if (!entry.success) return "malformed entry";
+		const { summary, title, value } = entry.data;
+		if (key.startsWith("thread:")) {
+			if (value !== undefined || (summary === undefined && title === undefined))
+				return "thread entry needs summary or title only";
+		} else if (value === undefined || summary !== undefined || title !== undefined) {
+			return "memory entry needs value only";
+		}
+	}
+	return null;
+}
+
 export const externalNotifyWakeupPayloadSchema = z
 	.object({
 		thread_id: z.string().min(1),
@@ -431,10 +465,26 @@ export const externalNotifyWakeupPayloadSchema = z
 		 * {@link repeatedSourceKey} keys. A context whose repeated sources are unknown
 		 * cannot be erased precisely and is refused (R-ET113, D7).
 		 */
-		repeated: z.object({
-			known: z.literal(true),
-			keys: z.array(z.string().regex(REPEATED_SOURCE_KEY)),
-		}),
+		repeated: z
+			.object({
+				known: z.literal(true),
+				keys: z.array(z.string().regex(REPEATED_SOURCE_KEY)),
+				/**
+				 * Step 5: per key, the hash ({@link hashSystemPromptString} of the text) of each
+				 * field whose text the context repeats: `summary` and/or `title` for a
+				 * `thread:` key, `value` for a `memory:` key (see {@link repeatedHashesProblem}).
+				 */
+				hashes: z.record(z.string(), z.unknown()),
+			})
+			.superRefine((r, ctx) => {
+				const problem = repeatedHashesProblem(r.keys, r.hashes);
+				if (problem) ctx.addIssue({ code: "custom", path: ["hashes"], message: problem });
+			})
+			.transform((r) => ({
+				known: r.known,
+				keys: r.keys,
+				hashes: r.hashes as Record<string, RepeatedHashEntry>,
+			})),
 		owner_user_id: z.string().min(1),
 		/** The main agent is named as such; an aux agent by its ID. */
 		agent: z.discriminatedUnion("kind", [
@@ -461,10 +511,12 @@ export const externalNotifyWakeupPayloadSchema = z
 				.object({ text: z.string(), satellite: z.string().min(1), directory: z.string().min(1) })
 				.nullable(),
 			history: z.array(contextSegmentSchema),
-			/** The stored rows the history was made from, oldest first (R-ET79). */
-			history_sources: z.array(
-				z.object({ id: z.string().min(1), content_hash: z.string().min(1) }),
-			),
+			/** The stored rows the history was made from, oldest first (R-ET79), ids unique. */
+			history_sources: z
+				.array(z.object({ id: z.string().min(1), content_hash: z.string().min(1) }))
+				.refine((sources) => new Set(sources.map((s) => s.id)).size === sources.length, {
+					message: "duplicate id",
+				}),
 			varying: z.union([z.string(), z.array(z.unknown())]),
 		}),
 		idempotency_key: z.string().min(1).optional(),
@@ -677,9 +729,11 @@ export const errorPayloadSchema = z.object({
 		.enum(["inference_modality_mismatch", "unsupported_relay_kind", "external_wake_refused"])
 		.optional()
 		.catch(undefined),
-	// With `external_wake_refused`: `erased` when the wake's text was erased (R-ET113).
+	// With `external_wake_refused`: `erased` when the wake's text was erased (R-ET113);
+	// `stale` when its context no longer matches the route host's rows (assemble again,
+	// never resend as is). Both forbid sending the same content to another host.
 	// Older hosts strip the key and read a plain refusal; an unknown value decodes as absent.
-	reason: z.enum(["erased"]).optional().catch(undefined),
+	reason: z.enum(["erased", "stale"]).optional().catch(undefined),
 	// True when the hub or originator can attest that the target tool DEFINITELY
 	// did not execute (e.g. hub fast-fail because target spoke was offline). The
 	// agent loop uses this to retry safely regardless of tool idempotency.

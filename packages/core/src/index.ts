@@ -130,6 +130,7 @@ export {
 	expireClientToolCalls,
 	expireClientToolCallsForConnection,
 	expireRelayOwnedClientToolCalls,
+	externalWakePayloadToStore,
 	externalWakeSourcesErased,
 	findClientCallResult,
 	findClientToolCallByRelayRequest,
@@ -165,6 +166,7 @@ export {
 	resolveDeferredToolResult,
 	retireUnclaimableAuxToolResults,
 	setAsideUnreadableMessages,
+	stubExternalWakeText,
 	TOOL_RESULT,
 	takeEarlyBackgroundResult,
 	unwrittenNotificationIds,
@@ -253,6 +255,7 @@ export {
 } from "./external-wake-sends";
 export {
 	EXTERNAL_WAKE_ERASED_REASON,
+	EXTERNAL_WAKE_STALE_REASON,
 	type ExternalWakeOutcomeRecord,
 	type ExternalWakeTurnRow,
 	interruptExternalWakeTurn,
