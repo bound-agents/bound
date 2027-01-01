@@ -2,6 +2,7 @@ import type { Database } from "bun:sqlite";
 import {
 	dangerouslyExecuteRawWrite,
 	findOldestUnackedLocalChangeForRow,
+	findTaskById,
 	findTaskClaimById,
 	findTaskIdAndStatusById,
 	findTaskIdById,
@@ -12,25 +13,48 @@ import {
 } from "@bound/core";
 import type { Task } from "@bound/shared";
 import { BOUND_NAMESPACE, deterministicUUID, formatError, SYSTEM_TASK_OWNER } from "@bound/shared";
-import { parseRateLimitParkSpec } from "./rate-limit-park";
 
-/** How long each host is offered a due usage-limit resume before the next one is. */
+/** How long each host is offered a due firing before the next one is. */
 const RESUME_OFFER_MS = 5 * 60 * 1000;
 
 /**
- * The host that should run a usage-limit resume (#974). The rendezvous order
- * applies, moving on every {@link RESUME_OFFER_MS}: a host without the thread row
- * stays silent, so no peer can tell that it passed. The first turn must stay equal
- * to {@link selectFiringHost}, which builds up to v0.0.356 use for every turn;
- * otherwise both builds, or neither, would pick the resume.
+ * When `task`'s offer window opens: `next_run_at`, or the latest completion of
+ * a `depends_on` task when that is later. A dependency-gated task keeps the
+ * `next_run_at` stamped at creation, so measuring turns from it alone would
+ * count the hours spent waiting on the dependency as turns every candidate
+ * already had. The dependency's `last_run_at` (falling back to `modified_at`)
+ * is synced, so every peer computes the same instant.
+ */
+function offerStartMs(db: Database, task: Task): number {
+	let start = Date.parse(task.next_run_at ?? "");
+	for (const depId of parseDependencyIds(task) ?? []) {
+		const dep = findTaskById(db, depId);
+		const completedAt = Date.parse(dep?.last_run_at ?? dep?.modified_at ?? "");
+		if (completedAt > start) start = completedAt;
+	}
+	return start;
+}
+
+/** How long `task`'s offer window has been open, or 0 when not yet due or it has no instant. */
+function firingOverdueMs(db: Database, task: Task): number {
+	return Math.max(0, Date.now() - offerStartMs(db, task)) || 0;
+}
+
+/**
+ * The host that should run a due scheduled firing. The rendezvous order applies,
+ * moving on every {@link RESUME_OFFER_MS} of `overdueMs` (measured from
+ * {@link offerStartMs}): a host that cannot run the firing (no thread row for a
+ * usage-limit resume, #974; no route to the task's model, #1103) stays silent,
+ * so no peer can tell that it passed. The first turn must stay equal to
+ * {@link selectFiringHost}, which older builds use for every turn; otherwise
+ * both builds, or neither, would pick the firing.
  */
 function selectResumeHost(
-	task: Task,
 	firingKey: string,
 	candidates: FiringCandidateHost[],
+	overdueMs: number,
 ): string | null {
-	const overdue = Math.max(0, Date.now() - Date.parse(task.next_run_at ?? "")) || 0;
-	let skip = Math.floor(overdue / RESUME_OFFER_MS) % candidates.length;
+	let skip = Math.floor(overdueMs / RESUME_OFFER_MS) % candidates.length;
 	let left = candidates;
 	for (; skip > 0; skip--) {
 		const passed = selectFiringHost(firingKey, left);
@@ -235,14 +259,29 @@ export function hasUnreplicatedLocalTaskChange(
  *   idempotency-keyed elsewhere).
  * - A lone live host (or only this host) → no contention → runs.
  * - This host is ALWAYS a candidate even if the `hosts` table hasn't caught up
- *   to its own registration — a host knows it is live. The residual availability
- *   cost is the inverse: a peer that is fresh-in-table but already dead can win a
- *   firing that is then skipped until liveness eviction reassigns it (a missed
- *   heartbeat beat, recovered next tick).
+ *   to its own registration — a host knows it is live. A peer that is
+ *   fresh-in-table but already dead, or that declines, holds the firing only
+ *   for its turn: the winner moves on every {@link RESUME_OFFER_MS}
+ *   ({@link selectResumeHost}). The turn clock starts at
+ *   `max(next_run_at, latest dependency completion)` ({@link offerStartMs}),
+ *   so a `depends_on` chain gives every candidate a full turn after the
+ *   dependency completes. A task held back by budget deferral or cluster
+ *   downtime still measures from `next_run_at`, so an unroutable host can
+ *   spend one attempt before retry backoff moves `next_run_at` forward.
+ * - A host that reads the turn boundary a sync round ahead of a peer can
+ *   enqueue a duplicate `task_fire`; firing-key idempotency collapses its
+ *   effects.
  *
  * Candidates are the live hosts that are THEMSELVES eligible for this task
  * (`canRunHere` evaluated against each peer's host_name/site_id), so a
  * host-pinned task rendezvouses only over the hosts its affinity admits.
+ *
+ * `canResolveHere` reports whether this host can currently resolve the task's
+ * model. Peers cannot see that, so a host that cannot declines its turn
+ * silently and the next candidate's turn comes after {@link RESUME_OFFER_MS}
+ * (#1103). Once every candidate has had a turn, the winner fires regardless,
+ * so a model no host can resolve fails with its resolution error instead of
+ * leaving the task pending.
  *
  * Candidacy reads inbound freshness only, so an asymmetric stall (peer
  * heartbeats arriving, local outbound drain wedged) can name a remote winner
@@ -259,6 +298,7 @@ export function shouldDispatchHere(
 	siteId: string,
 	staleMs: number = FIRING_HOST_STALE_MS,
 	ackGraceMs: number = FIRING_OUTBOUND_ACK_GRACE_MS,
+	canResolveHere: () => boolean = () => true,
 ): boolean {
 	if (!canRunHere(db, task, hostName, siteId)) {
 		return false;
@@ -296,12 +336,16 @@ export function shouldDispatchHere(
 		return true;
 	}
 
-	const winner = parseRateLimitParkSpec(task.trigger_spec)
-		? selectResumeHost(task, firingKey, candidates)
-		: selectFiringHost(firingKey, candidates);
-	if (winner === siteId) return true;
+	const overdueMs = firingOverdueMs(db, task);
+	const winner = selectResumeHost(firingKey, candidates, overdueMs);
 	if (winner === null) return true;
-	return hasUnreplicatedLocalTaskChange(db, task.id, siteId, winner, ackGraceMs);
+	if (
+		winner !== siteId &&
+		!hasUnreplicatedLocalTaskChange(db, task.id, siteId, winner, ackGraceMs)
+	) {
+		return false;
+	}
+	return canResolveHere() || overdueMs >= candidates.length * RESUME_OFFER_MS;
 }
 
 // Cron expression parser - supports basic 5-field cron: minute hour day month weekday
@@ -456,22 +500,22 @@ export function computeNextRunAt(cronExpr: string, from: Date = new Date()): Dat
 	}
 }
 
-export function isDependencySatisfied(db: Database, task: Task): boolean {
-	// If no dependencies, always satisfied
-	if (!task.depends_on) {
-		return true;
-	}
-
-	// Parse depends_on as JSON array of task IDs
-	let dependencyIds: string[];
+/** The `depends_on` task ids (a JSON array or one bare id), `[]` without any, `null` when malformed. */
+function parseDependencyIds(task: Task): string[] | null {
+	if (!task.depends_on) return [];
+	let dependencyIds: unknown;
 	try {
 		dependencyIds = JSON.parse(task.depends_on);
 	} catch {
 		// If it's not valid JSON, assume it's a single task ID
 		dependencyIds = [task.depends_on];
 	}
+	return Array.isArray(dependencyIds) ? (dependencyIds as string[]) : null;
+}
 
-	if (!Array.isArray(dependencyIds)) {
+export function isDependencySatisfied(db: Database, task: Task): boolean {
+	const dependencyIds = parseDependencyIds(task);
+	if (dependencyIds === null) {
 		return false;
 	}
 

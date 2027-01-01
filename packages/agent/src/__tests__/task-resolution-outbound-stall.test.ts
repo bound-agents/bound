@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime } from "bun:test";
 import { applySchema, createDatabase, insertRow } from "@bound/core";
 import type { Task } from "@bound/shared";
 import { HLC_ZERO, SYSTEM_TASK_OWNER } from "@bound/shared";
@@ -91,12 +91,15 @@ describe("shouldDispatchHere under an asymmetric outbound sync stall (#592)", ()
 	}
 
 	beforeEach(() => {
+		// Inside the winner's first turn: past it, the rendezvous moves on (#1103).
+		setSystemTime(new Date(Date.parse(nextRunAt) + 30_000));
 		db = createDatabase(":memory:");
 		applySchema(db);
 	});
 
 	afterEach(() => {
 		db.close();
+		setSystemTime();
 	});
 
 	function setup(): Task {

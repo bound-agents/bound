@@ -1769,7 +1769,26 @@ export class Scheduler {
 				return false;
 			}
 		}
-		return shouldDispatchHere(this.ctx.db, task, this.ctx.hostName, this.ctx.siteId);
+		return shouldDispatchHere(
+			this.ctx.db,
+			task,
+			this.ctx.hostName,
+			this.ctx.siteId,
+			undefined,
+			undefined,
+			() => this.canResolveTaskModel(task),
+		);
+	}
+
+	/**
+	 * Whether this host can currently resolve the model `task` would run on,
+	 * including an empty hint's effective default and any fallback chain the
+	 * task opted into. A host that cannot passes its rendezvous turn (#1103).
+	 */
+	private canResolveTaskModel(task: Task): boolean {
+		if (!this.config.modelValidator) return true;
+		return validateTaskModelWithFallback(this.ctx.db, task, this.config.modelValidator).validation
+			.ok;
 	}
 
 	/** Whether another host has been seen within the rendezvous liveness window. */
