@@ -291,7 +291,10 @@ describe("a cancel that a later message overtook (#998)", () => {
 		);
 		const reads = plan.filter((detail) => /durable_work|messages/.test(detail));
 		expect(reads.join("\n")).toContain("idx_messages_background_placeholders");
+		// Piece 13: the hold check reads a held row's wake by its primary key.
 		for (const detail of reads)
-			expect(detail).toMatch(/idx_durable_work_(claimable|processing)|background_placeholders/);
+			expect(detail).toMatch(
+				/idx_durable_work_(claimable|processing)|background_placeholders|sqlite_autoindex_durable_work_1 \(id=\?\)/,
+			);
 	});
 });

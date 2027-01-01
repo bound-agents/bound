@@ -2,7 +2,12 @@ import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { BOUND_NAMESPACE, deterministicUUID, isExternalNotifyWakeup } from "@bound/shared";
 import { insertMessageRow, updateRowIf, withTx } from "./change-log";
-import { emitDurableWorkWritten, insertDurableWork, LOCAL_WORK_TARGET } from "./durable-work";
+import {
+	emitDurableWorkWritten,
+	emitThreadWake,
+	insertDurableWork,
+	LOCAL_WORK_TARGET,
+} from "./durable-work";
 import { findMessageById } from "./repositories/messages";
 
 /**
@@ -55,6 +60,10 @@ export function applyExternalWakeTurnsSchema(db: Database): void {
 	);
 	db.run(
 		"CREATE INDEX IF NOT EXISTS idx_external_wake_turns_turn ON external_wake_turns(turn_id) WHERE turn_id IS NOT NULL",
+	);
+	// Piece 13: the hold check reads only links that may still hold a thread's notifications.
+	db.run(
+		"CREATE INDEX IF NOT EXISTS idx_external_wake_turns_holding ON external_wake_turns(thread_id) WHERE state IN ('claimed', 'open')",
 	);
 }
 
@@ -138,12 +147,109 @@ export function settleExternalWakeTurn(
 	now = new Date().toISOString(),
 ): boolean {
 	const from = state === "refused" ? "claimed" : "open";
-	return (
+	const moved =
 		db.run(
 			"UPDATE external_wake_turns SET state = ?, outcome = ?, settled_at = ? WHERE wake_id = ? AND state = ?",
 			[state, outcome, now, wakeId, from],
-		).changes === 1
-	);
+		).changes === 1;
+	if (moved) wakeThreadsReleasedBy(db, wakeId);
+	return moved;
+}
+
+/**
+ * SQL condition on a link aliased `l`: it holds the thread's notifications (R-ET74). An
+ * `open` link has a committed turn. A `claimed` link holds while its wake's inbox row is
+ * still pending or being handled (its turn may start next); once that row is consumed,
+ * dead-lettered or pruned without a turn, the link holds nothing. A restart returns the
+ * row to pending and the wake is handled again, so it keeps holding until then. A missing
+ * link holds nothing: a thread deletion removes its links and so releases its held rows,
+ * and those rows need no wake because the deleted thread runs no turn.
+ */
+export const EXTERNAL_LINK_HOLDS = `(l.state = 'open' OR (l.state = 'claimed' AND EXISTS (
+	SELECT 1 FROM durable_work w WHERE w.id = l.wake_id AND w.claim_state IN ('pending', 'processing'))))`;
+
+/** Called after a link settles with the wake whose held notifications it released. */
+export type ExternalTurnReleaseHook = (wakeId: string) => void;
+const releaseHooks = new WeakMap<Database, ExternalTurnReleaseHook>();
+
+/**
+ * Piece 13: `@bound/agent` registers how released notifications are routed again (to the
+ * thread's session host, or its loop host) for one database; null removes it. Without a
+ * hook the released rows stay here and the thread is woken locally.
+ */
+export function setExternalTurnReleaseHook(
+	db: Database,
+	hook: ExternalTurnReleaseHook | null,
+): void {
+	if (hook) releaseHooks.set(db, hook);
+	else releaseHooks.delete(db);
+}
+
+/** Pending notifications held for `wakeId` whose link no longer holds them. */
+export function listReleasedHeldNotifications(
+	db: Database,
+	wakeId: string,
+): Array<{ id: string; thread_id: string | null; payload: string; idempotency_key: string }> {
+	return db
+		.query<
+			{ id: string; thread_id: string | null; payload: string; idempotency_key: string },
+			[string]
+		>(
+			`SELECT id, json_extract(payload, '$.thread_id') AS thread_id, payload, idempotency_key FROM durable_work
+			 WHERE kind = 'dispatch_message' AND claim_state = 'pending'
+			   AND json_extract(payload, '$.after_external_turn') = ?1
+			   AND NOT EXISTS (SELECT 1 FROM external_wake_turns l WHERE l.wake_id = ?1 AND ${EXTERNAL_LINK_HOLDS})
+			 ORDER BY created_at, rowid`,
+		)
+		.all(wakeId);
+}
+
+/**
+ * Piece 13: after a link settles, hand the notifications it released to the registered
+ * hook, or wake each of their threads here, so they do not wait for an unrelated event.
+ * Run in a microtask, after the settling transaction: a rolled-back settle still holds and
+ * releases nothing, and a settle with no held rows emits nothing.
+ */
+function wakeThreadsReleasedBy(db: Database, wakeId: string): void {
+	queueMicrotask(() => {
+		try {
+			const hook = releaseHooks.get(db);
+			if (hook) {
+				hook(wakeId);
+				return;
+			}
+			const threads = new Set<string>();
+			for (const row of listReleasedHeldNotifications(db, wakeId))
+				if (row.thread_id) threads.add(row.thread_id);
+			for (const threadId of threads) emitThreadWake(threadId);
+		} catch (error) {
+			// A database closed after the settle has nothing to wake.
+			if (error instanceof Error && /closed/i.test(error.message)) return;
+			console.warn("[external-wake] releasing held notifications failed", { wakeId, error });
+		}
+	});
+}
+
+/**
+ * Piece 13: a wake whose inbox row ended without a turn (dead-lettered, or consumed after a
+ * failure) settles its `claimed` link `refused` in the caller's transaction, so the link's
+ * held notifications are released at once. Writes no answer. Other states are untouched.
+ */
+export function refuseClaimedExternalWakes(
+	db: Database,
+	wakeIds: readonly string[],
+	reason: string,
+	now = new Date().toISOString(),
+): void {
+	const outcome = JSON.stringify({
+		kind: "error",
+		body: {
+			error: `external wake refused: ${reason}`,
+			retriable: false,
+			code: "external_wake_refused",
+		},
+	});
+	for (const wakeId of wakeIds) settleExternalWakeTurn(db, wakeId, "refused", outcome, now);
 }
 
 /**
@@ -169,6 +275,21 @@ export function linkExternalWakeTurns(
 		if (!moved) return false;
 	}
 	return true;
+}
+
+/**
+ * Piece 13 (R-ET74): the wake of an external turn that holds this thread's notifications
+ * on this host now ({@link EXTERNAL_LINK_HOLDS}: its turn runs, or is about to start from a
+ * claimed wake), or null. One read on the links' thread index.
+ */
+export function findRunningExternalWakeForThread(db: Database, threadId: string): string | null {
+	return (
+		db
+			.query<{ wake_id: string }, [string]>(
+				`SELECT l.wake_id FROM external_wake_turns l WHERE l.thread_id = ? AND l.state IN ('claimed', 'open') AND ${EXTERNAL_LINK_HOLDS} LIMIT 1`,
+			)
+			.get(threadId)?.wake_id ?? null
+	);
 }
 
 /** Open links (turn started, outcome not fixed), optionally for one turn. */

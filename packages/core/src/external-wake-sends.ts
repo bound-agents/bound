@@ -497,10 +497,12 @@ export function findRunExternalWake(
 }
 
 /**
- * Step 9 (R-ET74): the route host of the thread's external message turn that may be
- * running there now: a frame for its wake may have left (`sending`), the route host
- * accepted it, or acceptance is uncertain. A `queued` wake has not left this host and a
- * settled one has ended, so neither names a running turn. With no message record this
+ * Step 9 (R-ET74, R-ET81): the route host of the thread's external message turn that may be
+ * running there now: the route host accepted its wake, or acceptance is uncertain. A
+ * `sending` wake may still be refused and redirected (R-ET81), so a notification routed
+ * to its route host could start a turn there beside the redirected one; it stays here and
+ * waits for this host's own run. A `queued` wake has not left this host and a settled one
+ * has ended, so neither names a running turn. With no message record this
  * is one read on the partial message-thread index. `null` when the database has no
  * `external_wake_sends` table, as {@link findLatestTurnHostForThread} does for `turns`.
  */
@@ -511,7 +513,7 @@ export function findRunningExternalMessageTurnHost(db: Database, threadId: strin
 				.query<{ route_site_id: string }, [string]>(
 					`SELECT route_site_id FROM external_wake_sends
 					 WHERE thread_id = ? AND turn_kind = 'message'
-					   AND state IN ('sending', 'accepted', 'uncertain') AND route_site_id IS NOT NULL
+					   AND state IN ('accepted', 'uncertain') AND route_site_id IS NOT NULL
 					 ORDER BY created_at DESC, rowid DESC LIMIT 1`,
 				)
 				.get(threadId)?.route_site_id ?? null

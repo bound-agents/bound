@@ -404,7 +404,7 @@ describe("routeNotificationWakeup to a running external turn's route host (R-ET7
 		db.close();
 	});
 
-	for (const state of ["sending", "accepted", "uncertain"]) {
+	for (const state of ["accepted", "uncertain"]) {
 		it(`relays to the route host of a ${state} message turn before the session rule`, () => {
 			sendRecord(state);
 			const result = routeNotificationWakeup(db, eventBus, localSite, threadId, payload);
@@ -414,7 +414,10 @@ describe("routeNotificationWakeup to a running external turn's route host (R-ET7
 		});
 	}
 
+	// R-ET81: a `sending` wake may still be refused and redirected, so its notification
+	// stays with this host's own run instead of starting a turn on the route host.
 	for (const state of [
+		"sending",
 		"queued",
 		"result_received",
 		"refused",

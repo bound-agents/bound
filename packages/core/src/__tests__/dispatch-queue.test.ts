@@ -1511,9 +1511,19 @@ describe("keepUnwrittenNotification (#960)", () => {
 		expect(reads(() => hasPendingClientToolCalls(db, threadId))).toEqual([pending, processing]);
 
 		enqueueToolResult(db, threadId, "c1");
-		expect(reads(() => hasPending(db, threadId))).toEqual([pending, pending, processing]);
+		// #1085: a held notification's link check probes its wake row by primary key only.
+		const wakeProbe = expect.stringMatching(
+			/^SEARCH w USING INDEX sqlite_autoindex_durable_work_1 \(id=\?\)$/,
+		);
+		expect(reads(() => hasPending(db, threadId))).toEqual([
+			pending,
+			wakeProbe,
+			pending,
+			processing,
+		]);
 		expect(reads(() => claimPending(db, threadId, "host-1"))).toEqual([
 			pending,
+			wakeProbe,
 			pending,
 			processing,
 		]);
@@ -1538,9 +1548,15 @@ describe("keepUnwrittenNotification (#960)", () => {
 			),
 		);
 		const reads = plan.filter((detail) => detail.includes("durable_work"));
+		// #1085: each select's held-notification check probes a wake row by primary key only.
+		const wakeProbe = expect.stringMatching(
+			/^SEARCH w USING INDEX sqlite_autoindex_durable_work_1 \(id=\?\)$/,
+		);
 		expect(reads).toEqual([
 			expect.stringContaining("USING INDEX idx_durable_work_claimable"),
+			wakeProbe,
 			expect.stringMatching(/USING INDEX sqlite_autoindex_durable_work_1 \(id=\?\)/),
+			wakeProbe,
 		]);
 	});
 });

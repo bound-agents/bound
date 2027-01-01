@@ -12,6 +12,7 @@ import {
 	findRunningTaskClaimForThread,
 	isHostReachable,
 	listClientSessionSiteIdsByThreadId,
+	listReleasedHeldNotifications,
 	listUndeliveredPeerDurableWorkByKind,
 	takeUndeliveredDurableWork,
 	withdrawExternalWake,
@@ -374,4 +375,83 @@ export function deliverNotificationWakeup(
 		enqueueNotification(db, wire.thread_id, wire.payload, wire.idempotency_key);
 	else return;
 	eventBus.emit("notify:enqueued", { thread_id: wire.thread_id });
+}
+
+/**
+ * Piece 13 (R-ET74, R-ET157): the notifications an external turn held on this host are
+ * released when its link settles. Each is routed again as a fresh notification would be:
+ * when the thread's session (rule 1) or loop host (rule 3) is a live remote host, the held
+ * row is consumed and its payload relayed there in one transaction, so it runs in exactly
+ * one place; otherwise it stays here as ordinary pending work and the thread is woken.
+ * The relay key is derived from the held row (`released:<row id>`), so a repeated release
+ * adds nothing here or on the receiver, which queues under that same key. It is its own
+ * prefix because the original `notify:<id>` key may already be taken by the relay row that
+ * first brought the notification. Returns how many were relayed.
+ */
+export function rerouteReleasedNotifications(
+	db: Database,
+	eventBus: TypedEventEmitter,
+	localSiteId: string,
+	wakeId: string,
+	topologyRole?: TopologyRole,
+): number {
+	const localThreads = new Set<string>();
+	let relayed = 0;
+	for (const row of listReleasedHeldNotifications(db, wakeId)) {
+		if (!row.thread_id) continue;
+		const threadId = row.thread_id;
+		const target = resolveWakeupHost(db, threadId, localSiteId);
+		let payload: Record<string, unknown> | null = null;
+		try {
+			const parsed = JSON.parse(row.payload) as { event_payload?: string | null };
+			payload = parsed.event_payload
+				? (JSON.parse(parsed.event_payload) as Record<string, unknown>)
+				: null;
+		} catch {
+			payload = null;
+		}
+		if (!target || !payload) {
+			localThreads.add(threadId);
+			continue;
+		}
+		const idempotencyKey = `released:${row.id}`;
+		const wire: NotifyWakeupPayload = {
+			thread_id: threadId,
+			payload,
+			idempotency_key: row.idempotency_key,
+		};
+		let routed: { id: string; inserted: boolean } | null = null;
+		try {
+			routed = withTx(db, () => {
+				const taken = db.run(
+					`UPDATE durable_work SET claim_state = 'consumed', consumed_at = ?, claim_token = NULL, claimed_at = NULL
+					 WHERE id = ? AND claim_state = 'pending'`,
+					[new Date().toISOString(), row.id],
+				).changes;
+				if (taken !== 1) return null;
+				const result = routeRelayRequest(db, {
+					targetSiteId: target.site_id,
+					sourceSiteId: localSiteId,
+					kind: "notify_wakeup",
+					payload: JSON.stringify(wire),
+					timeoutMs: RPC_REQUEST_TTL_MS,
+					idempotencyKey,
+					topologyRole,
+				});
+				// Rolls the consume back: the row stays here and runs locally.
+				if (result.path === "error") throw new Error(result.reason);
+				return result;
+			});
+		} catch {
+			localThreads.add(threadId);
+			continue;
+		}
+		if (!routed) continue;
+		relayed++;
+		// An insert inside a transaction does not announce itself.
+		if (routed.inserted)
+			emitDurableWorkWritten([{ id: routed.id, target_site_id: target.site_id }]);
+	}
+	for (const threadId of localThreads) eventBus.emit("notify:enqueued", { thread_id: threadId });
+	return relayed;
 }

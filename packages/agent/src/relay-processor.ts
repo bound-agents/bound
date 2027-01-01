@@ -56,8 +56,10 @@ import {
 	readExternalWakeTurn,
 	reclaimExternalWakeStoppedByOtherHost,
 	recordRelayCycle,
+	refuseClaimedExternalWakes,
 	releaseDurableWorkClaim,
 	reopenIntakeAwaitingSync,
+	setExternalTurnReleaseHook,
 	startThreadRun,
 	stopExternalWake,
 	stubExternalWakeText,
@@ -286,7 +288,7 @@ import { clientToolTargetRef } from "./satellite-routing.js";
 import { SatelliteTransferStore } from "./satellite-transfer.js";
 import { hostOperatorUserId } from "./task-ownership.js";
 import type { AgentLoopConfig } from "./types.js";
-import { deliverNotificationWakeup } from "./wakeup-routing.js";
+import { deliverNotificationWakeup, rerouteReleasedNotifications } from "./wakeup-routing.js";
 import { reconcileStaleWebhookIntake } from "./webhook-intake-reconciler.js";
 
 const DEFAULT_POLL_INTERVAL_MS = 500;
@@ -862,6 +864,17 @@ export class RelayProcessor {
 	): { stop: () => void } {
 		this.recoverInterruptedInference();
 		this.consumeExternalWakeAnswersSafely();
+		// Piece 13: notifications released by an external turn's end are routed again, so a
+		// thread with a session elsewhere runs them there and not beside it here.
+		setExternalTurnReleaseHook(this.db, (wakeId) =>
+			rerouteReleasedNotifications(
+				this.db,
+				this.eventBus,
+				this.siteId,
+				wakeId,
+				this.appCtx ? resolveTopologyRole(this.appCtx.optionalConfig) : undefined,
+			),
+		);
 		const sub = new Subscription();
 		// Step 6 (R-ET82): message turns whose route host is gone, or whose outcome is
 		// uncertain, are settled interrupted; one pass at start, then on the election's cadence.
@@ -1030,6 +1043,7 @@ export class RelayProcessor {
 		return {
 			stop: () => {
 				sub.unsubscribe();
+				setExternalTurnReleaseHook(this.db, null);
 				this.stopped = true;
 				// Abort any in-flight inference stream so its heartbeat timer and
 				// flush loop unwind through their `finally` (clearInterval +
@@ -1475,6 +1489,18 @@ export class RelayProcessor {
 				// PayloadParseError: handler already wrote error response and marked
 				// processed — just record metrics and return.
 				if (executionError instanceof PayloadParseError) {
+					// Piece 13: a wake handled without a turn settles its claimed link, so the
+					// notifications held for it are released now (a settled link is untouched).
+					if (entry.kind === "notify_wakeup") {
+						try {
+							refuseClaimedExternalWakes(this.db, [entry.id], "handled without a turn");
+						} catch (refuseError) {
+							this.logger.error("Failed to settle a claimed external wake refused", {
+								wakeId: entry.id,
+								error: String(refuseError),
+							});
+						}
+					}
 					receiveSpan.setStatus({ code: SpanStatusCode.ERROR });
 					return;
 				}
@@ -2433,6 +2459,9 @@ export class RelayProcessor {
 			throw new PayloadParseError();
 		}
 		const payload = payloadResult.value;
+		// Piece 13 (R-ET74): while an external turn holds this thread here, the notification is
+		// queued held for it by enqueueNotification (inside deliverNotificationWakeup) and
+		// starts no native turn beside it; once the turn ends it is ordinary work (R-ET157).
 		this.logger.info("[relay] Notify wakeup received", {
 			threadId: payload.thread_id,
 			sourceSiteId: entry.source_site_id,

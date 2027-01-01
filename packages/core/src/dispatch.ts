@@ -22,8 +22,10 @@ import {
 } from "./durable-work";
 import { readExternalWakeSend, settleErasedExternalWake } from "./external-wake-sends";
 import {
+	EXTERNAL_LINK_HOLDS,
 	EXTERNAL_WAKE_ERASED_REASON,
 	EXTERNAL_WAKE_STALE_REASON,
+	findRunningExternalWakeForThread,
 	parseExternalWakeOutcome,
 	readExternalWakeTurn,
 	refuseErasedExternalWake,
@@ -166,7 +168,17 @@ const CLIENT_CALL_SCOPE = `${DISPATCH_SCOPE} AND json_extract(payload, '$.event_
 const EXECUTOR_SCOPE = `${DISPATCH_SCOPE} AND json_extract(payload, '$.event_type') IS NOT '${CLIENT_TOOL_CALL}'`;
 const IN_FLIGHT = "claim_state IN ('pending', 'processing')";
 /** Leaves out notifications a cancel has told to wait for the thread's next turn (#993). */
-const WAKES_THREAD = "json_extract(payload, '$.after_cancel') IS NULL";
+const NOT_AFTER_CANCEL = "json_extract(payload, '$.after_cancel') IS NULL";
+/**
+ * SQL condition: the row is not held for an external turn that still runs here (#1085,
+ * R-ET74). A held row names the wake of that turn; once its link is settled (the turn
+ * ended, was interrupted or recovered), the row is ordinary pending work and starts a new
+ * turn (R-ET157, R-ET158). A row without the field costs one null check.
+ */
+const NOT_HELD_FOR_EXTERNAL_TURN = `(json_extract(payload, '$.after_external_turn') IS NULL
+	OR NOT EXISTS (SELECT 1 FROM external_wake_turns l
+		WHERE l.wake_id = json_extract(durable_work.payload, '$.after_external_turn') AND ${EXTERNAL_LINK_HOLDS}))`;
+const WAKES_THREAD = `${NOT_AFTER_CANCEL} AND ${NOT_HELD_FOR_EXTERNAL_TURN}`;
 
 function toolResultIdempotencyKey(threadId: string, callId: string, entryId?: string): string {
 	return entryId === undefined ? `tool-result:${threadId}:${callId}` : `tool-result-of:${entryId}`;
@@ -262,7 +274,11 @@ export function hasDispatchForMessage(db: Database, messageId: string): boolean 
 	);
 }
 
-/** Enqueue a notification for dispatch. */
+/**
+ * Enqueue a notification for dispatch. While an external turn holds the thread on this
+ * host (piece 13, R-ET74) it is queued held for that turn instead, so no native turn
+ * starts beside it; one indexed read on the holding links otherwise.
+ */
 export function enqueueNotification(
 	db: Database,
 	threadId: string,
@@ -270,15 +286,63 @@ export function enqueueNotification(
 	idempotencyKey?: string,
 ): string {
 	const entryId = idempotencyKey ?? randomUUID();
-	enqueueDurableDispatch(
+	const key = idempotencyKey ?? `notify:${entryId}`;
+	const heldFor = findRunningExternalWakeForThread(db, threadId);
+	if (heldFor) {
+		insertHeldNotification(db, threadId, entryId, payload, heldFor, key);
+		return entryId;
+	}
+	enqueueDurableDispatch(db, threadId, entryId, "notification", JSON.stringify(payload), key);
+	return entryId;
+}
+
+/**
+ * Piece 13 (R-ET74): queue a notification that arrived on the route host while the
+ * thread's external turn `wakeId` runs here. It is stored durably but starts no turn and
+ * is claimed by none while that turn runs, so no native turn starts beside it. When the
+ * turn ends it is ordinary pending work (R-ET157). Same key as {@link enqueueNotification},
+ * so a resend adds nothing. The harness slice takes it as a further prompt (R-ET155) by
+ * acknowledging the row in the same transaction that hands it to the harness.
+ */
+export function holdNotificationForExternalTurn(
+	db: Database,
+	threadId: string,
+	payload: Record<string, unknown>,
+	wakeId: string,
+	idempotencyKey?: string,
+): boolean {
+	const entryId = idempotencyKey ?? randomUUID();
+	return insertHeldNotification(
 		db,
 		threadId,
 		entryId,
-		"notification",
-		JSON.stringify(payload),
+		payload,
+		wakeId,
 		idempotencyKey ?? `notify:${entryId}`,
 	);
-	return entryId;
+}
+
+function insertHeldNotification(
+	db: Database,
+	threadId: string,
+	entryId: string,
+	payload: Record<string, unknown>,
+	wakeId: string,
+	idempotencyKey: string,
+): boolean {
+	return insertDurableWork(db, {
+		id: randomUUID(),
+		target_site_id: LOCAL_WORK_TARGET,
+		kind: "dispatch_message",
+		payload: JSON.stringify({
+			message_id: entryId,
+			thread_id: threadId,
+			event_type: "notification",
+			event_payload: JSON.stringify(payload),
+			after_external_turn: wakeId,
+		}),
+		idempotency_key: idempotencyKey,
+	});
 }
 
 /**
@@ -1380,7 +1444,7 @@ function claimPendingWhere(
 			db
 				.query(
 					`SELECT id, payload, created_at, rowid AS position FROM durable_work
-					 WHERE ${scope} AND ${condition} AND json_extract(payload, '$.thread_id') = ?
+					 WHERE ${scope} AND ${condition} AND ${NOT_HELD_FOR_EXTERNAL_TURN} AND json_extract(payload, '$.thread_id') = ?
 					   AND ${claimableNow(db, threadId)}
 					 ORDER BY created_at, rowid`,
 				)
@@ -1855,10 +1919,12 @@ export function cancelQueuedWork(
 			     OR json_extract(json_extract(payload, '$.event_payload'), '$.type') IS 'cache_warm_poke')${older}`,
 			[now, threadId, ...olderParams],
 		);
+		// A notification held for an external turn is in flight too: it waits for the thread's
+		// next turn after the cancel like any other (#993).
 		db.run(
 			`UPDATE durable_work SET payload = json_set(payload, '$.after_cancel', json('true'))
 			 WHERE ${EXECUTOR_SCOPE} AND ${IN_FLIGHT} AND ${onThread}
-			   AND ${eventType} = 'notification' AND ${WAKES_THREAD}${older}`,
+			   AND ${eventType} = 'notification' AND ${NOT_AFTER_CANCEL}${older}`,
 			[threadId, ...olderParams],
 		);
 		const pending =

@@ -667,6 +667,86 @@ describe("RelayProcessor - handleNotifyWakeup", () => {
 		expect(true).toBe(true);
 	});
 
+	// Piece 13: a claimed wake handled without a turn (PayloadParseError) settles its link
+	// `refused`, so the notification held for it becomes ordinary work.
+	it("settles a claimed link refused on PayloadParseError and releases its held notification", async () => {
+		insertThread(db, "thread-c");
+		const id = randomUUID();
+		db.run(
+			"INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, claimed_at) VALUES (?, 'thread-c', ?, 'claimed', 'x')",
+			[id, SITE],
+		);
+		insertDurableRequest(db, { id, kind: "notify_wakeup", payload: "{not valid" });
+		const core = require("@bound/core");
+		core.claimLocalDurableWork(db, SITE, "notify_wakeup");
+		expect(
+			core.holdNotificationForExternalTurn(db, "thread-c", { note: "n" }, id, "notify:c1"),
+		).toBe(true);
+		core.resetProcessingDurableWork(db, SITE);
+		expect(hasPending(db, "thread-c")).toBe(false);
+		const processor = new RelayProcessor(
+			db,
+			SITE,
+			new Map<string, MCPClient>(),
+			makeRouter(),
+			createMockLogger(),
+			createMockEventBus(),
+		);
+		const handle = processor.start(10);
+		await waitFor(() => {
+			const row = db.query("SELECT claim_state FROM durable_work WHERE id = ?").get(id) as {
+				claim_state: string;
+			} | null;
+			return row?.claim_state === "consumed" || row?.claim_state === "dead_letter";
+		});
+		handle.stop();
+		const link = db.query("SELECT state FROM external_wake_turns WHERE wake_id = ?").get(id) as {
+			state: string;
+		} | null;
+		expect(link?.state).toBe("refused");
+		expect(hasPending(db, "thread-c")).toBe(true);
+	});
+
+	// Piece 13 (R-ET74): a notification for a thread whose external turn runs here is held
+	// durably and starts no native turn beside it.
+	it("holds a notification for a thread with an open external turn link", async () => {
+		insertThread(db, "thread-h");
+		db.run(
+			"INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, turn_id, claimed_at) VALUES ('w-h', 'thread-h', 'start', 'open', 't-h', 'x')",
+		);
+		const processor = new RelayProcessor(
+			db,
+			SITE,
+			new Map<string, MCPClient>(),
+			makeRouter(),
+			createMockLogger(),
+			createMockEventBus(),
+		);
+		const id = randomUUID();
+		insertDurableRequest(db, {
+			id,
+			kind: "notify_wakeup",
+			payload: JSON.stringify({ thread_id: "thread-h", payload: { note: "held" } }),
+		});
+		const handle = processor.start(10);
+		await waitFor(() => {
+			const row = db.query("SELECT claim_state FROM durable_work WHERE id = ?").get(id) as {
+				claim_state: string;
+			} | null;
+			return row?.claim_state === "consumed";
+		});
+		handle.stop();
+		const held = db
+			.query(
+				"SELECT json_extract(payload, '$.after_external_turn') AS w FROM durable_work WHERE kind = 'dispatch_message'",
+			)
+			.all() as Array<{ w: string | null }>;
+		expect(held).toEqual([{ w: "w-h" }]);
+		expect(hasPending(db, "thread-h")).toBe(false);
+		db.run("UPDATE external_wake_turns SET state = 'finished' WHERE wake_id = 'w-h'");
+		expect(hasPending(db, "thread-h")).toBe(true);
+	});
+
 	// Antigravity piece 13 (R-ET76): an external wake is refused and reported to its
 	// sender as not accepted; it never queues work or starts a native turn.
 	const externalWake = (): Record<string, unknown> => ({

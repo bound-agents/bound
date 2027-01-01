@@ -2,7 +2,7 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { PASSIVE_INTAKE_KINDS, RPC_REQUEST_TTL_MS, type TypedEventEmitter } from "@bound/shared";
 import { trace } from "@opentelemetry/api";
-import { recordExternalWakeClaim } from "./external-wake-turns";
+import { recordExternalWakeClaim, refuseClaimedExternalWakes } from "./external-wake-turns";
 import { withCoreSpan } from "./telemetry";
 
 let durableWorkEventBus: TypedEventEmitter | null = null;
@@ -190,6 +190,15 @@ export function emitDurableWorkWritten(
 			target_site_id: row.target_site_id,
 		});
 	}
+}
+
+/**
+ * Post-commit `notify:enqueued` for a thread whose queued work became claimable without a
+ * new insert (piece 13: notifications released when an external turn's link settles). Uses
+ * the same process event bus as `durable_work:written`; a no-op before it is set.
+ */
+export function emitThreadWake(threadId: string): void {
+	durableWorkEventBus?.emit("notify:enqueued", { thread_id: threadId });
 }
 
 /**
@@ -941,7 +950,12 @@ function deadLetterDurableWorkRowsProven(
 					: [lastError, now, retention, ...params]),
 			);
 		const wakes = rows.filter((row) => row.kind === "notify_wakeup").map((row) => row.id);
-		if (wakes.length > 0) settleDeadLetteredExternalWakes(db, wakes, now, unsentToken);
+		if (wakes.length > 0) {
+			settleDeadLetteredExternalWakes(db, wakes, now, unsentToken);
+			// Piece 13: a route host's claimed link for a wake that ended here without a turn
+			// releases the notifications held for it (the starting host's record is above).
+			refuseClaimedExternalWakes(db, wakes, "dead-lettered before its turn", now);
+		}
 		return rows.length;
 	})();
 }
