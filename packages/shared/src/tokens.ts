@@ -202,19 +202,37 @@ function pairRank(
 	b: number,
 	ranks: Map<string, number>,
 ): number {
-	const key = a * PAIR_KEY_STRIDE + b;
-	const cached = pairRankCache.get(key);
-	if (cached !== undefined) return cached;
+	// Open-addressed table keyed on (a, b): a Map<number, number> keyed on
+	// `a * 2^17 + b` boxes keys above 2^31 as doubles, and that hashing was the
+	// merge loop's largest remaining cost at the production shape (#677).
+	let slot = (Math.imul(a, 0x9e3779b1) ^ Math.imul(b, 0x85ebca77)) & PAIR_SLOT_MASK;
+	for (;;) {
+		const ka = pairKeyA[slot] as number;
+		if (ka === -1) break;
+		if (ka === a && pairKeyB[slot] === b) return pairRankAt[slot] as number;
+		slot = (slot + 1) & PAIR_SLOT_MASK;
+	}
 	const r = ranks.get(piece.slice(start, end)) ?? Number.POSITIVE_INFINITY;
-	if (pairRankCache.size >= PAIR_CACHE_MAX) pairRankCache.clear();
-	pairRankCache.set(key, r);
+	if (pairCount >= PAIR_CACHE_MAX) {
+		pairKeyA.fill(-1);
+		pairCount = 0;
+		return r;
+	}
+	pairKeyA[slot] = a;
+	pairKeyB[slot] = b;
+	pairRankAt[slot] = r;
+	pairCount++;
 	return r;
 }
 
-/** Exceeds every cl100k token id, so `a * stride + b` is unique per pair. */
-const PAIR_KEY_STRIDE = 1 << 17;
-const PAIR_CACHE_MAX = 1_000_000;
-const pairRankCache = new Map<number, number>();
+/** Pair-rank table slots; kept at most half full so probes stay short. */
+const PAIR_SLOTS = 1 << 21;
+const PAIR_SLOT_MASK = PAIR_SLOTS - 1;
+const PAIR_CACHE_MAX = PAIR_SLOTS >> 1;
+const pairKeyA = new Int32Array(PAIR_SLOTS).fill(-1);
+const pairKeyB = new Int32Array(PAIR_SLOTS);
+const pairRankAt = new Float64Array(PAIR_SLOTS);
+let pairCount = 0;
 let byteIds: Int32Array | null = null;
 
 /** Token id of each single byte; cl100k has a token for all 256. */
@@ -306,13 +324,123 @@ function smallBytePairCount(piece: string, ranks: Map<string, number>): number {
 const PIECE_CACHE_MAX = 200_000;
 const pieceCache = new Map<string, number>();
 
+const NON_ASCII = /[\u0080-\uffff]/;
+const C_LETTER = 1;
+const C_DIGIT = 2;
+const C_NEWLINE = 3;
+const C_SPACE = 4;
+const C_OTHER = 5;
+/** cl100k regex class of each ASCII char: `\p{L}`, `\p{N}`, `[\r\n]`, other `\s`, the rest. */
+const asciiClass = (() => {
+	const cls = new Uint8Array(128).fill(C_OTHER);
+	for (let c = 0x41; c <= 0x5a; c++) cls[c] = C_LETTER;
+	for (let c = 0x61; c <= 0x7a; c++) cls[c] = C_LETTER;
+	for (let c = 0x30; c <= 0x39; c++) cls[c] = C_DIGIT;
+	cls[0x0a] = C_NEWLINE;
+	cls[0x0d] = C_NEWLINE;
+	for (const c of [0x09, 0x0b, 0x0c, 0x20]) cls[c] = C_SPACE;
+	return cls;
+})();
+
+/** Length of the cl100k contraction (`'s`, `'re`, ...) at `i`, or 0. */
+function contractionLength(text: string, i: number): number {
+	const a = text.charCodeAt(i + 1) | 0x20;
+	if (a === 0x73 || a === 0x74 || a === 0x6d || a === 0x64) return 2; // s t m d
+	const b = text.charCodeAt(i + 2) | 0x20;
+	if ((a === 0x72 || a === 0x76) && b === 0x65) return 3; // re ve
+	if (a === 0x6c && b === 0x6c) return 3; // ll
+	return 0;
+}
+
+/**
+ * cl100k pre-tokenization of pure-ASCII text, piece for piece what
+ * `text.match(cl100k_base.pat_str)` returns, without the regex engine (#677).
+ * The pattern's alternatives, tried in order at each position:
+ *
+ *   1. `'s|'t|'re|'ve|'m|'ll|'d` (any letter case)
+ *   2. `[^\r\n\p{L}\p{N}]?\p{L}+`  one optional non-newline, non-alnum prefix
+ *   3. `\p{N}{1,3}`
+ *   4. ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+ *   5. `\s*[\r\n]+`  a whitespace run up to and including its last newline
+ *   6. `\s+(?!\S)`  a whitespace run minus the char before the next non-space
+ *   7. `\s+`
+ *
+ * Callers must pass ASCII only; the property test pins equivalence to the regex.
+ */
+function asciiPieces(text: string): string[] {
+	const n = text.length;
+	const cls = asciiClass;
+	const out: string[] = [];
+	let i = 0;
+	while (i < n) {
+		const c = text.charCodeAt(i);
+		const k = cls[c] as number;
+		let j: number;
+		if (c === 0x27 && i + 1 < n) {
+			const len = contractionLength(text, i);
+			if (len > 0) {
+				out.push(text.slice(i, i + len));
+				i += len;
+				continue;
+			}
+		}
+		if (k === C_LETTER) {
+			j = i + 1;
+			while (j < n && cls[text.charCodeAt(j)] === C_LETTER) j++;
+		} else if (
+			k !== C_NEWLINE &&
+			k !== C_DIGIT &&
+			i + 1 < n &&
+			cls[text.charCodeAt(i + 1)] === C_LETTER
+		) {
+			j = i + 2;
+			while (j < n && cls[text.charCodeAt(j)] === C_LETTER) j++;
+		} else if (k === C_DIGIT) {
+			j = i + 1;
+			const max = Math.min(n, i + 3);
+			while (j < max && cls[text.charCodeAt(j)] === C_DIGIT) j++;
+		} else if (
+			k === C_OTHER ||
+			(c === 0x20 && i + 1 < n && cls[text.charCodeAt(i + 1)] === C_OTHER)
+		) {
+			j = k === C_OTHER ? i + 1 : i + 2;
+			while (j < n && cls[text.charCodeAt(j)] === C_OTHER) j++;
+			while (j < n && cls[text.charCodeAt(j)] === C_NEWLINE) j++;
+		} else {
+			// Whitespace run [i, end).
+			let end = i;
+			let lastNewline = -1;
+			for (; end < n; end++) {
+				const e = cls[text.charCodeAt(end)];
+				if (e === C_NEWLINE) lastNewline = end;
+				else if (e !== C_SPACE) break;
+			}
+			if (lastNewline >= 0) j = lastNewline + 1;
+			else if (end === n || end - i === 1) j = end;
+			else j = end - 1;
+		}
+		out.push(text.slice(i, j));
+		i = j;
+	}
+	return out;
+}
+
+function getPieceRegex(): RegExp {
+	if (!pieceRegex) pieceRegex = new RegExp(cl100k_base.pat_str, "ug");
+	return pieceRegex;
+}
+
+function regexPieces(text: string): string[] {
+	return text.match(getPieceRegex()) ?? [];
+}
+
 function fastEncodeLength(text: string): number {
 	const ranks = getByteRanks();
-	if (!pieceRegex) pieceRegex = new RegExp(cl100k_base.pat_str, "ug");
-	// `match` with the global flag returns every piece in one native call; it is
-	// markedly cheaper than an `exec` loop over megabytes of history (#677).
-	const pieces = text.match(pieceRegex);
-	if (pieces === null) return 0;
+	// ASCII text (most history: code, JSON, English) skips the regex engine.
+	// Otherwise `match` with the global flag returns every piece in one native
+	// call; it is markedly cheaper than an `exec` loop (#677).
+	const allAscii = !NON_ASCII.test(text);
+	const pieces = allAscii ? asciiPieces(text) : regexPieces(text);
 	let total = 0;
 	for (let i = 0; i < pieces.length; i++) {
 		const piece = pieces[i] as string;
@@ -320,7 +448,7 @@ function fastEncodeLength(text: string): number {
 		// Most pieces are ASCII and a token on their own: one rank lookup settles
 		// them without touching the piece cache (#677). The ASCII check matters:
 		// rank keys are byte strings, so a U+0080-U+00FF char would alias a byte.
-		const ascii = isAscii(piece);
+		const ascii = allAscii || isAscii(piece);
 		if (ascii && ranks.has(piece)) {
 			total++;
 			continue;
@@ -577,6 +705,10 @@ export function __tokenCacheStats(): {
 	referenceCount(text: string): number;
 	/** The production (fast) counter, bypassing every memo cache except per-piece. */
 	fastCount(text: string): number;
+	/** The hand-written ASCII pre-tokenizer; ASCII input only. */
+	asciiPieces(text: string): string[];
+	/** The cl100k pre-tokenization regex's pieces. */
+	regexPieces(text: string): string[];
 	/**
 	 * Route every count through js-tiktoken (`true`) or the fast counter
 	 * (`false`), clearing all memo caches so no count leaks across modes.
@@ -600,6 +732,8 @@ export function __tokenCacheStats(): {
 		},
 		referenceCount: referenceEncodeLength,
 		fastCount: fastEncodeLength,
+		asciiPieces,
+		regexPieces,
 		useReferenceTokenizer: (on: boolean) => {
 			encodeLength = on ? referenceEncodeLength : fastEncodeLength;
 			tokenCache.clear();

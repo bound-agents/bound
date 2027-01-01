@@ -59,6 +59,64 @@ describe("fast cl100k counter equals js-tiktoken", () => {
 		);
 	});
 
+	it("ASCII pre-tokenizer yields the cl100k regex's pieces", () => {
+		const tricky = fc.constantFrom(
+			"'",
+			"'s",
+			"'S",
+			"'t",
+			"'re",
+			"'rE",
+			"'VE",
+			"'m",
+			"'ll",
+			"'Ll",
+			"'d",
+			"'x",
+			" ",
+			"  ",
+			"\t",
+			"\v",
+			"\f",
+			"\n",
+			"\r",
+			"\r\n",
+			" \n ",
+			"\n\n",
+			"   \t",
+			"a",
+			"Ab",
+			"xyz",
+			"1",
+			"12",
+			"1234567",
+			"!",
+			"!!",
+			"...",
+			"()",
+			'{"',
+			"-_",
+			"\u0000",
+			"\u001f",
+			"\u007f",
+		);
+		const anyAscii = fc.integer({ min: 0, max: 0x7f }).map((c) => String.fromCharCode(c));
+		const text = fc.oneof(
+			fc.array(tricky, { maxLength: 60 }).map((parts) => parts.join("")),
+			fc.string({ unit: anyAscii, maxLength: 300 }),
+			fc.string({ unit: fc.oneof(tricky, anyAscii), maxLength: 120 }),
+		);
+		fc.assert(
+			fc.property(text, (t) => {
+				expect(stats.asciiPieces(t)).toEqual(stats.regexPieces(t));
+			}),
+			{ numRuns: 3000 },
+		);
+		for (const t of FIXED_CASES.filter((s) => !/[\u0080-\uffff]/.test(s))) {
+			expect(stats.asciiPieces(t)).toEqual(stats.regexPieces(t));
+		}
+	});
+
 	it("matches on long identifier/number/path prose", () => {
 		const word = fc.oneof(
 			fc.stringMatching(/^[a-z]{2,12}$/),
