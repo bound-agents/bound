@@ -344,6 +344,12 @@ export function classifyEmptyTurn(
 /** A precommitted `think` call: no dispatch happens, the round answers it inline. */
 const THINK_PRECOMMIT = Symbol("think-precommit");
 type TimedPrecommit = { dispatch: ToolDispatchResult; durationMs: number };
+/** S5f: a resumed redirect carried into the first resolution's external branch. */
+type BranchStart = {
+	redirected: boolean;
+	redirectedFrom: string | null;
+	excludedSite: string | null;
+};
 
 /**
  * Read-only boundless client tools (#622). Their precommit start only builds
@@ -933,12 +939,59 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// when the caller's hook admits one. Consumed here, so a changed hint, an inline
 		// substitute or a failover walk never carries it.
 		const hook = this.config.externalTurn;
-		const wholeTurn =
-			this.externalTurnPending && this.config.noTools !== true && hook?.admits() === true;
+		const mayAsk = this.externalTurnPending && this.config.noTools !== true;
+		// S5f: a restarted task or aux run first resumes the record it left, whatever its
+		// first resolution would pick. No hook, no seam or no record: exactly as before.
+		let carried: BranchStart | undefined;
+		if (mayAsk && hook?.resume !== undefined) {
+			let resumed: Awaited<ReturnType<NonNullable<ExternalTurnHook["resume"]>>>;
+			try {
+				resumed = await hook.resume();
+			} catch (error) {
+				// As a throw from run: a wake may be live, so no native turn and no rerun.
+				this.ctx.logger.error("[agent-loop] external turn resume threw; run ended", {
+					threadId: this.config.threadId,
+					errorName: error instanceof Error ? error.name : typeof error,
+				});
+				this.externalTurnPending = false;
+				this.externalTurnEnded = true;
+				const end = {
+					outcome: "aborted" as const,
+					error: "External turn could not be run; it may have run on the route host",
+					abortReason: "external turn threw",
+					mayHaveRun: true as const,
+				};
+				return { kind: "error", error: end.error, endRun: end };
+			}
+			if (resumed !== null) {
+				const { routeSiteId: resumedSite, ...outcome } = resumed;
+				if (outcome.kind === "redirect") {
+					this.externalTurnOutcome = outcome;
+					if (outcome.routeId !== null) this.failedRouteIds.add(outcome.routeId);
+					carried = {
+						redirected: true,
+						redirectedFrom: outcome.take,
+						excludedSite: outcome.routeId === null ? (resumedSite ?? null) : null,
+					};
+				} else if (outcome.kind !== "stale") {
+					this.externalTurnOutcome = outcome;
+					this.externalTurnPending = false;
+					this.externalTurnEnded = true;
+					const end = externalTurnLoopEnd(outcome);
+					return {
+						kind: "error",
+						error: end.error ?? `external turn ${outcome.kind}`,
+						endRun: end,
+					};
+				}
+				// A resumed stale goes on as a fresh run: the next attempt rebuilds it once.
+			}
+		}
+		const wholeTurn = mayAsk && hook?.admits() === true;
 		this.externalTurnPending = false;
 		let waitAborted = await this.resolveAndWait(hintedModel, pin, wholeTurn, waitBudgetMs);
 		if (wholeTurn && hook !== undefined && !waitAborted) {
-			const branch = await this.branchExternalTurn(hook, hintedModel, pin, waitBudgetMs);
+			const branch = await this.branchExternalTurn(hook, hintedModel, pin, waitBudgetMs, carried);
 			if (branch.ended) {
 				this.externalTurnEnded = true;
 				return branch.ended;
@@ -1187,13 +1240,14 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		hintedModel: ReturnType<typeof parseModelHint>["logicalModel"],
 		pin: ReturnType<typeof parseModelHint>["pin"],
 		waitBudgetMs: number,
+		start?: BranchStart,
 	): Promise<{
 		ended?: LoopModelResolution & { kind: "error"; error: string };
 		waitAborted: boolean;
 	}> {
-		let redirected = false;
-		let redirectedFrom: string | null | undefined;
-		let excludedSite: string | null = null;
+		let redirected = start?.redirected ?? false;
+		let redirectedFrom: string | null | undefined = start?.redirectedFrom;
+		let excludedSite: string | null = start?.excludedSite ?? null;
 		for (;;) {
 			const res = this.lastModelResolution;
 			if (res === null) return { waitAborted: false };

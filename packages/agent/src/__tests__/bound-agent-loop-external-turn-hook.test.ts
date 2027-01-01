@@ -636,4 +636,119 @@ describe("external turn hook after the first resolution (S5d)", () => {
 		expect(calls[0]?.routeSiteId).toBe("site-remote");
 		expect(ext.calls + native.calls).toBe(0);
 	});
+
+	describe("resume before the first resolution (S5f)", () => {
+		const settled: ExternalTurnRunResult = {
+			kind: "result",
+			wakeId: "w0",
+			turnId: "t0",
+			status: "ok",
+			message: null as never,
+			take: "w0",
+		};
+
+		it("a resumed record ends the run before any resolution, even when nothing is admitted", async () => {
+			const { hook, calls } = fakeHook([], { admits: () => false });
+			let resumes = 0;
+			hook.resume = async () => {
+				resumes++;
+				return settled;
+			};
+			const loop = makeLoop(hook);
+			const raw = loop as unknown as { resolveAndWait: (...a: unknown[]) => Promise<boolean> };
+			let resolutions = 0;
+			const orig = raw.resolveAndWait.bind(loop);
+			raw.resolveAndWait = (...a: unknown[]) => {
+				resolutions++;
+				return orig(...a);
+			};
+			const result = await loop.run();
+			expect(result.outcome).toBe("completed");
+			expect(resumes).toBe(1);
+			expect(resolutions).toBe(0);
+			expect(calls).toHaveLength(0);
+			expect(ext.calls + native.calls).toBe(0);
+			expect(result.externalTurn).toEqual({ kind: "result", take: "w0" });
+		});
+
+		it("a resumed end that may have run carries mayHaveRun", async () => {
+			const { hook } = fakeHook([]);
+			hook.resume = async () => ({ kind: "interrupted", wakeId: "w0", take: "w0" });
+			const result = await makeLoop(hook).run();
+			expect(result.mayHaveRun).toBe(true);
+			expect(result.externalTurn).toEqual({ kind: "interrupted", take: "w0" });
+			expect(ext.calls + native.calls).toBe(0);
+		});
+
+		it("a resume that throws ends the run as a hook throw does: mayHaveRun, no native turn", async () => {
+			const { hook, calls } = fakeHook([]);
+			hook.resume = async () => {
+				throw new Error("secret turn text");
+			};
+			const result = await makeLoop(hook).run();
+			expect(result.mayHaveRun).toBe(true);
+			expect(calls).toHaveLength(0);
+			expect(ext.calls + native.calls).toBe(0);
+		});
+
+		it("no record: the run resolves exactly as without resume", async () => {
+			const { hook, calls } = fakeHook([], { admits: () => false });
+			let resumes = 0;
+			hook.resume = async () => {
+				resumes++;
+				return null;
+			};
+			const loop = makeLoop(hook);
+			const result = await loop.run();
+			expect(result.outcome).toBe("completed");
+			expect(resumes).toBe(1);
+			expect(calls).toHaveLength(0);
+			expect(native.calls + ext.calls).toBe(1);
+			expect(loop.externalTurnOutcome).toBeNull();
+		});
+
+		it("a resumed stale continues to an ordinary whole-turn resolution", async () => {
+			const { hook, calls } = fakeHook([{ ...settled, wakeId: "w1", take: "w1" }]);
+			hook.resume = async () => ({ kind: "stale", wakeId: "w0", take: "w0" });
+			const result = await makeLoop(hook).run();
+			expect(result.outcome).toBe("completed");
+			expect(calls).toHaveLength(1);
+			expect(calls[0]?.redirected).toBe(false);
+			expect(result.externalTurn).toEqual({ kind: "result", take: "w1" });
+		});
+
+		it("a resumed redirect continues redirected, excluding the refused route", async () => {
+			const { hook, calls } = fakeHook([]);
+			hook.resume = async () => ({
+				kind: "redirect",
+				wakeId: "w0",
+				routeId: EXT_ROUTE,
+				reason: "refused",
+				take: "w0",
+			});
+			const loop = makeLoop(hook);
+			const result = await loop.run();
+			expect(result.outcome).toBe("completed");
+			// The external route is excluded, so the native route serves the run.
+			expect(calls).toHaveLength(0);
+			expect(native.calls).toBe(1);
+			expect(result.externalTurn).toEqual({ kind: "redirect", take: "w0" });
+		});
+
+		it("a resumed redirect hands redirectedFrom to the next external attempt", async () => {
+			const { hook, calls } = fakeHook([{ ...settled, wakeId: "w1", take: "w1" }]);
+			hook.resume = async () => ({
+				kind: "redirect",
+				wakeId: "w0",
+				routeId: null,
+				reason: "refused",
+				take: "w0",
+			});
+			const result = await makeLoop(hook).run();
+			expect(calls).toHaveLength(1);
+			expect(calls[0]?.redirected).toBe(true);
+			expect(calls[0]?.redirectedFrom).toBe("w0");
+			expect(result.externalTurn).toEqual({ kind: "result", take: "w1" });
+		});
+	});
 });

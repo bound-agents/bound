@@ -169,6 +169,8 @@ export interface ToolContext {
 		 * composes it with the dispatching loop's own abort signal.
 		 */
 		abortSignal?: AbortSignal;
+		/** #1085 S5f: the run's external-turn hook (background aux runs). */
+		externalTurn?: import("./external-turn-runner").ExternalTurnHook;
 	}) => Promise<{
 		summary: string;
 		error?: string;
@@ -185,6 +187,11 @@ export interface ToolContext {
 		mayHaveRun?: boolean;
 		/** Why a safety filter stopped the final reply. Not an error: the run is not repeated. */
 		refusal?: string;
+		/** #1085 S5f: the loop's external-turn end, for the caller's mark or retire. */
+		externalTurnEnd?: {
+			externalTurn?: { kind: string; take: string | null };
+			mayHaveRun?: boolean;
+		};
 	}>;
 	/**
 	 * Yard: lazy accessor for the unified tool registry the current loop

@@ -382,6 +382,53 @@ export interface ExternalTurnHook {
 	admits(): boolean;
 	pathSupported(routeSiteId: string): boolean;
 	run(input: ExternalTurnHookInput): Promise<ExternalTurnRunResult>;
+	/**
+	 * S5f: consulted once, before the run's first resolution, when the run may ask for a
+	 * whole turn (tools on). Null: the owner has no untaken record, and the run resolves
+	 * exactly as without this seam. A settled or awaited record's outcome ends the run as
+	 * a fresh one would, whatever the first resolution would have picked. `stale` and
+	 * `redirect` continue to an ordinary resolution: stale as a fresh run (the next
+	 * external attempt rebuilds it once), redirect as the one redirect, with the refused
+	 * route (or, when the record names none, its route host) excluded.
+	 */
+	resume?(): Promise<ExternalTurnResumed | null>;
+}
+
+/** A resumed record's outcome (S5f): a run result, or `stale` when a rebuild is needed. */
+export type ExternalTurnResumed = (
+	ExternalTurnRunResult | { kind: "stale"; wakeId: string; take: string }
+) & {
+	/** The record's route host: excluded after a redirect whose record names no route. */
+	routeSiteId?: string | null;
+};
+
+const STALE_RESUME = new Error("external turn resume: stale, needs a resolution");
+
+/**
+ * S5f: a task or aux run's resume before its first resolution. One indexed read when the
+ * owner has no untaken record (null). Otherwise waits on that record as
+ * `runExternalTurn` would; a `stale` answer returns `stale` instead of assembling, since
+ * assembly needs the resolution the loop has not made yet.
+ */
+export async function resumeRunExternalTurn(
+	input: Omit<ExternalTurnRunInput, "assemble" | "redirected" | "redirectedFrom">,
+): Promise<ExternalTurnResumed | null> {
+	if (input.kind === "message" || !input.ownerId) return null;
+	const record = findRunExternalWake(input.db, input.kind, input.ownerId);
+	if (!record) return null;
+	const routeSiteId = record.route_site_id ?? null;
+	try {
+		const outcome = await runExternalTurn({
+			...input,
+			assemble: () => {
+				throw STALE_RESUME;
+			},
+		});
+		return { ...outcome, routeSiteId };
+	} catch (error) {
+		if (error !== STALE_RESUME) throw error;
+		return { kind: "stale", wakeId: record.wake_id, take: record.wake_id, routeSiteId };
+	}
 }
 
 /** Reasons that prove the route host never ran the turn (R-ET81, R-ET76). */

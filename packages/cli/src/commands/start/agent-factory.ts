@@ -714,6 +714,7 @@ export function createAgentLoopFactory(
 				abortSignal: auxAbortSignal,
 				// #559: aux turns are progress on the parent's behalf.
 				onActivity: parent.onActivity,
+				...(params.externalTurn && { externalTurn: params.externalTurn }),
 			});
 
 			const loopResult = await auxLoop.run();
@@ -751,6 +752,12 @@ export function createAgentLoopFactory(
 				(loopResult.mayHaveRun !== true || loopResult.externalTurn?.kind === "stopped")
 					? { aborted: true, ...(loopResult.mayHaveRun === true && { mayHaveRun: true }) }
 					: {}),
+				...((loopResult.externalTurn !== undefined || loopResult.mayHaveRun === true) && {
+					externalTurnEnd: {
+						...(loopResult.externalTurn && { externalTurn: loopResult.externalTurn }),
+						...(loopResult.mayHaveRun === true && { mayHaveRun: true }),
+					},
+				}),
 			};
 		};
 

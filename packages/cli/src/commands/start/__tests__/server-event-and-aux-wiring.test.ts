@@ -36,8 +36,10 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	assembleContext,
 	dispatchAwaitableClientTool,
 	formatNotification,
+	frozenClock,
 	registerRunningAuxLoop,
 } from "@bound/agent";
 import {
@@ -54,10 +56,12 @@ import {
 	insertMessage,
 	insertRow,
 	readMessageMetadata,
+	resetProcessingDurableDispatchForThread,
 	resolveDeferredToolResult,
 	startThreadRun,
+	ThreadExecutor,
 } from "@bound/core";
-import { TypedEventEmitter } from "@bound/shared";
+import { HLC_ZERO, TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import {
 	createMcpAppProxyRelay,
@@ -756,6 +760,84 @@ describe("initServer — background aux dispatch (#76/#220)", () => {
 		expect(seen).toEqual([[formatNotification(payload)]]);
 		expect(developerRows()).toEqual([formatNotification(payload)]);
 		expect(hasPending(db, auxThreadId)).toBe(false);
+	});
+
+	it("hands a background aux run a closed external-turn hook and delivers its native report (#1085 S5f)", async () => {
+		const parentThreadId = randomUUID();
+		const auxThreadId = randomUUID();
+		const agentId = randomUUID();
+		const callId = `call_${randomUUID().slice(0, 8)}`;
+		seedThread(db, siteId, parentThreadId, "web", "operator");
+		seedThread(db, siteId, auxThreadId, "web", "operator", agentId);
+		seedAgent(db, siteId, agentId);
+		seedBackgroundAux(db, siteId, { parentThreadId, auxThreadId, callId, agentId });
+		const hooks: Array<{ admits(): boolean; pathSupported(s: string): boolean } | undefined> = [];
+		const agentLoopFactory = {
+			createAuxLoopRunner:
+				() =>
+				async (params: {
+					externalTurn?: { admits(): boolean; pathSupported(s: string): boolean };
+				}) => {
+					hooks.push(params.externalTurn);
+					return { summary: "native report", error: undefined };
+				},
+		};
+		result = await initServer(
+			makeDeps(makeAppContext(db, siteId), agentLoopFactory, makeRelayProcessor()),
+		);
+		let placeholder = findBackgroundPlaceholderDeliveryState(db, parentThreadId, callId);
+		for (let i = 0; i < 100 && !placeholder?.delivered; i++) {
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			placeholder = findBackgroundPlaceholderDeliveryState(db, parentThreadId, callId);
+		}
+		expect(hooks).toHaveLength(1);
+		expect(hooks[0]?.admits()).toBe(false);
+		expect(hooks[0]?.pathSupported(siteId)).toBe(false);
+		expect(placeholder?.delivered).toBe(true);
+		const rows = db.query("SELECT COUNT(*) AS c FROM external_wake_sends").get() as { c: number };
+		expect(rows.c).toBe(0);
+	});
+
+	it("a released background run stores and acknowledges nothing; a restart finds its claims and seed again (#1085 S5f)", async () => {
+		const parentThreadId = randomUUID();
+		const auxThreadId = randomUUID();
+		const agentId = randomUUID();
+		const callId = `call_${randomUUID().slice(0, 8)}`;
+		seedThread(db, siteId, parentThreadId, "web", "operator");
+		seedThread(db, siteId, auxThreadId, "web", "operator", agentId);
+		seedAgent(db, siteId, agentId);
+		seedBackgroundAux(db, siteId, { parentThreadId, auxThreadId, callId, agentId });
+		let runs = 0;
+		const agentLoopFactory = {
+			createAuxLoopRunner: () => async () => {
+				runs++;
+				return {
+					summary: "",
+					error: undefined,
+					externalTurnEnd: { externalTurn: { kind: "released", take: null } },
+				};
+			},
+		};
+		result = await initServer(
+			makeDeps(makeAppContext(db, siteId), agentLoopFactory, makeRelayProcessor()),
+		);
+		const state = () =>
+			db
+				.query(
+					"SELECT claim_state FROM durable_work WHERE json_extract(payload, '$.thread_id') = ?",
+				)
+				.all(auxThreadId) as Array<{ claim_state: string }>;
+		for (let i = 0; i < 100 && runs === 0; i++) await new Promise((r) => setTimeout(r, 10));
+		// Long enough for any same-process rerun to have started.
+		await new Promise((r) => setTimeout(r, 300));
+		expect(runs).toBe(1);
+		expect(findBackgroundPlaceholderDeliveryState(db, parentThreadId, callId)?.delivered).toBe(
+			false,
+		);
+		expect(state().map((r) => r.claim_state)).toEqual(["processing"]);
+		// A restart's recovery returns the claim, and the seed is claimed again.
+		expect(resetProcessingDurableDispatchForThread(db, auxThreadId)).toBe(1);
+		expect(hasPending(db, auxThreadId)).toBe(true);
 	});
 
 	it("marks the parent placeholder as an error when the aux runner returns an error", async () => {
@@ -3746,5 +3828,468 @@ describe("initServer — platform connector:handle_synced + remote discovery", (
 		const ids = body.models.map((m) => m.id);
 		expect(ids).toContain("fake");
 		expect(ids).not.toContain("unready-model");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// #1085 S5f: a background aux run's external turn, through the real server path
+// ---------------------------------------------------------------------------
+
+describe("initServer — background aux external turn (#1085 S5f)", () => {
+	const ROUTE_ID = "route:antigravity:m";
+	let tmpDir: string;
+	let db: Database;
+	let siteId: string;
+	let result: any;
+	let stopAnswering: (() => void) | undefined;
+
+	beforeEach(() => {
+		tmpDir = mkdtempSync(join(tmpdir(), "server-aux-ext-"));
+		db = createDatabase(join(tmpDir, "t.db"));
+		applySchema(db);
+		applyMetricsSchema(db);
+		siteId = randomUUID();
+		db.run(
+			"INSERT INTO hosts (site_id, host_name, version, modified_at, deleted, work_spool_capable) VALUES ('route', 'route', '0.0.391', ?, 0, 1)",
+			[new Date().toISOString()],
+		);
+	});
+
+	afterEach(async () => {
+		stopAnswering?.();
+		stopAnswering = undefined;
+		result?.handleMessageTracker?.stopWatchdog?.();
+		result?.stopScanIntervals?.();
+		result?.stopLeaderElections?.();
+		await result?.webServer?.stop?.();
+		await result?.syncServer?.stop?.();
+		for (let i = 0; i < 100 && result?.threadExecutor?.activeThreads.size > 0; i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		result = undefined;
+		db.close();
+		cleanupTmpDir(tmpDir);
+	});
+
+	type Hook = {
+		admits(): boolean;
+		resume?(): Promise<unknown>;
+		run(input: unknown): Promise<{ kind: string; take: string | null; wakeId?: string | null }>;
+	};
+
+	function seedErrand() {
+		const parentThreadId = randomUUID();
+		const auxThreadId = randomUUID();
+		const agentId = randomUUID();
+		const callId = `call_${randomUUID().slice(0, 8)}`;
+		seedThread(db, siteId, parentThreadId, "web", "operator");
+		seedThread(db, siteId, auxThreadId, "web", "operator", agentId);
+		seedAgent(db, siteId, agentId);
+		seedBackgroundAux(db, siteId, { parentThreadId, auxThreadId, callId, agentId });
+		const seed = findBackgroundAuxSeed(db, auxThreadId);
+		if (!seed) throw new Error("no seed");
+		return { parentThreadId, auxThreadId, agentId, callId, seedId: seed.seedMessageId };
+	}
+
+	/** The loop's side of the hook: one external attempt on the seeded route host. */
+	function runHook(
+		hook: Hook,
+		auxThreadId: string,
+		agentId: string,
+		callers: unknown[] = [],
+	): ReturnType<Hook["run"]> {
+		return hook.run({
+			resolution: {},
+			routeId: ROUTE_ID,
+			routeSiteId: "route",
+			redirected: false,
+			redirectedFrom: undefined,
+			assemble: (caller: Record<string, unknown>) => {
+				callers.push(caller);
+				const nowMs = Date.now();
+				return {
+					...caller,
+					assembled: assembleContext({
+						db,
+						threadId: auxThreadId,
+						userId: "operator",
+						currentModel: "m",
+						hostName: "h",
+						siteId,
+						clock: frozenClock(nowMs),
+						withParts: true,
+					}),
+					threadId: auxThreadId,
+					model: "m",
+					routeId: ROUTE_ID,
+					routeHostSiteId: "route",
+					agent: { kind: "aux", id: agentId },
+					tools: [{ name: "memory" }],
+					nowMs,
+					confirmedWatermark: HLC_ZERO,
+				};
+			},
+		});
+	}
+
+	const wakes = () =>
+		db
+			.query("SELECT wake_id, state, outcome_taken_at FROM external_wake_sends ORDER BY rowid")
+			.all() as Array<{ wake_id: string; state: string; outcome_taken_at: string | null }>;
+
+	/** The route host: runs each queued wake and answers with a synced final message. */
+	function answerEachWake(auxThreadId: string, onWake?: (index: number) => void): void {
+		const done = new Set<string>();
+		let stopped = false;
+		let n = 0;
+		void (async () => {
+			while (!stopped) {
+				for (const w of wakes()) {
+					if (done.has(w.wake_id)) continue;
+					done.add(w.wake_id);
+					onWake?.(n);
+					++n;
+					const final = insertMessage(
+						db,
+						{
+							threadId: auxThreadId,
+							role: "assistant",
+							content: `external report ${n}`,
+							hostOrigin: "route",
+						},
+						"route",
+					);
+					db.run("UPDATE external_wake_sends SET state = 'accepted' WHERE wake_id = ?", [
+						w.wake_id,
+					]);
+					insertDurableWork(db, {
+						id: `answer-${w.wake_id}`,
+						target_site_id: siteId,
+						kind: "result",
+						payload: JSON.stringify({
+							wake_id: w.wake_id,
+							turn_id: `turn-${n}`,
+							status: "ok",
+							final_message_id: final,
+						}),
+						idempotency_key: `response:answer-${w.wake_id}`,
+						ref_id: w.wake_id,
+						source_site: "route",
+					});
+				}
+				await new Promise((r) => setTimeout(r, 5));
+			}
+		})();
+		stopAnswering = () => {
+			stopped = true;
+		};
+	}
+
+	const developerRows = (threadId: string) =>
+		(
+			db
+				.query("SELECT content FROM messages WHERE thread_id = ? AND role = 'developer'")
+				.all(threadId) as Array<{ content: string }>
+		).map((r) => r.content);
+
+	const parentReport = (parentThreadId: string, callId: string) =>
+		db
+			.query(
+				"SELECT content FROM messages WHERE thread_id = ? AND tool_name = ? AND role = 'tool_result'",
+			)
+			.get(parentThreadId, callId) as { content: string } | null;
+
+	async function waitUntil(condition: () => boolean, ms = 3_000): Promise<void> {
+		const end = Date.now() + ms;
+		while (!condition()) {
+			if (Date.now() > end) throw new Error("waitUntil timed out");
+			await new Promise((r) => setTimeout(r, 10));
+		}
+	}
+
+	it("with an injected minimum: one wake per delivered notification, the report and its take in one write", async () => {
+		const callers: Array<Record<string, unknown>> = [];
+		const developerAtAssemble: number[] = [];
+		let e!: ReturnType<typeof seedErrand>;
+		const agentLoopFactory = {
+			createAuxLoopRunner: () => async (params: { externalTurn?: Hook }) => {
+				const hook = params.externalTurn;
+				if (!hook?.admits()) return { summary: "not admitted" };
+				expect(await hook.resume?.()).toBeNull();
+				const r = await runHook(hook, e.auxThreadId, e.agentId, {
+					push: (c: Record<string, unknown>) => {
+						developerAtAssemble.push(developerRows(e.auxThreadId).length);
+						return callers.push(c);
+					},
+				} as never);
+				return {
+					summary: "external report 2",
+					externalTurnEnd: { externalTurn: { kind: r.kind, take: r.take } },
+				};
+			},
+		};
+		const appContext = makeAppContext(db, siteId);
+		// The forwarder is attached once the web server is up: seed after boot.
+		result = await initServer({
+			...makeDeps(appContext, agentLoopFactory, makeRelayProcessor()),
+			externalWakeMinVersion: "0.0.1",
+		});
+		e = seedErrand();
+		// Effort from the invocation; read scope from the native caller fs (thread user only).
+		db.run("UPDATE messages SET metadata = json_set(metadata, '$.effort', 'low') WHERE id = ?", [
+			e.seedId,
+		]);
+		enqueueNotification(db, e.auxThreadId, { type: "proactive", content: "before the wake" });
+		answerEachWake(e.auxThreadId, (index) => {
+			// Arrives while the first wake runs on the route host.
+			if (index === 0) {
+				enqueueNotification(db, e.auxThreadId, { type: "proactive", content: "during the turn" });
+			}
+		});
+		appContext.eventBus.emit("notify:enqueued", { thread_id: e.auxThreadId });
+		await waitUntil(
+			() =>
+				findBackgroundPlaceholderDeliveryState(db, e.parentThreadId, e.callId)?.delivered === true,
+		);
+		expect(parentReport(e.parentThreadId, e.callId)?.content).toBe("external report 2");
+		const sent = wakes();
+		expect(sent).toHaveLength(2);
+		// The first wake's context already held the notification queued before it.
+		expect(developerAtAssemble[0]).toBe(1);
+		expect(developerRows(e.auxThreadId)).toEqual([
+			expect.stringContaining("before the wake"),
+			expect.stringContaining("during the turn"),
+		]);
+		expect(callers[0]).toMatchObject({
+			triggers: [{ message_id: e.seedId }],
+			thinkingLevel: "low",
+			fileReadScope: ["operator"],
+			ownerUserId: "operator",
+		});
+		expect((callers[1]?.triggers as unknown[])?.length).toBe(1);
+		// Both outcomes are taken: the first by the second queue, the second with the report.
+		for (const w of sent) expect(w.outcome_taken_at).not.toBeNull();
+		expect(hasPending(db, e.auxThreadId)).toBe(false);
+	});
+
+	it("the real executor timeout neither counts an attempt nor retries an external run; its end is the report", async () => {
+		const e = seedErrand();
+		let runs = 0;
+		const timeouts: string[] = [];
+		const agentLoopFactory = {
+			createAuxLoopRunner:
+				({ abortSignal }: { abortSignal: AbortSignal }) =>
+				async (params: { externalTurn?: Hook }) => {
+					runs++;
+					const hook = params.externalTurn;
+					if (!hook) return { summary: "no hook" };
+					// The run hands its turn to the hook: a wake is queued and never answered.
+					const r = await runHook(hook, e.auxThreadId, e.agentId);
+					await new Promise<void>((resolve) => {
+						if (abortSignal.aborted) resolve();
+						else abortSignal.addEventListener("abort", () => resolve(), { once: true });
+					});
+					expect(r.kind).not.toBe("redirect");
+					return {
+						summary: "(no response)",
+						error: "External turn timed out; it may have run on the route host",
+						externalTurnEnd: { externalTurn: { kind: "timed_out", take: null }, mayHaveRun: true },
+					};
+				},
+		};
+		const appContext = makeAppContext(db, siteId);
+		appContext.logger.error = (message: string) => {
+			if (message.includes("Background auxiliary invocation timed out")) timeouts.push(message);
+		};
+		result = await initServer({
+			...makeDeps(appContext, agentLoopFactory, makeRelayProcessor()),
+			backgroundAuxRunTimeoutMs: 25,
+			externalWakeMinVersion: "0.0.1",
+		});
+		await waitUntil(
+			() =>
+				findBackgroundPlaceholderDeliveryState(db, e.parentThreadId, e.callId)?.delivered === true,
+		);
+		// Long enough for a retry to have started.
+		await new Promise((r) => setTimeout(r, 150));
+		expect(runs).toBe(1);
+		expect(timeouts).toEqual([]);
+		expect(findBackgroundAuxSeed(db, e.auxThreadId)?.timeoutAttempts).toBe(0);
+		expect(parentReport(e.parentThreadId, e.callId)?.content).toBe(
+			"Auxiliary agent errand failed: External turn timed out; it may have run on the route host",
+		);
+		expect(hasPending(db, e.auxThreadId)).toBe(false);
+	});
+
+	it("a user's cancel reports the cancel once, acknowledges the claim and takes the stopped wake", async () => {
+		const e = seedErrand();
+		let started!: () => void;
+		const running = new Promise<void>((r) => {
+			started = r;
+		});
+		let runs = 0;
+		const agentLoopFactory = {
+			createAuxLoopRunner:
+				({ abortSignal }: { abortSignal: AbortSignal }) =>
+				async (params: { externalTurn?: Hook }) => {
+					runs++;
+					const hook = params.externalTurn;
+					if (!hook) return { summary: "no hook" };
+					const run = runHook(hook, e.auxThreadId, e.agentId);
+					await waitUntil(() => wakes().length === 1);
+					started();
+					const r = await run;
+					return {
+						summary: "(no response)",
+						error: "auxiliary agent loop was aborted: external turn stopped",
+						aborted: abortSignal.aborted,
+						mayHaveRun: true,
+						externalTurnEnd: { externalTurn: { kind: r.kind, take: r.take }, mayHaveRun: true },
+					};
+				},
+		};
+		result = await initServer({
+			...makeDeps(makeAppContext(db, siteId), agentLoopFactory, makeRelayProcessor()),
+			externalWakeMinVersion: "0.0.1",
+		});
+		await running;
+		expect(result.threadExecutor.cancel(e.auxThreadId)).toBe(true);
+		await waitUntil(() => !result.threadExecutor.isActive(e.auxThreadId));
+		expect(runs).toBe(1);
+		expect(parentReport(e.parentThreadId, e.callId)?.content).toBe(
+			"Error: background auxiliary invocation was cancelled by the user",
+		);
+		const [w] = wakes();
+		// A queued wake that never left settles stopped at once, and the run took it.
+		expect(w?.state).toBe("stopped");
+		expect(w?.outcome_taken_at).not.toBeNull();
+		expect(hasPending(db, e.auxThreadId)).toBe(false);
+	});
+
+	it("a drain releases the external wait: no report, no ack, no failed turn, the record left for the restart", async () => {
+		const e = seedErrand();
+		let outcome: { kind: string } | undefined;
+		const agentLoopFactory = {
+			createAuxLoopRunner: () => async (params: { externalTurn?: Hook }) => {
+				const hook = params.externalTurn;
+				if (!hook) return { summary: "no hook" };
+				const r = await runHook(hook, e.auxThreadId, e.agentId);
+				outcome = r;
+				return {
+					summary: "",
+					// As the real aux loop reports a released end: aborted, with its reason.
+					error: "auxiliary agent loop was aborted: external turn released",
+					externalTurnEnd: { externalTurn: { kind: r.kind, take: r.take } },
+				};
+			},
+		};
+		const appContext = makeAppContext(db, siteId);
+		// What the run hands the executor: an error there fails the turn (#1002).
+		const returned: Array<Record<string, unknown>> = [];
+		const proto = ThreadExecutor.prototype as unknown as {
+			execute: (
+				threadId: string,
+				runFn: (...a: unknown[]) => Promise<unknown>,
+				...rest: unknown[]
+			) => unknown;
+		};
+		const execute = proto.execute;
+		proto.execute = function (threadId, runFn, ...rest) {
+			return execute.call(
+				this,
+				threadId,
+				async (...a: unknown[]) => {
+					const r = (await runFn(...a)) as Record<string, unknown>;
+					if (threadId === e.auxThreadId) returned.push(r);
+					return r;
+				},
+				...rest,
+			);
+		};
+		try {
+			result = await initServer({
+				...makeDeps(appContext, agentLoopFactory, makeRelayProcessor()),
+				externalWakeMinVersion: "0.0.1",
+			});
+			await waitUntil(() => wakes().length === 1);
+			result.externalTurnDeps.drain();
+			await waitUntil(() => outcome !== undefined);
+			await waitUntil(() => !result.threadExecutor.isActive(e.auxThreadId));
+		} finally {
+			proto.execute = execute;
+		}
+		expect(outcome?.kind).toBe("released");
+		expect(findBackgroundPlaceholderDeliveryState(db, e.parentThreadId, e.callId)?.delivered).toBe(
+			false,
+		);
+		expect(wakes()[0]?.outcome_taken_at).toBeNull();
+		expect(
+			db
+				.query(
+					"SELECT claim_state FROM durable_work WHERE kind = 'dispatch_message' AND json_extract(payload, '$.thread_id') = ?",
+				)
+				.all(e.auxThreadId),
+		).toEqual([{ claim_state: "processing" }]);
+		// The run resumes after the restart: it is not a failed turn (no #1002 failure prompt).
+		expect(returned).toEqual([{}]);
+	});
+
+	it("a result that stands down for a running background tool is taken, so that tool's wake runs fresh", async () => {
+		const e = seedErrand();
+		const resumedOnSecond: unknown[] = [];
+		let runs = 0;
+		const agentLoopFactory = {
+			createAuxLoopRunner: () => async (params: { externalTurn?: Hook }) => {
+				const hook = params.externalTurn;
+				if (!hook) return { summary: "no hook" };
+				runs++;
+				if (runs === 1) {
+					const r = await runHook(hook, e.auxThreadId, e.agentId);
+					// A background tool of this aux finished while its external turn ran.
+					insertDurableWork(db, {
+						id: randomUUID(),
+						target_site_id: "local",
+						kind: "dispatch_message",
+						payload: JSON.stringify({
+							message_id: randomUUID(),
+							thread_id: e.auxThreadId,
+							event_type: "tool_result",
+							event_payload: JSON.stringify({
+								call_id: "bg-call",
+								background: true,
+								background_tool: true,
+								execution_id: "bg-1",
+							}),
+						}),
+						idempotency_key: `bg-wake-${e.auxThreadId}`,
+					});
+					return {
+						summary: "external report 1",
+						externalTurnEnd: { externalTurn: { kind: r.kind, take: r.take } },
+					};
+				}
+				resumedOnSecond.push(await hook.resume?.());
+				return { summary: "final report" };
+			},
+		};
+		const appContext = makeAppContext(db, siteId);
+		result = await initServer({
+			...makeDeps(appContext, agentLoopFactory, makeRelayProcessor()),
+			externalWakeMinVersion: "0.0.1",
+		});
+		answerEachWake(e.auxThreadId);
+		appContext.eventBus.emit("notify:enqueued", { thread_id: e.auxThreadId });
+		await waitUntil(
+			() =>
+				findBackgroundPlaceholderDeliveryState(db, e.parentThreadId, e.callId)?.delivered === true,
+		);
+		expect(runs).toBe(2);
+		// The stood-down result was taken with the kept text: nothing to resume.
+		expect(resumedOnSecond).toEqual([null]);
+		const [w] = wakes();
+		expect(w?.outcome_taken_at).not.toBeNull();
+		expect(parentReport(e.parentThreadId, e.callId)?.content).toBe(
+			"external report 1\n\nfinal report",
+		);
 	});
 });

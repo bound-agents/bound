@@ -97,6 +97,42 @@ export function listRunningAuxLoopThreadIds(): string[] {
 	return [...runningAuxLoops.keys()];
 }
 
+/**
+ * Inject an aux thread's pending notifications as `developer` rows and ack those
+ * written. Claims notification entries ONLY: tool_result re-wakes belong to the
+ * inline client-tool resolver and must never be consumed here. Cache-warm pokes
+ * are dropped (#965). Returns the ids of the rows delivered, in claim order.
+ * Shared by the aux loop between turns and a background aux run's external turn
+ * (#1085 S5f), so both deliver by one rule.
+ */
+export function deliverPendingAuxNotifications(ctx: {
+	db: import("bun:sqlite").Database;
+	siteId: string;
+	hostName: string;
+	threadId: string;
+	logger: import("@bound/shared").Logger;
+	eventBus?: import("@bound/shared").TypedEventEmitter;
+}): string[] {
+	const { db, threadId } = ctx;
+	const claimed = dropWarmPokes(db, claimPendingNotifications(db, threadId, ctx.siteId));
+	if (claimed.length === 0) return [];
+	const { insertedMessageIds, acknowledgeable } = resolveDelegationMessageId({
+		db,
+		siteId: ctx.siteId,
+		hostName: ctx.hostName,
+		threadId,
+		claimed,
+		logger: ctx.logger,
+		...(ctx.eventBus && { eventBus: ctx.eventBus }),
+	});
+	acknowledgeBatch(db, acknowledgeable);
+	ctx.logger.info("[aux-agent-loop] Delivered notifications between turns", {
+		threadId,
+		count: insertedMessageIds.length,
+	});
+	return insertedMessageIds;
+}
+
 /** Mark a nested aux loop live on `threadId`; the returned function releases it. */
 export function registerRunningAuxLoop(threadId: string): () => void {
 	runningAuxLoops.set(threadId, (runningAuxLoops.get(threadId) ?? 0) + 1);
@@ -120,35 +156,16 @@ export class AuxAgentLoop extends BoundAgentLoop {
 		}
 	}
 
-	/**
-	 * Inject this thread's pending notifications as `developer` rows and ack those
-	 * written. Claims notification entries ONLY: tool_result re-wakes belong to the
-	 * inline client-tool resolver and must never be consumed here. Cache-warm
-	 * pokes are dropped (#965). Returns the number delivered.
-	 */
+	/** {@link deliverPendingAuxNotifications} for this loop's thread; returns how many. */
 	protected drainPendingNotifications(): number {
-		const threadId = this.config.threadId;
-		const claimed = dropWarmPokes(
-			this.ctx.db,
-			claimPendingNotifications(this.ctx.db, threadId, this.ctx.siteId),
-		);
-		if (claimed.length === 0) return 0;
-		const { insertedMessageIds, acknowledgeable } = resolveDelegationMessageId({
+		return deliverPendingAuxNotifications({
 			db: this.ctx.db,
 			siteId: this.ctx.siteId,
 			hostName: this.ctx.hostName,
-			threadId,
-			claimed,
+			threadId: this.config.threadId,
 			logger: this.ctx.logger,
 			eventBus: this.ctx.eventBus,
-		});
-		acknowledgeBatch(this.ctx.db, acknowledgeable);
-		const delivered = insertedMessageIds.length;
-		this.ctx.logger.info("[aux-agent-loop] Delivered notifications between turns", {
-			threadId,
-			count: delivered,
-		});
-		return delivered;
+		}).length;
 	}
 
 	/**

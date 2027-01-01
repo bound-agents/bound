@@ -13,6 +13,7 @@ export { createFileRefResolver, extractAssistantText } from "./agent-loop-utils"
 export { loadAgentName } from "./agent-name";
 export {
 	AuxAgentLoop,
+	deliverPendingAuxNotifications,
 	listRunningAuxLoopThreadIds,
 	registerRunningAuxLoop,
 } from "./aux-agent-loop";
@@ -57,6 +58,13 @@ export { assembleContext, frozenClock, realTimeClock } from "./context-assembly"
 export * from "./credentials/index.js";
 export { reconcileDeferredIndexAdvisory } from "./deferred-index-advisory";
 export { getClientSessions, resolveClientSessionHost } from "./delegation";
+export {
+	type ExternalTurnHook,
+	type ExternalTurnResumed,
+	type ExternalTurnRunResult,
+	resumeRunExternalTurn,
+	runExternalTurn,
+} from "./external-turn-runner";
 export { createCallerDocumentSource, createCallerFs } from "./file-access";
 export { trackFilePath } from "./file-thread-tracker";
 export { type ForegroundAuxRecovery, recoverForegroundAuxErrands } from "./foreground-aux-recovery";
@@ -194,7 +202,7 @@ export { seedBundledSkills } from "./seed-skills";
 export { extractSummaryAndMemories } from "./summary-extraction";
 export { createSummaryFailoverBackend } from "./summary-failover";
 export { type CancelOutcome, cancelRefusal, cancelTask } from "./task-cancel";
-export { callerActingIdentities, hostOperatorUserId } from "./task-ownership";
+export { callerActingIdentities, hostOperatorUserId, resolveReadScope } from "./task-ownership";
 export { recoverInterruptedTasks } from "./task-recovery";
 export { seedConsolidation, seedHeartbeat } from "./task-resolution";
 export { generateThreadTitle } from "./title-generation";

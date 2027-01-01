@@ -14,11 +14,13 @@ import {
 	awaitPlatformRequestResponse,
 	claimsWithoutNotifications,
 	createLateResponseTracker,
+	deliverPendingAuxNotifications,
 	dropWarmPokes,
 	extractInboundTurnContext,
 	generateThreadTitle,
 	getClientSessions,
 	HandleMessageTracker,
+	hostOperatorUserId,
 	injectTurnNotifications,
 	isWarmPokeBatch,
 	listInlineAwaitedClientCallEntryIds,
@@ -27,6 +29,7 @@ import {
 	recoverForegroundAuxErrands,
 	rerouteStrandedNotifyWakeups,
 	resolveDefaultModelId,
+	resolveReadScope,
 	resolveTopologyRole,
 	routeRelayRequest,
 	runIntrospectResponseStamp,
@@ -44,6 +47,7 @@ import {
 	DEFAULT_MODEL_HINT,
 	type DispatchEntry,
 	type ExecutorRunResult,
+	ExecutorTimeoutError,
 	type ExecutorTimers,
 	endMessageSyncWaits,
 	enqueueMessage,
@@ -149,6 +153,7 @@ import { createSyncServer, createWebServer } from "@bound/web";
 import { context, SpanStatusCode, trace } from "@opentelemetry/api";
 import { resolveThreadModel, runLocalAgentLoop } from "../../lib/message-handler";
 import type { AgentLoopFactory } from "./agent-factory.js";
+import { type AuxExternalTurnEnd, createAuxExternalTurn } from "./aux-external-turn.js";
 import { createExternalTurnDeps, type ExternalTurnDeps } from "./external-turn-deps.js";
 import { McpEventServerSync } from "./mcp-events.js";
 import {
@@ -600,6 +605,8 @@ export interface ServerDeps {
 	/** Absolute executor deadline for background aux runs (ms). Defaults to
 	 *  UNWATCHED_RUN_DEADLINE_MS; tests shorten it. */
 	backgroundAuxRunTimeoutMs?: number;
+	/** Tests only: the external-wake minimum the holder admits (#1085 S5f); default shipped. */
+	externalWakeMinVersion?: string | null;
 	/** Clock for executor deadlines and retry backoffs; tests drive it by hand. */
 	executorTimers?: ExecutorTimers;
 	modelRouter: ModelRouter;
@@ -804,6 +811,7 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		db: appContext.db,
 		siteId: appContext.siteId,
 		hubSiteId,
+		...(deps.externalWakeMinVersion !== undefined && { minVersion: deps.externalWakeMinVersion }),
 	});
 	scanIntervalStops.push(() => externalTurnDeps.close());
 	const handleMessageTracker = new HandleMessageTracker();
@@ -1032,20 +1040,20 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 		await webServer.start();
 		// Message sweep (R-ET82): asks a route host, only if not started, about an expired wake.
 		// Called only for an expired `accepted` message-turn record, so it costs nothing otherwise.
-		relayProcessor.setExternalWakeUnstartedProbe?.(
-			externalTurnDeps.attachForwarder(
-				createThreadCancelForwarder(appContext, {
-					...(deps.threadCancelForwardTimeoutMs !== undefined && {
-						timeoutMs: deps.threadCancelForwardTimeoutMs,
-					}),
-					...(relayProcessor.stopOwnExternalWake && {
-						stopOwnExternalWake: (wakeId: string, threadId: string, onlyIfUnstarted?: boolean) =>
-							relayProcessor.stopOwnExternalWake?.(wakeId, threadId, onlyIfUnstarted) ??
-							Promise.resolve({ status: "failed" as const, error: "not wired" }),
-					}),
+		// Attached whether or not the relay processor takes the sweep's probe: runs need it too.
+		const unstartedProbe = externalTurnDeps.attachForwarder(
+			createThreadCancelForwarder(appContext, {
+				...(deps.threadCancelForwardTimeoutMs !== undefined && {
+					timeoutMs: deps.threadCancelForwardTimeoutMs,
 				}),
-			),
+				...(relayProcessor.stopOwnExternalWake && {
+					stopOwnExternalWake: (wakeId: string, threadId: string, onlyIfUnstarted?: boolean) =>
+						relayProcessor.stopOwnExternalWake?.(wakeId, threadId, onlyIfUnstarted) ??
+						Promise.resolve({ status: "failed" as const, error: "not wired" }),
+				}),
+			}),
 		);
+		relayProcessor.setExternalWakeUnstartedProbe?.(unstartedProbe);
 		const cancelThread = webServer.cancelThread;
 		if (cancelThread) {
 			// A stop forwarded from another host runs this host's own cancel (#1077).
@@ -1296,14 +1304,25 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 			let acknowledgeable: DispatchEntry[] = [];
 			/** This attempt's outcome is decided: a cancel and a timeout can both reach it (#987). */
 			let settled = false;
+			// #1085 S5f: this attempt's external turn (hook and end), null until its runner is built.
+			let auxTurn: ReturnType<typeof createAuxExternalTurn> | null = null;
+			let externalEnd: AuxExternalTurnEnd = {};
 			const { hasReported, finishParent } = backgroundAuxReport(thread_id, seed);
 			// The runner is done, so a failed write here is retried without running it
 			// again. The report comes first: an acknowledged errand never reruns (#963).
+			// A released external turn stores nothing and acknowledges nothing: the restart
+			// resumes it. Otherwise the report and the mark (or retire) share one transaction.
 			const settleRun = (content: string, isError: boolean): void => {
 				if (settled) return;
 				settled = true;
+				const turn = auxTurn;
+				const end = externalEnd;
+				if (end.externalTurn?.kind === "released") return;
 				const finished = acknowledgeable;
-				threadExecutor.settle(thread_id, () => finishParent(content, isError));
+				threadExecutor.settle(thread_id, () => {
+					if (turn) turn.finish(end, () => finishParent(content, isError));
+					else finishParent(content, isError);
+				});
 				threadExecutor.settle(thread_id, () => acknowledgeBatch(appContext.db, finished));
 			};
 
@@ -1311,6 +1330,8 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				thread_id,
 				async (_shouldYield, abortSignal, onCancel) => {
 					settled = false;
+					auxTurn = null;
+					externalEnd = {};
 					const entries = claimPending(appContext.db, thread_id, appContext.siteId);
 					acknowledgeable = claimsWithoutNotifications(entries);
 					if (entries.length === 0) return {};
@@ -1441,6 +1462,38 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						// timeout that it is slow to honour (#985).
 						run = startThreadRun(appContext.db, appContext.eventBus, thread_id);
 						run.thinking();
+						// #1085 S5f: owner = the seed, limit = this run's own, stop = its cancel.
+						// The wake reads what the native run's caller fs reads, never more.
+						const readScope = resolveReadScope(appContext.db, {
+							threadId: thread_id,
+							operatorUserId: hostOperatorUserId(appContext.config),
+						});
+						auxTurn = createAuxExternalTurn({
+							deps: externalTurnDeps,
+							db: appContext.db,
+							siteId: appContext.siteId,
+							logger: appContext.logger,
+							seedMessageId: seed.seedMessageId,
+							ownerUserId: threadInfo?.user_id ?? operatorUserId,
+							...(seed.effort !== undefined && { effort: seed.effort }),
+							fileReadScope:
+								readScope === "all" || readScope === null ? readScope : [...readScope].sort(),
+							deadline: Date.now() + backgroundAuxRunTimeoutMs,
+							stopSignal: abortSignal,
+							// R-ET75: the claimed messages that started this turn (rows, not wakes).
+							triggerMessageIds: injected.input
+								.filter((e) => e.event_type === "user_message")
+								.map((e) => e.message_id),
+							deliverNotifications: () =>
+								deliverPendingAuxNotifications({
+									db: appContext.db,
+									siteId: appContext.siteId,
+									hostName: appContext.hostName,
+									threadId: thread_id,
+									logger: appContext.logger,
+									eventBus: appContext.eventBus,
+								}),
+						});
 						const result = await runner({
 							threadId: thread_id,
 							agentId: agent.id,
@@ -1451,8 +1504,27 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							instructions: seed.instructions,
 							userId: threadInfo?.user_id ?? operatorUserId,
 							parentThreadId: seed.parentThreadId,
+							externalTurn: auxTurn.hook,
 						});
-						if (abortSignal.aborted) return {};
+						externalEnd = result.externalTurnEnd ?? {};
+						// A released run resumes after the restart: no failed turn, no #1002 prompt.
+						if (externalEnd.externalTurn?.kind === "released") return {};
+						// #1085 S5f: an external run outlives the executor's limit (its waiter ends
+						// the turn), and it is never retried, so its end is still the report.
+						const externalTimeout =
+							auxTurn.external() && abortSignal.reason instanceof ExecutorTimeoutError;
+						if (abortSignal.aborted && !externalTimeout) {
+							// A cancel is reported at once (#987); its wake settles after. Take that
+							// outcome now, so no later occurrence resumes it.
+							const turn = auxTurn;
+							const end = externalEnd;
+							if (turn.external() && end.externalTurn?.kind !== "released") {
+								threadExecutor.settle(thread_id, () => {
+									turn.finish(end, () => {});
+								});
+							}
+							return {};
+						}
 						// The child-thread link rides the placeholder row's metadata
 						// (aux_thread, stamped by the loop's persist seam from the
 						// DeferredToolResult) — resolveDeferredToolResult preserves
@@ -1486,9 +1558,15 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 							// #1047: this turn's text may be the real report, given before the command
 							// ends. It is kept and delivered with the errand's final text.
 							const key = claimedIds.join(",");
-							threadExecutor.settle(thread_id, () =>
-								recordStoodDownText(seed.seedMessageId, key, result.summary),
-							);
+							// #1085 S5f: an external result is taken in the same step, so the
+							// background tool's wake never resumes it.
+							const turn = auxTurn;
+							const end = externalEnd;
+							const keep = () => recordStoodDownText(seed.seedMessageId, key, result.summary);
+							threadExecutor.settle(thread_id, () => {
+								if (turn) turn.finish(end, keep);
+								else keep();
+							});
 							threadExecutor.settle(thread_id, () => acknowledgeBatch(appContext.db, finished));
 							return { claimedIds };
 						}
@@ -1509,6 +1587,9 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 				},
 				undefined,
 				(error) => {
+					// #1085 S5f: an external run's own limit is the waiter's to enforce; a
+					// timeout here neither counts an attempt nor retries a turn that may run.
+					if (auxTurn?.external() === true) return false;
 					const timeoutAttempts = seed.timeoutAttempts + 1;
 					writeMessageMetadata(
 						appContext.db,
