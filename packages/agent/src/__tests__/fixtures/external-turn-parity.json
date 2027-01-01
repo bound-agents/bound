@@ -1,0 +1,1604 @@
+{
+	"plain": {
+		"result": {
+			"messagesCreated": 1,
+			"toolCallsMade": 0,
+			"filesChanged": 0,
+			"outcome": "completed"
+		},
+		"resolution": {
+			"kind": "local",
+			"modelId": "route-a"
+		},
+		"resolutions": [
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "route-a",
+				"requirements": null,
+				"prefs": null,
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			}
+		],
+		"requests": [
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "Here is the beginning of a conversation thread:\n\n[user] hello\n[assistant] Done.\n\nWrite an initial summary covering:\n- GOAL: What is the user trying to accomplish?\n- KEY CONTEXT: Important decisions, constraints, or discoveries\n- CURRENT STATE: What has been done, what is in progress\n\nKeep the summary under 500 tokens. Focus on information that helps continue the conversation — not a recap of what was said, but what matters going forward."
+					}
+				],
+				"tools": []
+			}
+		],
+		"turns": [
+			{
+				"model_id": "route-a",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			}
+		],
+		"messages": [
+			{
+				"role": "user",
+				"content": "hello",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "assistant",
+				"content": "Done.",
+				"model_id": "route-a",
+				"tool_name": null
+			}
+		]
+	},
+	"tool calls": {
+		"result": {
+			"messagesCreated": 3,
+			"toolCallsMade": 1,
+			"filesChanged": 0,
+			"outcome": "completed"
+		},
+		"resolution": {
+			"kind": "local",
+			"modelId": "route-a"
+		},
+		"resolutions": [
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "route-a",
+				"requirements": null,
+				"prefs": null,
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			}
+		],
+		"requests": [
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "tool_call",
+						"content": [
+							{
+								"type": "tool_use",
+								"id": "call-1",
+								"name": "no_such_tool",
+								"input": {}
+							}
+						]
+					},
+					{
+						"role": "tool_result",
+						"content": "Error: unknown tool \"no_such_tool\". Use the bash tool with {\"command\": \"no_such_tool ...\"}\n\n[duration: <d>]",
+						"tool_use_id": "call-1"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "Here is the beginning of a conversation thread:\n\n[user] hello\n[tool_call: no_such_tool]\n[Tool result: Error: unknown tool \"no_such_tool\". Use the bash tool with {\"command\": \"no_such_tool ...\"}\n\n[duration: <d>]]\n[assistant] Done.\n\nWrite an initial summary covering:\n- GOAL: What is the user trying to accomplish?\n- KEY CONTEXT: Important decisions, constraints, or discoveries\n- CURRENT STATE: What has been done, what is in progress\n\nKeep the summary under 500 tokens. Focus on information that helps continue the conversation — not a recap of what was said, but what matters going forward."
+					}
+				],
+				"tools": []
+			}
+		],
+		"turns": [
+			{
+				"model_id": "route-a",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			},
+			{
+				"model_id": "route-a",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			}
+		],
+		"messages": [
+			{
+				"role": "user",
+				"content": "hello",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "tool_call",
+				"content": "[{\"type\":\"tool_use\",\"id\":\"call-1\",\"name\":\"no_such_tool\",\"input\":{}}]",
+				"model_id": "route-a",
+				"tool_name": null
+			},
+			{
+				"role": "tool_result",
+				"content": "Error: unknown tool \"no_such_tool\". Use the bash tool with {\"command\": \"no_such_tool ...\"}\n\n[duration: <d>]",
+				"model_id": "route-a",
+				"tool_name": "call-1"
+			},
+			{
+				"role": "assistant",
+				"content": "Done.",
+				"model_id": "route-a",
+				"tool_name": null
+			}
+		]
+	},
+	"retry": {
+		"result": {
+			"messagesCreated": 1,
+			"toolCallsMade": 0,
+			"filesChanged": 0,
+			"outcome": "completed"
+		},
+		"resolution": {
+			"kind": "local",
+			"modelId": "route-a"
+		},
+		"resolutions": [
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "route-a",
+				"requirements": null,
+				"prefs": null,
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			}
+		],
+		"requests": [
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "Here is the beginning of a conversation thread:\n\n[user] hello\n[assistant] Done.\n\nWrite an initial summary covering:\n- GOAL: What is the user trying to accomplish?\n- KEY CONTEXT: Important decisions, constraints, or discoveries\n- CURRENT STATE: What has been done, what is in progress\n\nKeep the summary under 500 tokens. Focus on information that helps continue the conversation — not a recap of what was said, but what matters going forward."
+					}
+				],
+				"tools": []
+			}
+		],
+		"turns": [
+			{
+				"model_id": "route-a",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			}
+		],
+		"messages": [
+			{
+				"role": "user",
+				"content": "hello",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "assistant",
+				"content": "Done.",
+				"model_id": "route-a",
+				"tool_name": null
+			}
+		]
+	},
+	"failover": {
+		"result": {
+			"messagesCreated": 1,
+			"toolCallsMade": 0,
+			"filesChanged": 0,
+			"outcome": "completed"
+		},
+		"resolution": {
+			"kind": "local",
+			"modelId": "route-b"
+		},
+		"resolutions": [
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"excludeRouteIds": [],
+					"sameLogicalModelOnly": true
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-b",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "route-b",
+				"requirements": null,
+				"prefs": null,
+				"result": {
+					"kind": "local",
+					"modelId": "route-b",
+					"reason": null,
+					"turnMode": null
+				}
+			}
+		],
+		"requests": [
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "b",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-b\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "b",
+				"messages": [
+					{
+						"role": "user",
+						"content": "Here is the beginning of a conversation thread:\n\n[user] hello\n[assistant] Done.\n\nWrite an initial summary covering:\n- GOAL: What is the user trying to accomplish?\n- KEY CONTEXT: Important decisions, constraints, or discoveries\n- CURRENT STATE: What has been done, what is in progress\n\nKeep the summary under 500 tokens. Focus on information that helps continue the conversation — not a recap of what was said, but what matters going forward."
+					}
+				],
+				"tools": []
+			}
+		],
+		"turns": [
+			{
+				"model_id": "route-b",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			}
+		],
+		"messages": [
+			{
+				"role": "user",
+				"content": "hello",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "assistant",
+				"content": "Done.",
+				"model_id": "route-b",
+				"tool_name": null
+			}
+		]
+	},
+	"noTools": {
+		"result": {
+			"messagesCreated": 1,
+			"toolCallsMade": 0,
+			"filesChanged": 0,
+			"outcome": "completed"
+		},
+		"resolution": {
+			"kind": "local",
+			"modelId": "route-a"
+		},
+		"resolutions": [
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "route-a",
+				"requirements": null,
+				"prefs": null,
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			}
+		],
+		"requests": [
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "Here is the beginning of a conversation thread:\n\n[user] hello\n[assistant] Done.\n\nWrite an initial summary covering:\n- GOAL: What is the user trying to accomplish?\n- KEY CONTEXT: Important decisions, constraints, or discoveries\n- CURRENT STATE: What has been done, what is in progress\n\nKeep the summary under 500 tokens. Focus on information that helps continue the conversation — not a recap of what was said, but what matters going forward."
+					}
+				],
+				"tools": []
+			}
+		],
+		"turns": [
+			{
+				"model_id": "route-a",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			}
+		],
+		"messages": [
+			{
+				"role": "user",
+				"content": "hello",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "assistant",
+				"content": "Done.",
+				"model_id": "route-a",
+				"tool_name": null
+			}
+		]
+	},
+	"steering message mid-run": {
+		"result": {
+			"messagesCreated": 3,
+			"toolCallsMade": 1,
+			"filesChanged": 0,
+			"outcome": "completed"
+		},
+		"resolution": {
+			"kind": "local",
+			"modelId": "route-a"
+		},
+		"resolutions": [
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "route-a",
+				"requirements": null,
+				"prefs": null,
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			}
+		],
+		"requests": [
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "tool_call",
+						"content": [
+							{
+								"type": "tool_use",
+								"id": "call-1",
+								"name": "no_such_tool",
+								"input": {}
+							}
+						]
+					},
+					{
+						"role": "tool_result",
+						"content": "Error: unknown tool \"no_such_tool\". Use the bash tool with {\"command\": \"no_such_tool ...\"}\n\n[duration: <d>]",
+						"tool_use_id": "call-1"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "Here is the beginning of a conversation thread:\n\n[user] hello\n[user] also check the logs\n[tool_call: no_such_tool]\n[Tool result: Error: unknown tool \"no_such_tool\". Use the bash tool with {\"command\": \"no_such_tool ...\"}\n\n[duration: <d>]]\n[assistant] Done.\n\nWrite an initial summary covering:\n- GOAL: What is the user trying to accomplish?\n- KEY CONTEXT: Important decisions, constraints, or discoveries\n- CURRENT STATE: What has been done, what is in progress\n\nKeep the summary under 500 tokens. Focus on information that helps continue the conversation — not a recap of what was said, but what matters going forward."
+					}
+				],
+				"tools": []
+			}
+		],
+		"turns": [
+			{
+				"model_id": "route-a",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			},
+			{
+				"model_id": "route-a",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			}
+		],
+		"messages": [
+			{
+				"role": "user",
+				"content": "hello",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "user",
+				"content": "also check the logs",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "tool_call",
+				"content": "[{\"type\":\"tool_use\",\"id\":\"call-1\",\"name\":\"no_such_tool\",\"input\":{}}]",
+				"model_id": "route-a",
+				"tool_name": null
+			},
+			{
+				"role": "tool_result",
+				"content": "Error: unknown tool \"no_such_tool\". Use the bash tool with {\"command\": \"no_such_tool ...\"}\n\n[duration: <d>]",
+				"model_id": "route-a",
+				"tool_name": "call-1"
+			},
+			{
+				"role": "assistant",
+				"content": "Done.",
+				"model_id": "route-a",
+				"tool_name": null
+			}
+		]
+	},
+	"inline substitute": {
+		"result": {
+			"messagesCreated": 1,
+			"toolCallsMade": 0,
+			"filesChanged": 0,
+			"outcome": "completed"
+		},
+		"resolution": {
+			"kind": "local",
+			"modelId": "route-b"
+		},
+		"resolutions": [
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "m2",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"sameLogicalModelOnly": true
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-b",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "route-b",
+				"requirements": null,
+				"prefs": null,
+				"result": {
+					"kind": "local",
+					"modelId": "route-b",
+					"reason": null,
+					"turnMode": null
+				}
+			}
+		],
+		"requests": [
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "b",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-b\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n<friction untriaged=\"1\" top=\"Model m&lt;n&gt; refused (cyber); substituted m&lt;n&gt;\"/>\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "b",
+				"messages": [
+					{
+						"role": "user",
+						"content": "Here is the beginning of a conversation thread:\n\n[user] hello\n[assistant] Done.\n\nWrite an initial summary covering:\n- GOAL: What is the user trying to accomplish?\n- KEY CONTEXT: Important decisions, constraints, or discoveries\n- CURRENT STATE: What has been done, what is in progress\n\nKeep the summary under 500 tokens. Focus on information that helps continue the conversation — not a recap of what was said, but what matters going forward."
+					}
+				],
+				"tools": []
+			}
+		],
+		"turns": [
+			{
+				"model_id": "route-b",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			}
+		],
+		"messages": [
+			{
+				"role": "user",
+				"content": "hello",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "assistant",
+				"content": "Done.",
+				"model_id": "route-b",
+				"tool_name": null
+			}
+		]
+	},
+	"wait for an unavailable route": {
+		"result": {
+			"messagesCreated": 1,
+			"toolCallsMade": 0,
+			"filesChanged": 0,
+			"outcome": "completed"
+		},
+		"resolution": {
+			"kind": "local",
+			"modelId": "route-a"
+		},
+		"resolutions": [
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "error",
+					"modelId": null,
+					"reason": "transient-unavailable",
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "error",
+					"modelId": null,
+					"reason": "transient-unavailable",
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "route-a",
+				"requirements": null,
+				"prefs": null,
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			}
+		],
+		"requests": [
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "Here is the beginning of a conversation thread:\n\n[user] hello\n[assistant] Done.\n\nWrite an initial summary covering:\n- GOAL: What is the user trying to accomplish?\n- KEY CONTEXT: Important decisions, constraints, or discoveries\n- CURRENT STATE: What has been done, what is in progress\n\nKeep the summary under 500 tokens. Focus on information that helps continue the conversation — not a recap of what was said, but what matters going forward."
+					}
+				],
+				"tools": []
+			}
+		],
+		"turns": [
+			{
+				"model_id": "route-a",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			}
+		],
+		"messages": [
+			{
+				"role": "user",
+				"content": "hello",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "assistant",
+				"content": "Done.",
+				"model_id": "route-a",
+				"tool_name": null
+			}
+		]
+	},
+	"model hint changed at a turn boundary": {
+		"result": {
+			"messagesCreated": 3,
+			"toolCallsMade": 1,
+			"filesChanged": 0,
+			"outcome": "completed"
+		},
+		"resolution": {
+			"kind": "local",
+			"modelId": "route-b"
+		},
+		"resolutions": [
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "m2",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-b",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "route-b",
+				"requirements": null,
+				"prefs": null,
+				"result": {
+					"kind": "local",
+					"modelId": "route-b",
+					"reason": null,
+					"turnMode": null
+				}
+			}
+		],
+		"requests": [
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "b",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "tool_call",
+						"content": "[{\"type\":\"tool_use\",\"id\":\"call-1\",\"name\":\"no_such_tool\",\"input\":{}}]",
+						"model_id": "route-a",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "tool_result",
+						"content": "Error: unknown tool \"no_such_tool\". Use the bash tool with {\"command\": \"no_such_tool ...\"}\n\n[duration: <d>]",
+						"model_id": "route-a",
+						"host_origin": "site-local",
+						"tool_use_id": "call-1"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-b\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "b",
+				"messages": [
+					{
+						"role": "user",
+						"content": "Here is the beginning of a conversation thread:\n\n[user] hello\n[tool_call: no_such_tool]\n[Tool result: Error: unknown tool \"no_such_tool\". Use the bash tool with {\"command\": \"no_such_tool ...\"}\n\n[duration: <d>]]\n[assistant] Done.\n\nWrite an initial summary covering:\n- GOAL: What is the user trying to accomplish?\n- KEY CONTEXT: Important decisions, constraints, or discoveries\n- CURRENT STATE: What has been done, what is in progress\n\nKeep the summary under 500 tokens. Focus on information that helps continue the conversation — not a recap of what was said, but what matters going forward."
+					}
+				],
+				"tools": []
+			}
+		],
+		"turns": [
+			{
+				"model_id": "route-a",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			},
+			{
+				"model_id": "route-b",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			}
+		],
+		"messages": [
+			{
+				"role": "user",
+				"content": "hello",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "tool_call",
+				"content": "[{\"type\":\"tool_use\",\"id\":\"call-1\",\"name\":\"no_such_tool\",\"input\":{}}]",
+				"model_id": "route-a",
+				"tool_name": null
+			},
+			{
+				"role": "tool_result",
+				"content": "Error: unknown tool \"no_such_tool\". Use the bash tool with {\"command\": \"no_such_tool ...\"}\n\n[duration: <d>]",
+				"model_id": "route-a",
+				"tool_name": "call-1"
+			},
+			{
+				"role": "assistant",
+				"content": "Done.",
+				"model_id": "route-b",
+				"tool_name": null
+			}
+		]
+	},
+	"context overflow walks to a larger window": {
+		"result": {
+			"messagesCreated": 1,
+			"toolCallsMade": 0,
+			"filesChanged": 0,
+			"outcome": "completed"
+		},
+		"resolution": {
+			"kind": "local",
+			"modelId": "route-b"
+		},
+		"resolutions": [
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"excludeRouteIds": ["route-a"],
+					"sameLogicalModelOnly": true
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-b",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "route-b",
+				"requirements": null,
+				"prefs": null,
+				"result": {
+					"kind": "local",
+					"modelId": "route-b",
+					"reason": null,
+					"turnMode": null
+				}
+			}
+		],
+		"requests": [
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "b",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-b\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "b",
+				"messages": [
+					{
+						"role": "user",
+						"content": "Here is the beginning of a conversation thread:\n\n[user] hello\n[assistant] Done.\n\nWrite an initial summary covering:\n- GOAL: What is the user trying to accomplish?\n- KEY CONTEXT: Important decisions, constraints, or discoveries\n- CURRENT STATE: What has been done, what is in progress\n\nKeep the summary under 500 tokens. Focus on information that helps continue the conversation — not a recap of what was said, but what matters going forward."
+					}
+				],
+				"tools": []
+			}
+		],
+		"turns": [
+			{
+				"model_id": "route-b",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			}
+		],
+		"messages": [
+			{
+				"role": "user",
+				"content": "hello",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "assistant",
+				"content": "Done.",
+				"model_id": "route-b",
+				"tool_name": null
+			}
+		]
+	},
+	"workspace over its memory threshold": {
+		"result": {
+			"messagesCreated": 4,
+			"toolCallsMade": 1,
+			"filesChanged": 0,
+			"outcome": "completed"
+		},
+		"resolution": {
+			"kind": "local",
+			"modelId": "route-a"
+		},
+		"resolutions": [
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "route-a",
+				"requirements": null,
+				"prefs": null,
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			}
+		],
+		"requests": [
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "tool_call",
+						"content": [
+							{
+								"type": "tool_use",
+								"id": "call-1",
+								"name": "no_such_tool",
+								"input": {}
+							}
+						]
+					},
+					{
+						"role": "tool_result",
+						"content": "Error: unknown tool \"no_such_tool\". Use the bash tool with {\"command\": \"no_such_tool ...\"}\n\n[duration: <d>]",
+						"tool_use_id": "call-1"
+					},
+					{
+						"role": "developer",
+						"content": "[Workspace memory] Files added to the bms workspace since this host started total 60 MiB, over its 50 MiB in-memory limit. Delete files you no longer need (for example `rm -rf` on build trees under /tmp) before writing more: the next tool round that adds to the workspace will stop this turn."
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "Here is the beginning of a conversation thread:\n\n[user] hello\n[tool_call: no_such_tool]\n[Tool result: Error: unknown tool \"no_such_tool\". Use the bash tool with {\"command\": \"no_such_tool ...\"}\n\n[duration: <d>]]\n[assistant] Done.\n\nWrite an initial summary covering:\n- GOAL: What is the user trying to accomplish?\n- KEY CONTEXT: Important decisions, constraints, or discoveries\n- CURRENT STATE: What has been done, what is in progress\n\nKeep the summary under 500 tokens. Focus on information that helps continue the conversation — not a recap of what was said, but what matters going forward."
+					}
+				],
+				"tools": []
+			}
+		],
+		"turns": [
+			{
+				"model_id": "route-a",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			},
+			{
+				"model_id": "route-a",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			}
+		],
+		"messages": [
+			{
+				"role": "user",
+				"content": "hello",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "tool_call",
+				"content": "[{\"type\":\"tool_use\",\"id\":\"call-1\",\"name\":\"no_such_tool\",\"input\":{}}]",
+				"model_id": "route-a",
+				"tool_name": null
+			},
+			{
+				"role": "tool_result",
+				"content": "Error: unknown tool \"no_such_tool\". Use the bash tool with {\"command\": \"no_such_tool ...\"}\n\n[duration: <d>]",
+				"model_id": "route-a",
+				"tool_name": "call-1"
+			},
+			{
+				"role": "developer",
+				"content": "[Workspace memory] Files added to the bms workspace since this host started total 60 MiB, over its 50 MiB in-memory limit. Delete files you no longer need (for example `rm -rf` on build trees under /tmp) before writing more: the next tool round that adds to the workspace will stop this turn.",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "assistant",
+				"content": "Done.",
+				"model_id": "route-a",
+				"tool_name": null
+			}
+		]
+	},
+	"parked run resumed after a restart": {
+		"result": {
+			"messagesCreated": 1,
+			"toolCallsMade": 0,
+			"filesChanged": 0,
+			"outcome": "parked"
+		},
+		"resolution": {
+			"kind": "local",
+			"modelId": "route-a"
+		},
+		"resolutions": [
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"excludeRouteIds": [],
+					"sameLogicalModelOnly": true
+				},
+				"result": {
+					"kind": "error",
+					"modelId": null,
+					"reason": "transient-unavailable",
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "route-a",
+				"requirements": null,
+				"prefs": null,
+				"result": {
+					"kind": "error",
+					"modelId": null,
+					"reason": "transient-unavailable",
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "m1",
+				"requirements": {
+					"agent_loop": true
+				},
+				"prefs": {
+					"claimTrial": true,
+					"effort": {},
+					"onStickyUnresolvable": "<fn>",
+					"pin": null,
+					"threadId": "thread-1"
+				},
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			},
+			{
+				"hint": "route-a",
+				"requirements": null,
+				"prefs": null,
+				"result": {
+					"kind": "local",
+					"modelId": "route-a",
+					"reason": null,
+					"turnMode": null
+				}
+			}
+		],
+		"requests": [
+			{
+				"route": "a",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "a-restarted",
+				"messages": [
+					{
+						"role": "user",
+						"content": "<user-message sent=\"Jan 1, 00:00 UTC\">\nhello\n</user-message>",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "[Usage limit] m1 hit its usage limit on route route-a and no other route serves it. The turn is parked until the limit resets at <time>; it resumes automatically at <time>. Send a message or switch models to override.",
+						"host_origin": "site-local"
+					},
+					{
+						"role": "developer",
+						"content": "<volatile-context half=\"varying\" note=\"Internal operational state, refreshed each turn. Don&apos;t mention or quote this to the user unless it&apos;s directly relevant to their request; when it is, treat these as pointers and confirm against the canonical source (query the DB, read the file) before relying on them.\">\n<identity user-id=\"u\" thread-id=\"thread-1\"/>\nCurrent Model: route-a\n<live-state sources=\"Current-thread event payloads live in your tool_results below; sibling-thread content via query against threads.summary; task results via query against tasks.result.\">\n</live-state>\n</volatile-context>"
+					}
+				],
+				"tools": []
+			},
+			{
+				"route": "a-restarted",
+				"messages": [
+					{
+						"role": "user",
+						"content": "Here is the beginning of a conversation thread:\n\n[user] hello\n[assistant] Done.\n\nWrite an initial summary covering:\n- GOAL: What is the user trying to accomplish?\n- KEY CONTEXT: Important decisions, constraints, or discoveries\n- CURRENT STATE: What has been done, what is in progress\n\nKeep the summary under 500 tokens. Focus on information that helps continue the conversation — not a recap of what was said, but what matters going forward."
+					}
+				],
+				"tools": []
+			}
+		],
+		"turns": [
+			{
+				"model_id": "route-a",
+				"tokens_in": 10,
+				"tokens_out": 5,
+				"status": "ok",
+				"route_id": null
+			}
+		],
+		"messages": [
+			{
+				"role": "user",
+				"content": "hello",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "developer",
+				"content": "[Usage limit] m1 hit its usage limit on route route-a and no other route serves it. The turn is parked until the limit resets at <time>; it resumes automatically at <time>. Send a message or switch models to override.",
+				"model_id": null,
+				"tool_name": null
+			},
+			{
+				"role": "assistant",
+				"content": "Done.",
+				"model_id": "route-a",
+				"tool_name": null
+			}
+		],
+		"restart": {
+			"parkedResumeFound": true,
+			"resumed": {
+				"messagesCreated": 1,
+				"toolCallsMade": 0,
+				"filesChanged": 0,
+				"outcome": "completed"
+			},
+			"tasks": [
+				{
+					"type": "deferred",
+					"status": "pending",
+					"max_runs": 1,
+					"thread_id": "thread-1"
+				}
+			]
+		}
+	}
+}

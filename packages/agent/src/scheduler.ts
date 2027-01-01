@@ -2238,7 +2238,7 @@ export class Scheduler {
 		leaseId: string,
 		error: string,
 		outcome:
-			| { kind: "soft error"; result: string; completedAt: string }
+			| { kind: "soft error"; result: string; completedAt: string; mayHaveRun?: boolean }
 			| { kind: "hard error" }
 			| { kind: "model validation failure"; park: boolean },
 	): number | null {
@@ -2257,9 +2257,12 @@ export class Scheduler {
 				}
 				const consecutiveFailures = (current.consecutive_failures ?? 0) + 1;
 				const park = outcome.kind === "model validation failure" && outcome.park;
-				const retry = park
-					? null
-					: getDeferredRetry(current, consecutiveFailures, this.config.retryBackoffMs);
+				// #1085: an external turn that may have run on its route host is never rerun.
+				const mayHaveRun = outcome.kind === "soft error" && outcome.mayHaveRun === true;
+				const retry =
+					park || mayHaveRun
+						? null
+						: getDeferredRetry(current, consecutiveFailures, this.config.retryBackoffMs);
 				const nextRunAt = park
 					? null
 					: current.type === "event"
@@ -3174,6 +3177,7 @@ export class Scheduler {
 							kind: "soft error",
 							result: resultStr,
 							completedAt,
+							mayHaveRun: result.mayHaveRun === true,
 						});
 						if (newConsecutiveFailures === null) {
 							schedulerOutcome = "lease_lost";

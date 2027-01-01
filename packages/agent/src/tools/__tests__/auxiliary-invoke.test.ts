@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { applySchema, auxPlaceholderText } from "@bound/core";
 import type { ToolContext } from "../../types";
+import { AUX_LOOP_ABORTED_KEY } from "../aux-dispatch-rejection";
 import { createAuxTool } from "../auxiliary";
 
 function getExecute(tool: ReturnType<typeof createAuxTool>) {
@@ -970,6 +971,49 @@ describe("invoke with background: true", () => {
 			const meta = seedOf();
 			expect(meta.foreground_parent).toBeUndefined();
 			expect(meta.foreground_report).toBeUndefined();
+		});
+
+		it("a stopped external turn is fatal to Yard and stores its report so recovery never reruns it", async () => {
+			const exec = getExecute(
+				createAuxTool({
+					...ctx,
+					auxLoopRunner: async () => ({
+						summary: "",
+						error: "auxiliary agent loop was aborted: external turn stopped",
+						aborted: true,
+						mayHaveRun: true,
+					}),
+				}),
+			);
+			await exec({ action: "define", name: "tama", persona: "test" });
+			const out = (await exec(
+				{ action: "invoke", name: "tama", instructions: "go" },
+				"call-x",
+			)) as { content: string; metadata: Record<string, unknown> };
+			expect(out.metadata[AUX_LOOP_ABORTED_KEY]).toBe(true);
+			const meta = seedOf();
+			expect(meta.foreground_report).toEqual({ content: out.content, is_error: true });
+			expect(out.content).toContain("was aborted");
+		});
+
+		it("an ordinary aborted errand is fatal to Yard and stores no report, so recovery reruns it", async () => {
+			const exec = getExecute(
+				createAuxTool({
+					...ctx,
+					auxLoopRunner: async () => ({
+						summary: "",
+						error: "auxiliary agent loop was aborted",
+						aborted: true,
+					}),
+				}),
+			);
+			await exec({ action: "define", name: "tama", persona: "test" });
+			const out = (await exec(
+				{ action: "invoke", name: "tama", instructions: "go" },
+				"call-y",
+			)) as { content: string; metadata: Record<string, unknown> };
+			expect(out.metadata[AUX_LOOP_ABORTED_KEY]).toBe(true);
+			expect(seedOf().foreground_report).toBeUndefined();
 		});
 	});
 });

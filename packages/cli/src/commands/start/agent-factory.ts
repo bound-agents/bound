@@ -738,8 +738,16 @@ export function createAgentLoopFactory(
 						: loopResult.error,
 				...(loopResult.refusal !== undefined && { refusal: loopResult.refusal }),
 				// A parent-cancel abort is fatal to an enclosing Yard run: the typed
-				// flag lets the aux tool mark it so Yard stops dispatching waves.
-				...(loopResult.outcome === "aborted" ? { aborted: true } : {}),
+				// flag lets the aux tool mark it so Yard stops dispatching waves. An
+				// external turn that was stopped (#1085) is such a cancel too, but it may
+				// have run: `mayHaveRun` tells the aux tool to store the report so recovery
+				// never runs the errand again. Any other external turn that may have run
+				// (interrupted, timed out, erased, a hook throw) is a finished errand with
+				// its error, never `aborted`.
+				...(loopResult.outcome === "aborted" &&
+				(loopResult.mayHaveRun !== true || loopResult.externalTurn?.kind === "stopped")
+					? { aborted: true, ...(loopResult.mayHaveRun === true && { mayHaveRun: true }) }
+					: {}),
 			};
 		};
 

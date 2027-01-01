@@ -33,6 +33,16 @@ export interface LoopModelResolution {
 	unavailable?: { notice?: string; redrive: boolean };
 	/** Set when an abort or cancel ended resolution; the loop returns `aborted` without an alert. */
 	aborted?: boolean;
+	/**
+	 * Set on an error when the run already ended elsewhere (an external turn, #1085):
+	 * the loop returns this result as is, with no alert and no model request.
+	 */
+	endRun?: {
+		outcome: "completed" | "model-failed" | "aborted";
+		error?: string;
+		abortReason?: string;
+		mayHaveRun?: true;
+	};
 	// Context window for the resolved model, in tokens. When the base
 	// prepareFrame runs it uses this instead of a hardcoded fallback.
 	// undefined means "unknown" — the consumer applies its own default.

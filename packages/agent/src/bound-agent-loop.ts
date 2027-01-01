@@ -93,6 +93,11 @@ import {
 	getCandidateConfirmedWatermark,
 	segmentConfirmedMessages,
 } from "./delegation-segments";
+import {
+	type ExternalTurnHook,
+	type ExternalTurnRunResult,
+	externalTurnLoopEnd,
+} from "./external-turn-runner";
 import { trackFilePath } from "./file-thread-tracker";
 import { reportFriction } from "./friction";
 import { describeHeldDeletions } from "./held-deletions";
@@ -918,73 +923,35 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// (failover + substitution disabled). §5.3: an unpinned call resolves
 		// thread-sticky, reusing the thread's last ok route while it is warm+eligible.
 		const { logicalModel: hintedModel, pin } = parseModelHint(this.config.modelId);
-		const resolvePrefs = {
-			threadId: this.config.threadId,
-			pin,
-			claimTrial: true,
-			effort: this.effortRequest(),
-			onStickyUnresolvable: (info: { routeId: string; modelId: string }) => {
-				this.ctx.logger.warn("[agent-loop] Sticky route unresolvable; using ranked resolution", {
-					threadId: this.config.threadId,
-					...info,
-				});
-				this.reportFriction(
-					"sticky_route_unresolvable",
-					`Sticky route ${info.routeId} for model ${info.modelId} could not be resolved`,
-					"Ranked resolution served the requested model instead.",
-				);
-			},
-			// A rebuilt/re-resolved call inside an active failover chain never lands
-			// on a route the chain already consumed (sticky included).
-			...(this.failedRouteIds.size > 0 ? { excludeRouteIds: new Set(this.failedRouteIds) } : {}),
-		} as const;
-		this.lastModelResolution = resolveModel(
-			hintedModel,
-			this.modelRouter,
-			this.ctx.db,
-			this.ctx.siteId,
-			this.requirements,
-			resolvePrefs,
-		);
-		// A known model with no eligible route right now (stale relay host, every
-		// route in backoff, half-open trial slot taken, drained, or a warming
-		// self-configuring backend) is transient-unavailable. Wait here, at
-		// inference dispatch only, re-resolving until a route is eligible: route
-		// health promotes backoff to half_open at expiry and a trial release frees
-		// the slot, so each poll sees recovery directly. resolveModel() itself
-		// remains synchronous for startup, model listing, and validation. A
-		// hintless loop waits too: an omitted hint resolves the default afresh on
-		// every poll (#296). Abort and cancel() end the wait.
 		const waitBudgetMs = Math.min(this.inferenceTimeoutMs, MAX_MODEL_RECONNECT_WAIT_MS);
-		const waitAbort = new AbortController();
-		this.resolutionWaitAbort = waitAbort;
-		const onAbort = () => waitAbort.abort();
-		if (this.aborted || this.config.abortSignal?.aborted) waitAbort.abort();
-		this.config.abortSignal?.addEventListener("abort", onAbort, { once: true });
-		try {
-			this.lastModelResolution = await waitForModelResolution({
-				initial: this.lastModelResolution,
-				resolve: () =>
-					resolveModel(
-						hintedModel,
-						this.modelRouter,
-						this.ctx.db,
-						this.ctx.siteId,
-						this.requirements,
-						resolvePrefs,
-					),
-				timeoutMs: waitBudgetMs,
-				signal: waitAbort.signal,
-			});
-		} finally {
-			this.config.abortSignal?.removeEventListener("abort", onAbort);
-			this.resolutionWaitAbort = null;
+		// #1085 S5d: only a run's first resolution may ask for a whole turn, and only
+		// when the caller's hook admits one. Consumed here, so a changed hint, an inline
+		// substitute or a failover walk never carries it.
+		const hook = this.config.externalTurn;
+		const wholeTurn =
+			this.externalTurnPending && this.config.noTools !== true && hook?.admits() === true;
+		this.externalTurnPending = false;
+		let waitAborted = await this.resolveAndWait(hintedModel, pin, wholeTurn, waitBudgetMs);
+		if (wholeTurn && hook !== undefined && !waitAborted) {
+			const branch = await this.branchExternalTurn(hook, hintedModel, pin, waitBudgetMs);
+			if (branch.ended) {
+				this.externalTurnEnded = true;
+				return branch.ended;
+			}
+			waitAborted = branch.waitAborted;
 		}
-
-		this.trackClaimedTrial(this.lastModelResolution);
+		// An abort during or after a whole-turn resolution, or while a redirect came back,
+		// ends the run: an external pick must never reach prepareFrame or runTurn.
+		if (wholeTurn && (waitAborted || this.aborted || this.config.abortSignal?.aborted === true)) {
+			return { kind: "error", error: "Model resolution aborted", aborted: true };
+		}
+		// resolveAndWait always sets it; the guard restores the narrowing lost across the calls.
+		if (this.lastModelResolution === null) {
+			return { kind: "error", error: "Model resolution produced no result" };
+		}
 		const unresolved = this.lastModelResolution;
 		if (unresolved.kind === "error" && unresolved.reason === "transient-unavailable") {
-			if (waitAbort.signal.aborted) {
+			if (waitAborted) {
 				return { kind: "error", error: "Model resolution aborted", aborted: true };
 			}
 			// The wait ran out with the model still known but unroutable. This is not
@@ -1052,6 +1019,181 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		return this.lastModelResolution;
 	}
 
+	/** Set by `run()`; consumed by the run's first resolution (#1085 S5d). */
+	private externalTurnPending = false;
+	/** Set when the run ended through the hook; read by afterRun's summary selection. */
+	protected externalTurnEnded = false;
+
+	/**
+	 * The model whose backend runs this run's summary and memory extraction. After a run
+	 * that ended through an external turn this is the thread's requested model, resolved
+	 * afresh by the normal selection, never the run's external backend ID (#1085 S5d).
+	 */
+	protected summaryModelId(): string {
+		if (this.externalTurnEnded) return parseModelHint(this.config.modelId).logicalModel ?? "";
+		return getResolvedModelId(this.lastModelResolution, this.config.modelId ?? "");
+	}
+	/**
+	 * The external outcome of this run's hook, or null when the run never reached it.
+	 * The caller marks its `take` (or retires the owner's records) in the transaction
+	 * that ends the run; on `released` it touches nothing. A redirect followed by a
+	 * native run leaves the redirect here, whose `take` is still the caller's to mark.
+	 */
+	externalTurnOutcome: ExternalTurnRunResult | null = null;
+
+	/** One resolution plus its transient-unavailable wait; true when the wait was aborted. */
+	private async resolveAndWait(
+		hintedModel: ReturnType<typeof parseModelHint>["logicalModel"],
+		pin: ReturnType<typeof parseModelHint>["pin"],
+		wholeTurn: boolean,
+		waitBudgetMs: number,
+	): Promise<boolean> {
+		const requirements = wholeTurn ? { ...this.requirements, whole_turn: true } : this.requirements;
+		const resolvePrefs = {
+			threadId: this.config.threadId,
+			pin,
+			claimTrial: true,
+			effort: this.effortRequest(),
+			onStickyUnresolvable: (info: { routeId: string; modelId: string }) => {
+				this.ctx.logger.warn("[agent-loop] Sticky route unresolvable; using ranked resolution", {
+					threadId: this.config.threadId,
+					...info,
+				});
+				this.reportFriction(
+					"sticky_route_unresolvable",
+					`Sticky route ${info.routeId} for model ${info.modelId} could not be resolved`,
+					"Ranked resolution served the requested model instead.",
+				);
+			},
+			// A rebuilt/re-resolved call inside an active failover chain never lands
+			// on a route the chain already consumed (sticky included).
+			...(this.failedRouteIds.size > 0 ? { excludeRouteIds: new Set(this.failedRouteIds) } : {}),
+			...(wholeTurn ? { firstResolution: true as const } : {}),
+		} as const;
+		this.lastModelResolution = resolveModel(
+			hintedModel,
+			this.modelRouter,
+			this.ctx.db,
+			this.ctx.siteId,
+			requirements,
+			resolvePrefs,
+		);
+		// A known model with no eligible route right now (stale relay host, every
+		// route in backoff, half-open trial slot taken, drained, or a warming
+		// self-configuring backend) is transient-unavailable. Wait here, at
+		// inference dispatch only, re-resolving until a route is eligible: route
+		// health promotes backoff to half_open at expiry and a trial release frees
+		// the slot, so each poll sees recovery directly. resolveModel() itself
+		// remains synchronous for startup, model listing, and validation. A
+		// hintless loop waits too: an omitted hint resolves the default afresh on
+		// every poll (#296). Abort and cancel() end the wait.
+		const waitAbort = new AbortController();
+		this.resolutionWaitAbort = waitAbort;
+		const onAbort = () => waitAbort.abort();
+		if (this.aborted || this.config.abortSignal?.aborted) waitAbort.abort();
+		this.config.abortSignal?.addEventListener("abort", onAbort, { once: true });
+		try {
+			this.lastModelResolution = await waitForModelResolution({
+				initial: this.lastModelResolution,
+				resolve: () =>
+					resolveModel(
+						hintedModel,
+						this.modelRouter,
+						this.ctx.db,
+						this.ctx.siteId,
+						requirements,
+						resolvePrefs,
+					),
+				timeoutMs: waitBudgetMs,
+				signal: waitAbort.signal,
+			});
+		} finally {
+			this.config.abortSignal?.removeEventListener("abort", onAbort);
+			this.resolutionWaitAbort = null;
+		}
+		this.trackClaimedTrial(this.lastModelResolution);
+		return waitAbort.signal.aborted;
+	}
+
+	/**
+	 * #1085 S5d (R-ET70, D9-2): the run's first resolution asked for a whole turn. A
+	 * native pick continues as today. An external pick whose route host fails the path
+	 * gate resolves again without the flag. Otherwise the hook runs the turn and its
+	 * outcome ends the run, with no model request. One redirect resolves once more with
+	 * the route excluded (by RouteId, or by route host when the record names none) and
+	 * hands `redirectedFrom` to the next external attempt.
+	 */
+	private async branchExternalTurn(
+		hook: ExternalTurnHook,
+		hintedModel: ReturnType<typeof parseModelHint>["logicalModel"],
+		pin: ReturnType<typeof parseModelHint>["pin"],
+		waitBudgetMs: number,
+	): Promise<{
+		ended?: LoopModelResolution & { kind: "error"; error: string };
+		waitAborted: boolean;
+	}> {
+		let redirected = false;
+		let redirectedFrom: string | null | undefined;
+		let excludedSite: string | null = null;
+		for (;;) {
+			const res = this.lastModelResolution;
+			if (res === null) return { waitAborted: false };
+			if (res.kind === "error" || res.turnMode !== "external") return { waitAborted: false };
+			const routeSiteId =
+				res.kind === "local" ? this.ctx.siteId : (res.hosts[0]?.site_id ?? this.ctx.siteId);
+			if (routeSiteId === excludedSite || !hook.pathSupported(routeSiteId)) {
+				return { waitAborted: await this.resolveAndWait(hintedModel, pin, false, waitBudgetMs) };
+			}
+			const routeId = getResolvedRouteId(res, (id) => this.modelRouter.getRouteId(id));
+			// The external turn settles no route health: release a claimed trial slot.
+			this.trackClaimedTrial(null);
+			let outcome: ExternalTurnRunResult;
+			try {
+				outcome = await hook.run({
+					resolution: res,
+					routeId,
+					routeSiteId,
+					redirected,
+					redirectedFrom,
+				});
+			} catch (error) {
+				// A wake may already be queued: end the run with no retry and no native turn,
+				// and leave the send record as it is for a resume. IDs only, never turn text.
+				this.ctx.logger.error("[agent-loop] external turn hook threw; run ended", {
+					threadId: this.config.threadId,
+					routeId,
+					routeSiteId,
+					redirected,
+					errorName: error instanceof Error ? error.name : typeof error,
+				});
+				const end = {
+					outcome: "aborted" as const,
+					error: "External turn could not be run; it may have run on the route host",
+					abortReason: "external turn threw",
+					mayHaveRun: true as const,
+				};
+				return { ended: { kind: "error", error: end.error, endRun: end }, waitAborted: false };
+			}
+			this.externalTurnOutcome = outcome;
+			if (outcome.kind === "redirect" && !redirected) {
+				redirected = true;
+				redirectedFrom = outcome.take;
+				if (outcome.routeId !== null) this.failedRouteIds.add(outcome.routeId);
+				else excludedSite = routeSiteId;
+				if (this.aborted || this.config.abortSignal?.aborted === true) return { waitAborted: true };
+				if (await this.resolveAndWait(hintedModel, pin, true, waitBudgetMs)) {
+					return { waitAborted: true };
+				}
+				continue;
+			}
+			const end = externalTurnLoopEnd(outcome);
+			return {
+				ended: { kind: "error", error: end.error ?? `external turn ${outcome.kind}`, endRun: end },
+				waitAborted: false,
+			};
+		}
+	}
+
 	/**
 	 * The operator changed the thread's model hint at a turn boundary: the
 	 * request no longer asks for the model a substitute was standing in for.
@@ -1111,6 +1253,10 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		const result = super.result({
 			filesChanged: this.filesChanged,
 			...(this.finalRefusal !== null && { refusal: this.finalRefusal }),
+			// #1085 S5d: kind and take only, so no wake text reaches a caller's result.
+			...(this.externalTurnOutcome !== null && {
+				externalTurn: { kind: this.externalTurnOutcome.kind, take: this.externalTurnOutcome.take },
+			}),
 			...extra,
 		});
 		this.finalRefusal = null;
@@ -3939,6 +4085,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				error: formatError(error),
 			});
 		}
+		this.externalTurnPending = true;
+		this.externalTurnOutcome = null;
+		this.externalTurnEnded = false;
 		return super.run();
 	}
 

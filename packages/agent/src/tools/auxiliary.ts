@@ -542,9 +542,17 @@ async function handleInvoke(
 				// same Yard tree would abort the same way, so the typed marker tells
 				// Yard to end the run instead of settling it as a catchable error.
 				// No report is stored: an abort at shutdown is what recovery reruns (#1082).
+				// A stopped external turn may have run (#1085): its report is stored, so
+				// recovery delivers it instead of running the errand again.
 				const reason = result.error ?? "parent loop was aborted";
+				const content = `Error: auxiliary agent '${input.name}' was aborted: ${reason}`;
+				if (recoverable && result.mayHaveRun === true) {
+					settleForegroundSeed(ctx, messageId, {
+						foreground_report: { content, is_error: true },
+					});
+				}
 				return {
-					content: `Error: auxiliary agent '${input.name}' was aborted: ${reason}`,
+					content,
 					metadata: {
 						aux_thread: threadId,
 						[AUX_LOOP_ABORTED_KEY]: true,

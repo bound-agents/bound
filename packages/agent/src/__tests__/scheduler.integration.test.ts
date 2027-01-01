@@ -8,6 +8,7 @@ import type { AgentLoopResult } from "@bound/agent";
 import { applySchema, type createAppContext, createDatabase } from "@bound/core";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
+import { externalTurnLoopEnd } from "../external-turn-runner";
 import { Scheduler } from "../scheduler";
 import { ownFixtureTasksAsSystem, sleep, waitFor } from "./helpers";
 
@@ -669,6 +670,123 @@ describe("Scheduler Integration", () => {
 		expect(runCount).toBe(2);
 		// consecutive_failures resets to 0 on success
 		expect(finalTask?.consecutive_failures).toBe(0);
+	}, 5_000);
+
+	it("never auto-retries a deferred task whose external turn may have run (#1085)", async () => {
+		const taskId = randomUUID();
+		const now = new Date();
+		const pastTime = new Date(now.getTime() - 60000).toISOString();
+		const nowStr = now.toISOString();
+		const operatorUserId = require("@bound/shared").deterministicUUID(
+			require("@bound/shared").BOUND_NAMESPACE,
+			"test",
+		);
+		db.exec(`
+			INSERT OR IGNORE INTO users (id, display_name, platform_ids, first_seen_at, modified_at, deleted)
+			VALUES ('${operatorUserId}', 'Test Operator', NULL, '${nowStr}', '${nowStr}', 0)
+		`);
+		db.exec(`
+			INSERT INTO tasks (
+				id, type, status, trigger_spec, payload, thread_id,
+				claimed_by, claimed_at, lease_id, next_run_at, last_run_at,
+				run_count, max_runs, requires, model_hint, no_history,
+				inject_mode, depends_on, require_success, alert_threshold,
+				consecutive_failures, event_depth, no_quiescence,
+				heartbeat_at, result, error, created_at, created_by, modified_at, deleted
+			) VALUES (
+				'${taskId}', 'deferred', 'pending', 'in 10m', NULL, NULL,
+				NULL, NULL, NULL, '${pastTime}', NULL,
+				0, NULL, NULL, NULL, 0,
+				'status', NULL, 0, 5,
+				0, 0, 0,
+				NULL, NULL, NULL, '${nowStr}', 'system', '${nowStr}', 0
+			)
+		`);
+		let runCount = 0;
+		const agentLoopFactory = (): { run: () => Promise<AgentLoopResult> } => ({
+			run: async (): Promise<AgentLoopResult> => {
+				runCount++;
+				return {
+					messagesCreated: 0,
+					toolCallsMade: 0,
+					filesChanged: 0,
+					outcome: "aborted",
+					error: "External turn interrupted; it may have run on the route host",
+					abortReason: "external turn interrupted",
+					mayHaveRun: true,
+				};
+			},
+		});
+		const scheduler = new Scheduler(appContext as any, agentLoopFactory, {
+			retryBackoffMs: 50,
+			basePollIntervalMs: 20,
+		});
+		const { stop } = scheduler.start(20);
+		await waitFor(
+			() =>
+				(db.query("SELECT status FROM tasks WHERE id = ?").get(taskId) as { status: string } | null)
+					?.status === "failed",
+			{ message: "deferred task did not fail", timeoutMs: 3000 },
+		);
+		// Several poll intervals past the retry backoff: no second run.
+		await new Promise((r) => setTimeout(r, 300));
+		stop();
+		const row = db.query("SELECT status, next_run_at FROM tasks WHERE id = ?").get(taskId) as {
+			status: string;
+		};
+		expect(row.status).toBe("failed");
+		expect(runCount).toBe(1);
+	}, 5_000);
+
+	it("an external turn stopped by a user or cancel ends as a native cancel: no failure, no rerun (#1085)", async () => {
+		const taskId = randomUUID();
+		const now = new Date();
+		const pastTime = new Date(now.getTime() - 60000).toISOString();
+		const nowStr = now.toISOString();
+		db.exec(`
+			INSERT INTO tasks (
+				id, type, status, trigger_spec, payload, thread_id,
+				claimed_by, claimed_at, lease_id, next_run_at, last_run_at,
+				run_count, max_runs, requires, model_hint, no_history,
+				inject_mode, depends_on, require_success, alert_threshold,
+				consecutive_failures, event_depth, no_quiescence,
+				heartbeat_at, result, error, created_at, created_by, modified_at, deleted
+			) VALUES (
+				'${taskId}', 'deferred', 'pending', 'in 10m', NULL, NULL,
+				NULL, NULL, NULL, '${pastTime}', NULL,
+				0, NULL, NULL, NULL, 0,
+				'status', NULL, 0, 5,
+				0, 0, 0,
+				NULL, NULL, NULL, '${nowStr}', 'system', '${nowStr}', 0
+			)
+		`);
+		let runCount = 0;
+		const end = externalTurnLoopEnd({ kind: "stopped", wakeId: "w", take: "w" });
+		const agentLoopFactory = (): { run: () => Promise<AgentLoopResult> } => ({
+			run: async (): Promise<AgentLoopResult> => {
+				runCount++;
+				return { messagesCreated: 0, toolCallsMade: 0, filesChanged: 0, ...end };
+			},
+		});
+		const scheduler = new Scheduler(appContext as any, agentLoopFactory, {
+			retryBackoffMs: 50,
+			basePollIntervalMs: 20,
+		});
+		const { stop } = scheduler.start(20);
+		await waitFor(
+			() =>
+				(db.query("SELECT status FROM tasks WHERE id = ?").get(taskId) as { status: string } | null)
+					?.status === "completed",
+			{ message: "stopped task did not end", timeoutMs: 3000 },
+		);
+		await new Promise((r) => setTimeout(r, 300));
+		stop();
+		const row = db
+			.query("SELECT status, consecutive_failures, error FROM tasks WHERE id = ?")
+			.get(taskId) as { status: string; consecutive_failures: number; error: string | null };
+		// The completion path writes error '' (scheduler.ts 3222), as for any completed run.
+		expect(row).toEqual({ status: "completed", consecutive_failures: 0, error: "" });
+		expect(runCount).toBe(1);
 	}, 5_000);
 
 	it("stops retrying deferred tasks after DEFERRED_MAX_RETRIES", async () => {

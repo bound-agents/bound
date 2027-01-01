@@ -388,6 +388,10 @@ export abstract class ModularAgentLoop {
 			this.resetResilienceState();
 			await this.beforeRun();
 			const resolution = await this.resolveModel();
+			if (resolution.kind === "error" && resolution.endRun) {
+				result = this.result(resolution.endRun);
+				return result;
+			}
 			if (resolution.kind === "error" && resolution.aborted) {
 				result = this.result({ outcome: "aborted" });
 				return result;

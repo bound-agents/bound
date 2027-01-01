@@ -12,6 +12,7 @@ import {
 	readExternalWakeSend,
 } from "@bound/core";
 import { buildAndQueueExternalWake, type ExternalWakeBuildInput } from "./external-wake-builder";
+import type { ModelResolution } from "./model-resolution";
 
 type ExternalWakeAnswerLogger = Parameters<typeof awaitExternalWakeRun>[3];
 
@@ -297,6 +298,117 @@ export async function runExternalTurn(input: ExternalTurnRunInput): Promise<Exte
 				return { kind: outcome.outcome, wakeId, take: wakeId };
 			case "aborted":
 				return { kind: "released", wakeId, take: null };
+		}
+	}
+}
+
+/** What the loop hands the hook for one external attempt (step 9 S5d). */
+export interface ExternalTurnHookInput {
+	/** The run's resolution of the external route. */
+	resolution: Exclude<ModelResolution, { kind: "error" }>;
+	/** The route's RouteId; null when the resolution names none. */
+	routeId: string | null;
+	/** The route host (this host for a local route). */
+	routeSiteId: string;
+	/** True on the one attempt after a redirect: pass it as `redirected`. */
+	redirected: boolean;
+	/** The redirect's `take`: pass it as `redirectedFrom` (undefined before a redirect). */
+	redirectedFrom: string | null | undefined;
+}
+
+/**
+ * Injected into a loop (`AgentLoopConfig.externalTurn`) by the caller that owns a run
+ * (S5e tasks, S5f aux runs, S5g message turns). Absent, a run never asks for a whole
+ * turn and resolves exactly as before.
+ *
+ * - `admits`: checked once, before the run's first resolution. False keeps the
+ *   `whole_turn` flag off that resolution. Callers return false while
+ *   `EXTERNAL_WAKE_MIN_VERSION` is null (no path can pass).
+ * - `pathSupported`: `externalWakePathSupported` for the resolved route host (with the
+ *   caller's hub). False resolves again without the flag, as today.
+ * - `run`: `runExternalTurn` with the caller's kind, owner, deadline, signals,
+ *   `requestStop`, probe and gate, plus `redirected` / `redirectedFrom` from the input.
+ *
+ * The loop never marks or retires a wake: after `run()` the caller reads
+ * `AgentLoopResult.externalTurn` (kind and `take`) and marks `take` (or retires the
+ * owner's records) in the transaction that ends the run; on `released` it touches nothing.
+ *
+ * Caller contract (S5e tasks, S5f aux runs, S5g message turns):
+ * - `mayHaveRun` with no `externalTurn`, or with `externalTurn.kind === "redirect"`:
+ *   the hook threw (a redirect then a throw on the one attempt after it carries the
+ *   redirect's `take`). Mark only that redirect's `take`; never retire the owner's
+ *   records; leave every other record as it is. The caller must not let a later
+ *   occurrence of the same owner (the next cron or heartbeat firing, the next event
+ *   intake) resume that record and report its answer as its own: a resume is for the
+ *   same occurrence only.
+ * - `externalTurn.kind === "released"`: the turn is still running on the route host.
+ *   Never record the run as completed (no status, result, run_count or failure
+ *   counter write); leave the row for the occurrence that resumes it. The scheduler
+ *   records an `aborted` run as completed today: the task slice (S5e) must change that.
+ * - `mayHaveRun`: no automatic rerun of this occurrence (no deferred retry, no aux
+ *   recovery rerun, no event re-arm on the intake this run held). Today an event
+ *   task's intake is claimed again within 60 s after such an end: S5e must settle it.
+ * - `externalTurn.kind === "stopped"` (aux runs): fatal to an enclosing Yard run as a
+ *   native parent cancel is (`aborted` plus `mayHaveRun`), with the report stored so
+ *   recovery delivers it and never reruns the errand. `interrupted`, `timed_out` and
+ *   `erased` are finished errands with an error.
+ * - Message turns (S5g): a `mayHaveRun` end is reported on the thread as the turn's
+ *   outcome; the thread executor never re-drives that turn, and a user's next message
+ *   starts a new turn.
+ */
+export interface ExternalTurnHook {
+	admits(): boolean;
+	pathSupported(routeSiteId: string): boolean;
+	run(input: ExternalTurnHookInput): Promise<ExternalTurnRunResult>;
+}
+
+/** Reasons that prove the route host never ran the turn (R-ET81, R-ET76). */
+const NOT_RUN_REASONS: ReadonlySet<string> = new Set<ExternalTurnNotAcceptedReason>([
+	"refused",
+	"dead_lettered",
+	"version_gate",
+	"build_refused",
+]);
+
+/**
+ * How an external outcome ends the loop run. `result`: completed (the route host wrote
+ * the turn). A failure known not to have run (refused, dead-lettered, version gate,
+ * build refusal, or a redirect the loop may not follow) is model-failed and handled as
+ * a model failure is today. A turn that may have run on the route host (a `failed` or
+ * `stale` answer, `interrupted`, `timed_out`, `stopped`, `erased`) carries
+ * `mayHaveRun`, so no scheduler, aux or loop path runs it again automatically.
+ * `released` ends the run aborted with nothing marked: the record is left for a resume.
+ */
+export function externalTurnLoopEnd(outcome: ExternalTurnRunResult): {
+	outcome: "completed" | "model-failed" | "aborted";
+	error?: string;
+	abortReason?: string;
+	mayHaveRun?: true;
+} {
+	switch (outcome.kind) {
+		case "result":
+			return { outcome: "completed" };
+		case "failed":
+		case "redirect": {
+			const error = `External turn failed (${outcome.reason})`;
+			return NOT_RUN_REASONS.has(outcome.reason)
+				? { outcome: "model-failed", error }
+				: { outcome: "model-failed", error, mayHaveRun: true };
+		}
+		case "released":
+			return { outcome: "aborted", abortReason: "external turn released" };
+		case "stopped":
+			// A user's stop or a cancel ends as a native cancel does: no error, so no
+			// failure is counted; mayHaveRun, so nothing reruns it.
+			return { outcome: "aborted", abortReason: "external turn stopped", mayHaveRun: true };
+		default: {
+			const what = outcome.kind === "timed_out" ? "timed out" : outcome.kind;
+			return {
+				outcome: "aborted",
+				error: `External turn ${what}; it may have run on the route host`,
+				abortReason: `external turn ${what}`,
+				mayHaveRun: true,
+			};
 		}
 	}
 }

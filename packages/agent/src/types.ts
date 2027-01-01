@@ -44,6 +44,11 @@ export interface AgentLoopConfig extends LoopAgentLoopConfig {
 	 * runs out of band; absent, such calls are refused with an error.
 	 */
 	backgroundTools?: import("./background-tools").BackgroundToolManager;
+	/**
+	 * #1085 step 9 S5d: hands a run whose first resolution lands on an admitted
+	 * external route to the caller's external-turn runner. Absent: unchanged runs.
+	 */
+	externalTurn?: import("./external-turn-runner").ExternalTurnHook;
 }
 
 export type {
@@ -167,6 +172,11 @@ export interface ToolContext {
 		notStarted?: boolean;
 		/** The errand's loop ended `aborted` because the parent loop was cancelled. */
 		aborted?: boolean;
+		/**
+		 * With `aborted`: the stop ended an external turn that may have run on its route
+		 * host (#1085). Still fatal to a Yard run, but the errand is never run again.
+		 */
+		mayHaveRun?: boolean;
 		/** Why a safety filter stopped the final reply. Not an error: the run is not repeated. */
 		refusal?: string;
 	}>;

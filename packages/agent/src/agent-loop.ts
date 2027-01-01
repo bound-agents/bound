@@ -14,7 +14,6 @@ import {
 	acquireSummaryBackendWithFallback,
 	convertDeltaMessages,
 	deltaRequiresColdReassembly,
-	getResolvedModelId,
 	hasOrphanedToolCall,
 	refreshModelHintAtTurnBoundary,
 } from "./agent-loop-utils";
@@ -279,7 +278,7 @@ export class MainAgentLoop extends BoundAgentLoop {
 	protected override async afterRun(): Promise<void> {
 		await super.afterRun();
 
-		const turnModelId = getResolvedModelId(this.lastModelResolution, this.config.modelId ?? "");
+		const turnModelId = this.summaryModelId();
 		const defaultModelId = this.modelRouter.getDefaultId();
 		const extractionBackend = acquireSummaryBackendWithFallback(
 			turnModelId,

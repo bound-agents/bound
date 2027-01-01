@@ -208,7 +208,30 @@ export interface AgentLoopResult {
 	 * counts as `completed` and sets no `error`, so a task is neither failed nor retried for it.
 	 */
 	refusal?: string;
+	/**
+	 * Set when the run ended on an external turn that may have run on its route host
+	 * (#1085): no caller may run it again automatically (no deferred retry, no aux rerun).
+	 */
+	mayHaveRun?: true;
+	/**
+	 * The outcome of the run's external turn hook (#1085), set whenever the hook returned
+	 * one, including a redirect that was followed by a native run. The caller marks `take`
+	 * (or retires the owner's records) in the transaction that ends the run; on `released`
+	 * it touches nothing. Only the kind and the wake id: never wake or turn text.
+	 */
+	externalTurn?: { kind: ExternalTurnEndKind; take: string | null };
 }
+
+/** The kinds of `ExternalTurnRunResult` (agent/external-turn-runner.ts), as the loop sees them. */
+export type ExternalTurnEndKind =
+	| "result"
+	| "redirect"
+	| "failed"
+	| "erased"
+	| "interrupted"
+	| "timed_out"
+	| "stopped"
+	| "released";
 
 export interface ToolAnnotations {
 	idempotent?: boolean;
