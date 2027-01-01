@@ -12,6 +12,7 @@ import {
 	hasConsumedDurableWork,
 	InvalidDurableWorkRowError,
 	insertDurableWork,
+	pruneConsumedDurableWork,
 	redriveTransferringDurableWork,
 	releaseProcessingIntakeDurableWork,
 	reopenConsumedIntakeDurableWork,
@@ -145,6 +146,31 @@ describe("reopenConsumedIntakeDurableWork", () => {
 		for (const id of ["before", "other-thread", "peer", "firing"]) {
 			expect(state(id)).toBe("consumed");
 		}
+	});
+});
+
+describe("pruneConsumedDurableWork", () => {
+	it("keeps what a held event task consumed in its current run, past the retention (#943)", () => {
+		db.run(
+			`INSERT INTO tasks (id, type, status, trigger_spec, thread_id, claimed_by, claimed_at, created_at, modified_at)
+			 VALUES ('task', 'event', 'running', 'webhook:x', 'thread', ?, ?, ?, ?)`,
+			[HERE, T2, T1, T2],
+		);
+		const intake = { kind: "webhook_intake", ref: "thread", state: "consumed" };
+		seed("earlier-run", { ...intake, consumedAt: T1 });
+		seed("at-start", { ...intake, consumedAt: T2 });
+		seed("mid-run", { ...intake, consumedAt: T3 });
+		seed("peer", { ...intake, target: PEER, consumedAt: T3 });
+		seed("other-thread", { ...intake, ref: "other", consumedAt: T3 });
+		seed("firing", { ...intake, kind: "task_fire", consumedAt: T3 });
+		const far = "9999-01-01T00:00:00.000Z";
+
+		expect(pruneConsumedDurableWork(db, far, far)).toBe(4);
+		expect(["at-start", "mid-run"].map(state)).toEqual(["consumed", "consumed"]);
+
+		// Once the run ends, the rows age out like any other.
+		db.run("UPDATE tasks SET status = 'pending', claimed_by = NULL, claimed_at = NULL");
+		expect(pruneConsumedDurableWork(db, far, far)).toBe(2);
 	});
 });
 

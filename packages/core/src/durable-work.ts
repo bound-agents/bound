@@ -1240,7 +1240,11 @@ export function reclassifyTransferExhaustedDeadLetters(
 	});
 }
 
-/** Retain consumed fences for one hour, and staged inference parts until their request expires. */
+/**
+ * Retain consumed fences for one hour, and staged inference parts until their request expires.
+ * Intake an event task's current run consumed stays while that host still holds the task, so
+ * restart recovery can reopen it however long the run took (#943).
+ */
 export function pruneConsumedDurableWork(
 	db: Database,
 	cutoff: string,
@@ -1252,8 +1256,12 @@ export function pruneConsumedDurableWork(
 		() =>
 			db.run(
 				`DELETE FROM durable_work WHERE claim_state = 'consumed' AND consumed_at IS NOT NULL AND consumed_at < ?
-				 AND (kind != 'inference_part' OR expires_at IS NULL OR expires_at <= ?)`,
-				[cutoff, now],
+				 AND (kind != 'inference_part' OR expires_at IS NULL OR expires_at <= ?)
+				 AND NOT (kind IN (${PASSIVE_INTAKE_KINDS.map(() => "?").join(", ")}) AND EXISTS (
+				   SELECT 1 FROM tasks WHERE tasks.thread_id = durable_work.ref_id
+				   AND tasks.claimed_by = durable_work.target_site_id AND tasks.status IN ('claimed', 'running')
+				   AND tasks.deleted = 0 AND tasks.claimed_at IS NOT NULL AND durable_work.consumed_at >= tasks.claimed_at))`,
+				[cutoff, now, ...PASSIVE_INTAKE_KINDS],
 			).changes,
 	);
 }

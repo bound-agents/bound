@@ -361,7 +361,7 @@ Freelist reclamation never runs on the startup path (#1039). `startPruningLoop` 
    - *`"single-host"` (no tracked peers or pending obligations):* Keeps the newest `100,000` `change_log` entries so history remains available if multi-host sync is enabled later, deleting older HLCs.
    - *`"multi-host"` (tracked peers or pending obligations):* Deletes only through the minimum safe outbound acknowledgement, including disconnected peers. A zero watermark pins pruning. There is no multi-host entry cap.
 2. **`pruneRelayCycles(db, 30)`:** Deletes local `relay_cycles` telemetry older than 30 days.
-3. **`pruneConsumedDurableWork(db, cutoff)`:** Deletes `consumed` `durable_work` rows older than 1 hour.
+3. **`pruneConsumedDurableWork(db, cutoff)`:** Deletes `consumed` `durable_work` rows older than 1 hour, except passive intake consumed by the current run of an event task its host still holds (#943).
 4. **Dead-letter cleanup:** `pruneMisfiledConsumedDeadLetters(db)` removes pre-fix consumed rows mis-classified as dead letters, and `pruneExpiredDeadLetters(db)` deletes `dead_letter` rows past `expires_at` (`dead_lettered_at + 7d`). Unclaimed `pending` rows are never age-pruned; operator cleanup goes through `boundctl workspool purge`.
 5. **Freelist reclamation:** Kicks the reclaimer, which starts a new paced backlog if pages were freed since the last one finished. It is a no-op while a backlog is in progress.
 

@@ -18,6 +18,7 @@ import {
 	insertDurableWork,
 	insertMessage,
 	insertRow,
+	pruneConsumedDurableWork,
 	recordTurn,
 	updateRow,
 } from "@bound/core";
@@ -1048,6 +1049,32 @@ describe("restart recovery limits", () => {
 		internals.tick();
 		await settle(scheduler);
 		expect(seen).toEqual({ runs: 1, delivered: 1 });
+	});
+
+	it("reopens an event's deliveries after a run longer than the consumed-row retention (#943)", async () => {
+		const configDir = await makeConfigDir();
+		const first = await boot(configDir);
+		const taskId = seedTask(first.ctx, "event");
+		const { scheduler, internals } = first.schedule((config) => {
+			config.eventWakeup?.fold(100_000);
+			return new Promise<AgentLoopResult>(() => {});
+		});
+		addIntake(first.ctx, taskId);
+		scheduler.onEvent(EVENT, {});
+		internals.tick();
+		await settle();
+		expect(readTask(first.ctx, taskId).status).toBe("running");
+		// The hourly prune runs while the run is still going, two hours in.
+		setSystemTime(new Date(Date.now() + 2 * 60 * MINUTE));
+		pruneConsumedDurableWork(first.ctx.db, new Date(Date.now() - 60 * MINUTE).toISOString());
+		first.crash();
+
+		const second = await boot(configDir);
+		expect(
+			second.ctx.db
+				.query("SELECT claim_state FROM durable_work WHERE kind = 'webhook_intake'")
+				.all(),
+		).toEqual([{ claim_state: "pending" }]);
 	});
 
 	for (const type of ["cron", "heartbeat"] as const) {

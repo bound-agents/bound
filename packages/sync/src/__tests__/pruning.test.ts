@@ -36,6 +36,11 @@ describe("pruning", () => {
 		addRecoveryFixtureSchema(db);
 
 		applyDurableWorkSchema(db);
+		// The consumed-row prune keeps intake a held event task's run consumed (#943).
+		db.run(`CREATE TABLE tasks (
+			id TEXT PRIMARY KEY, thread_id TEXT, claimed_by TEXT, claimed_at TEXT, status TEXT NOT NULL,
+			deleted INTEGER NOT NULL DEFAULT 0
+		)`);
 		db.exec(`
 			CREATE TABLE relay_cycles (
 				id INTEGER PRIMARY KEY AUTOINCREMENT, direction TEXT NOT NULL, peer_site_id TEXT NOT NULL,
