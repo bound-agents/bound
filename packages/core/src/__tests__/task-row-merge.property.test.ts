@@ -397,7 +397,15 @@ const copy: fc.Arbitrary<Row> = fc
 		return row;
 	});
 const legacyCopy: fc.Arbitrary<Row> = copy.map(stripKeys);
-const mixedCopy: fc.Arbitrary<Row> = fc.oneof(copy, legacyCopy);
+// A stored row written before the keys existed: SELECT * returns them as NULL.
+const nullKeys = (row: Row): Row => ({
+	...row,
+	...Object.fromEntries(
+		[...TASK_SETTINGS_KEY_COLUMNS, ...TASK_RUN_KEY_COLUMNS].map((c) => [c, null]),
+	),
+});
+const nulledCopy: fc.Arbitrary<Row> = copy.map(nullKeys);
+const mixedCopy: fc.Arbitrary<Row> = fc.oneof(copy, legacyCopy, nulledCopy);
 
 const algebraHolds = (merge: Merge, runs = 1500, rows = mixedCopy) => {
 	const result = fc.check(
@@ -420,8 +428,8 @@ describe("mergeTaskRows (#1112)", () => {
 	test("every tasks column belongs to exactly one group", () => {
 		const groups = [TASK_SETTINGS_COLUMNS, TASK_RUN_COLUMNS, TASK_FIXED_COLUMNS].flat() as string[];
 		expect(new Set(groups).size).toBe(groups.length);
-		expect([...groups].sort()).toEqual(Object.keys(BOUND_TABLE_COLUMNS.tasks).sort());
 		const keys = [...TASK_SETTINGS_KEY_COLUMNS, ...TASK_RUN_KEY_COLUMNS] as string[];
+		expect([...groups, ...keys].sort()).toEqual(Object.keys(BOUND_TABLE_COLUMNS.tasks).sort());
 		expect(keys.filter((k) => groups.includes(k))).toEqual([]);
 		expect(TASK_SETTINGS_COLUMNS as readonly string[]).toContain("thread_id");
 	});
@@ -474,6 +482,17 @@ describe("mergeTaskRows (#1112)", () => {
 		// null is a value, and a copy with no key columns at all is a legacy copy.
 		expect(() => mergeTaskRows(full, { ...full, thread_id: null })).not.toThrow();
 		expect(() => mergeTaskRows(full, stripKeys(full))).not.toThrow();
+	});
+
+	test("a stored row whose key columns are all NULL reads as a copy without keys", () => {
+		const full = { ...blank(), run_gen: 1, run_modified_at: "2027-01-01T00:05:00.000Z" };
+		const old = { ...blank(), status: "cancelled", modified_at: "2027-01-01T00:09:00.000Z" };
+		expect(isLegacyTaskRow(nullKeys(old))).toBe(true);
+		expect(mergeTaskRows(full, nullKeys(old))).toEqual(mergeTaskRows(full, stripKeys(old)));
+		expect(mergeTaskRows(nullKeys(old), full)).toEqual(mergeTaskRows(stripKeys(old), full));
+		// A mix of NULL and set keys is still refused.
+		expect(() => mergeTaskRows(full, { ...full, run_gen: null })).toThrow();
+		expect(isLegacyTaskRow({ ...full, run_gen: null })).toBe(false);
 	});
 
 	test("a non-finite number compares the same way in both directions", () => {

@@ -508,6 +508,11 @@ export const BOUND_TABLE_COLUMNS = {
 		system_prompt_addition: "text?",
 		allow_fallback: "integer",
 		owner_user_id: "text?",
+		settings_modified_at: "text?",
+		run_epoch: "integer?",
+		run_gen: "integer?",
+		run_gen_key: "text?",
+		run_modified_at: "text?",
 	},
 	threads: {
 		id: "text",

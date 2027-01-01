@@ -935,7 +935,12 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 			result          TEXT,
 			error           TEXT,
 			modified_at     TEXT NOT NULL,
-			deleted         INTEGER DEFAULT 0
+			deleted         INTEGER DEFAULT 0,
+			settings_modified_at TEXT,
+			run_epoch       INTEGER,
+			run_gen         INTEGER,
+			run_gen_key     TEXT,
+			run_modified_at TEXT
 		) STRICT
 	`);
 
@@ -2061,6 +2066,16 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 	// or the explicit system owner; never derived from a caller-supplied thread
 	// id. Legacy rows stay NULL and are resolved fail-closed by the scheduler.
 	ensureColumn(db, "tasks", "owner_user_id", "TEXT");
+
+	// Ordering keys of a task row's two column groups (#1112, task-row-merge.ts).
+	// No default and no backfill: a row written before them stays NULL, which the
+	// keyed merge reads as epoch 0, and gets keys on its next write. Adding them
+	// rewrites no row and logs nothing. Appended in the same order as CREATE.
+	ensureColumn(db, "tasks", "settings_modified_at", "TEXT");
+	ensureColumn(db, "tasks", "run_epoch", "INTEGER");
+	ensureColumn(db, "tasks", "run_gen", "INTEGER");
+	ensureColumn(db, "tasks", "run_gen_key", "TEXT");
+	ensureColumn(db, "tasks", "run_modified_at", "TEXT");
 
 	// deleted column on cluster_config — brings it under the soft-delete invariant
 	// (invariant #2). Existing rows default to live (0). Writers soft-delete via

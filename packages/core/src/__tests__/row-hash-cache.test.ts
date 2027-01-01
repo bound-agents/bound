@@ -235,6 +235,40 @@ describe("row state hash cache", () => {
 		expect(getCachedRowStateHashes(db, "semantic_memory", ["m1"]).cacheHitCount).toBe(1);
 	});
 
+	test("adding the tasks ordering keys (#1112) invalidates cached tasks hashes and bucket digests", () => {
+		using db = new Database(":memory:");
+		applySchema(db);
+		// Boot a pre-upgrade host whose tasks table predates the ordering keys.
+		for (const column of [
+			"settings_modified_at",
+			"run_epoch",
+			"run_gen",
+			"run_gen_key",
+			"run_modified_at",
+		])
+			db.run(`ALTER TABLE tasks DROP COLUMN ${column}`);
+		installRowHashInvalidationTriggers(db);
+		db.run(
+			"INSERT INTO tasks (id, type, status, trigger_spec, inject_mode, created_at, created_by, modified_at) VALUES ('k1', 'cron', 'pending', '0 * * * *', 'results', 'now', 'system', 'now')",
+		);
+		getCachedRowStateHashes(db, "tasks", ["k1"]);
+		computeTableBucketDigests(db, "tasks");
+		expect(getCachedRowStateHashes(db, "tasks", ["k1"]).cacheHitCount).toBe(1);
+
+		// The upgrade's ADD COLUMNs add five null keys to every row's canonical image
+		// without firing any row trigger.
+		applySchema(db);
+
+		const row = db.query("SELECT * FROM tasks WHERE id = 'k1'").get() as Record<string, unknown>;
+		expect("run_gen_key" in row).toBe(true);
+		const resolved = getCachedRowStateHashes(db, "tasks", ["k1"]);
+		expect(resolved.cacheMissCount).toBe(1);
+		expect(resolved.hashes.get("k1")).toBe(computeRowStateHash(row, "tasks"));
+		expect(computeTableBucketDigests(db, "tasks").digests).toEqual(
+			computeTableBucketDigests(db, "tasks", { force: true }).digests,
+		);
+	});
+
 	test("a cache with no recorded column set is discarded once, then kept warm across reboots", () => {
 		using db = createCoreTestDb();
 		db.run(

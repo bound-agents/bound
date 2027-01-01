@@ -12,6 +12,7 @@ import {
 	withEventLoopLabel,
 } from "@bound/shared";
 import { keepStoredRedaction } from "./redaction-merge";
+import { TASK_RUN_COLUMNS, TASK_SETTINGS_COLUMNS } from "./task-row-merge";
 import {
 	recordChangeLogPostcommitEvent,
 	recordChangeLogTransaction,
@@ -19,6 +20,132 @@ import {
 } from "./telemetry";
 
 type SqlBinding = string | number | bigint | boolean | null | Uint8Array;
+
+/**
+ * What a task write does to the run, when its columns alone cannot say (#1112).
+ * A cancel or delete is recognised from the row moving into cancelled or deleted;
+ * a claim and a write ending another host's lease must be stated. A host ending its
+ * own claim states no kind.
+ */
+export type TaskWriteKind = "claim" | "lease-end";
+
+const TASK_KEY_COLUMNS = [
+	"settings_modified_at",
+	"run_epoch",
+	"run_gen",
+	"run_gen_key",
+	"run_modified_at",
+] as const;
+
+const sameValue = (a: unknown, b: unknown): boolean =>
+	a === b || ((a === null || a === undefined) && (b === null || b === undefined));
+
+/** `wanted`, or a stamp strictly after `stored` when `wanted` is not later. */
+function stampAfter(stored: unknown, wanted: string): string {
+	if (typeof stored !== "string" || wanted > stored) return wanted;
+	const previous = Date.parse(stored);
+	const next = Number.isFinite(previous) ? new Date(previous + 1).toISOString() : "";
+	// A stored stamp that does not parse, or parses to an earlier canonical form, still
+	// gets a successor: the same text with one character appended sorts after it.
+	return next > stored ? next : `${stored}0`;
+}
+
+/** Keys for a new task row: epoch 0, generation 0, both stamps its modified_at. */
+function initialTaskKeys(modifiedAt: unknown): Record<string, string | number> {
+	const stamp = typeof modifiedAt === "string" ? modifiedAt : new Date().toISOString();
+	return {
+		settings_modified_at: stamp,
+		run_epoch: 0,
+		run_gen: 0,
+		run_gen_key: randomUUID(),
+		run_modified_at: stamp,
+	};
+}
+
+/**
+ * Raise the ordering keys of the groups a task write changed (#1112), in the
+ * writer's transaction. `before` and `after` are the full row around the write.
+ * A group whose columns all kept their values keeps its keys. modified_at is
+ * never touched, so merging by modified_at is unchanged. A row written before
+ * the keys existed first takes the keys the keyed merge reads it as. Returns
+ * the row as stored afterwards.
+ */
+function stampTaskKeys(
+	db: Database,
+	before: Record<string, unknown>,
+	after: Record<string, unknown>,
+	stamp: string,
+	kind?: TaskWriteKind,
+): Record<string, unknown> {
+	const settings = TASK_SETTINGS_COLUMNS.some((c) => !sameValue(before[c], after[c]));
+	const run = TASK_RUN_COLUMNS.some((c) => !sameValue(before[c], after[c]));
+	if (!settings && !run) return after;
+	const legacy = TASK_KEY_COLUMNS.every((c) => before[c] === null || before[c] === undefined);
+	const base: Record<string, unknown> = legacy
+		? {
+				settings_modified_at: before.modified_at,
+				run_epoch: 0,
+				run_gen: 0,
+				run_gen_key: "",
+				run_modified_at: before.modified_at,
+			}
+		: before;
+	const next: Record<string, unknown> = legacy
+		? Object.fromEntries(TASK_KEY_COLUMNS.map((c) => [c, base[c]]))
+		: {};
+	if (settings) next.settings_modified_at = stampAfter(base.settings_modified_at, stamp);
+	if (run) {
+		const ended =
+			(before.status !== "cancelled" && after.status === "cancelled") ||
+			(Number(before.deleted ?? 0) === 0 && Number(after.deleted ?? 0) === 1);
+		next.run_modified_at = stampAfter(base.run_modified_at, stamp);
+		if (ended || kind === "claim" || kind === "lease-end") {
+			next.run_gen = Number(base.run_gen ?? 0) + 1;
+			next.run_gen_key = randomUUID();
+		}
+		if (ended) next.run_epoch = Number(base.run_epoch ?? 0) + 1;
+	}
+	const columns = Object.keys(next);
+	db.run(`UPDATE tasks SET ${columns.map((c) => `${c} = ?`).join(", ")} WHERE id = ?`, [
+		...(columns.map((c) => next[c]) as SqlBinding[]),
+		after.id as string,
+	]);
+	return { ...after, ...next };
+}
+
+function readTaskRow(db: Database, id: string): Record<string, unknown> | null {
+	return db.query("SELECT * FROM tasks WHERE id = ?").get(id) as Record<string, unknown> | null;
+}
+
+/**
+ * For a raw compare-and-swap UPDATE on `tasks` that already succeeded, in the same
+ * transaction (#1112): raise the keys against `before` (the row read before the
+ * UPDATE) and log the full row. Returns the change-log HLC.
+ */
+export function logTaskCasWrite(
+	db: Database,
+	siteId: string,
+	before: Record<string, unknown>,
+	stamp: string,
+	kind?: TaskWriteKind,
+): string {
+	if (!db.inTransaction) throw new Error("logTaskCasWrite requires the writer's transaction");
+	const id = before.id as string;
+	const after = readTaskRow(db, id);
+	if (!after) throw new Error(`logTaskCasWrite: task ${id} disappeared after update`);
+	return createChangeLogEntry(
+		db,
+		"tasks",
+		id,
+		siteId,
+		stampTaskKeys(db, before, after, stamp, kind),
+	);
+}
+
+/** The full stored task row, for {@link logTaskCasWrite}. */
+export function readTaskRowForWrite(db: Database, id: string): Record<string, unknown> | null {
+	return readTaskRow(db, id);
+}
 
 // Validate column names to prevent SQL injection
 // Only allow lowercase letters, numbers, and underscores
@@ -270,7 +397,17 @@ export function insertRow<T extends SyncedTableName>(
 	row: SyncedTableRowMap[T],
 	siteId: string,
 ): void {
-	const rowData = row as unknown as Record<string, unknown>;
+	const rowData =
+		table === "tasks"
+			? {
+					...initialTaskKeys((row as { modified_at?: unknown }).modified_at),
+					...Object.fromEntries(
+						Object.entries(row as unknown as Record<string, unknown>).filter(
+							([, v]) => v !== undefined,
+						),
+					),
+				}
+			: (row as unknown as Record<string, unknown>);
 
 	// Invariant #19: role='system' is reserved for the LLM driver layer
 	// (stable-prefix system prompt). Persisting it into `messages` is silently
@@ -326,6 +463,8 @@ export function updateRow<T extends SyncedTableName>(
 	siteId: string,
 	options?: {
 		modifiedAt?: string;
+		/** Tasks only (#1112): what this write does to the run. */
+		taskWrite?: TaskWriteKind;
 		/** Outrank the stored version even if its clock ran ahead of this host's. */
 		supersede?: boolean;
 	},
@@ -352,16 +491,18 @@ export function updateRow<T extends SyncedTableName>(
 		const values = [...Object.values(updatesWithModified), id];
 
 		const pkColumn = getPkColumn(table);
+		const before = table === "tasks" ? readTaskRow(db, id) : null;
 		db.run(`UPDATE ${table} SET ${setClause} WHERE ${pkColumn} = ?`, values);
 
 		// Fetch the updated row to get the full snapshot
-		const updatedRow = db.query(`SELECT * FROM ${table} WHERE ${pkColumn} = ?`).get(id) as Record<
+		let updatedRow = db.query(`SELECT * FROM ${table} WHERE ${pkColumn} = ?`).get(id) as Record<
 			string,
 			unknown
 		> | null;
 		if (!updatedRow) {
 			throw new Error(`updateRow: Row ${id} disappeared from ${table} after update`);
 		}
+		if (before) updatedRow = stampTaskKeys(db, before, updatedRow, now, options?.taskWrite);
 
 		return createChangeLogEntry(db, table, id, siteId, updatedRow);
 	});
@@ -398,7 +539,7 @@ export function updateRowIf<T extends SyncedTableName>(
 	where: Partial<SyncedTableRowMap[T]>,
 	updates: Partial<SyncedTableRowMap[T]>,
 	siteId: string,
-	options?: { advanceStoredVersion?: boolean; maxLagMs?: number },
+	options?: { advanceStoredVersion?: boolean; maxLagMs?: number; taskWrite?: TaskWriteKind },
 ): boolean {
 	const txFn = db.transaction(() => {
 		let now = new Date().toISOString();
@@ -441,19 +582,21 @@ export function updateRowIf<T extends SyncedTableName>(
 			...(Object.values(where) as SqlBinding[]),
 		];
 
+		const before = table === "tasks" ? readTaskRow(db, id) : null;
 		const result = db.run(sql, values);
 		if (result.changes === 0) {
 			return null;
 		}
 
 		// Fetch the updated row to get the full snapshot
-		const updatedRow = db.query(`SELECT * FROM ${table} WHERE ${pkColumn} = ?`).get(id) as Record<
+		let updatedRow = db.query(`SELECT * FROM ${table} WHERE ${pkColumn} = ?`).get(id) as Record<
 			string,
 			unknown
 		> | null;
 		if (!updatedRow) {
 			throw new Error(`updateRowIf: Row ${id} disappeared from ${table} after update`);
 		}
+		if (before) updatedRow = stampTaskKeys(db, before, updatedRow, now, options?.taskWrite);
 
 		return createChangeLogEntry(db, table, id, siteId, updatedRow);
 	});
@@ -525,16 +668,18 @@ export function softDelete(
 		const now = options?.modifiedAt ?? new Date().toISOString();
 
 		const pkColumn = getPkColumn(table);
+		const before = table === "tasks" ? readTaskRow(db, id) : null;
 		db.run(`UPDATE ${table} SET deleted = 1, modified_at = ? WHERE ${pkColumn} = ?`, [now, id]);
 
 		// Fetch the deleted row to get the full snapshot
-		const deletedRow = db.query(`SELECT * FROM ${table} WHERE ${pkColumn} = ?`).get(id) as Record<
+		let deletedRow = db.query(`SELECT * FROM ${table} WHERE ${pkColumn} = ?`).get(id) as Record<
 			string,
 			unknown
 		> | null;
 		if (!deletedRow) {
 			throw new Error(`softDelete: Row ${id} disappeared from ${table} after update`);
 		}
+		if (before) deletedRow = stampTaskKeys(db, before, deletedRow, now);
 
 		return createChangeLogEntry(db, table, id, siteId, deletedRow);
 	});

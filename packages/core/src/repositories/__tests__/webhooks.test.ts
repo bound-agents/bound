@@ -412,6 +412,11 @@ describe("createWebhookBinding", () => {
 			system_prompt_addition: "prompt",
 			modified_at: thread.created_at,
 			deleted: 0,
+			settings_modified_at: thread.created_at,
+			run_epoch: 0,
+			run_gen: 0,
+			run_gen_key: expect.any(String),
+			run_modified_at: thread.created_at,
 		});
 		expect(webhook).toEqual({
 			id: binding.webhookId,

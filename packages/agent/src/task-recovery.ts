@@ -189,6 +189,7 @@ export function recoverInterruptedTasks(db: Database, siteId: string, logger: Lo
 					task.id,
 					{ ...next, claimed_by: null, claimed_at: null, lease_id: null },
 					siteId,
+					// Its own claim: no kind, so only run_modified_at rises (#1112).
 					{ modifiedAt: recoveryVersion(task) },
 				);
 				return next;

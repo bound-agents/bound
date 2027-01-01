@@ -175,6 +175,12 @@ export interface Task extends SoftDeletable {
 	 * fail-closed.
 	 */
 	owner_user_id: string | null;
+	/** Ordering keys (#1112). NULL on rows written before they existed; set by the core write helpers. */
+	settings_modified_at?: string | null;
+	run_epoch?: number | null;
+	run_gen?: number | null;
+	run_gen_key?: string | null;
+	run_modified_at?: string | null;
 	system_prompt_addition: string | null;
 	heartbeat_at: string | null;
 	result: string | null;

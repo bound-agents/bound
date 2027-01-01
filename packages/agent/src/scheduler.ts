@@ -4,7 +4,6 @@ import {
 	acknowledgeDurableWork,
 	claimLocalDurableWork,
 	countPendingIntakeDurableWork,
-	createChangeLogEntry,
 	DEFAULT_MODEL_HINT,
 	deadLetterClaimedDurableWork,
 	deleteResumeWait,
@@ -27,6 +26,8 @@ import {
 	listHostsWithLiveness,
 	listRateLimitParkTasksWithoutThread,
 	listResumeWaits,
+	logTaskCasWrite,
+	readTaskRowForWrite,
 	releaseDurableWorkClaim,
 	reopenExpiredDurableWork,
 	resolveEffectiveModelHint,
@@ -1565,6 +1566,7 @@ export class Scheduler {
 					lease_id: null,
 				},
 				this.ctx.siteId,
+				{ taskWrite: "lease-end" },
 			);
 		}
 
@@ -1678,6 +1680,7 @@ export class Scheduler {
 									lease_id: null,
 								},
 								this.ctx.siteId,
+								{ taskWrite: "lease-end" },
 							);
 						},
 						{ immediate: true },
@@ -1930,18 +1933,14 @@ export class Scheduler {
 				const bridged = this.ctx.db
 					.transaction(() => {
 						const version = nextTaskVersion(this.ctx.db, dueTask.id);
+						const before = readTaskRowForWrite(this.ctx.db, dueTask.id);
 						const result = this.ctx.db
 							.query(
-								"UPDATE tasks SET status = 'claimed', claimed_by = ?, claimed_at = ?, modified_at = ? WHERE id = ? AND status = 'pending'", // outbox-routed: explicit createChangeLogEntry follows the CAS UPDATE in this transaction (pending → claimed)
+								"UPDATE tasks SET status = 'claimed', claimed_by = ?, claimed_at = ?, modified_at = ? WHERE id = ? AND status = 'pending'", // outbox-routed: logTaskCasWrite follows the CAS UPDATE in this transaction (pending → claimed)
 							)
 							.run(this.ctx.siteId, claimedAt, version, dueTask.id);
-						if (result.changes > 0) {
-							return createChangeLogEntry(this.ctx.db, "tasks", dueTask.id, this.ctx.siteId, {
-								status: "claimed",
-								claimed_by: this.ctx.siteId,
-								claimed_at: claimedAt,
-								modified_at: version,
-							});
+						if (result.changes > 0 && before) {
+							return logTaskCasWrite(this.ctx.db, this.ctx.siteId, before, version, "claim");
 						}
 						return null;
 					})
@@ -2160,6 +2159,7 @@ export class Scheduler {
 					next_run_at: null,
 				},
 				siteId,
+				{ taskWrite: "claim" },
 			);
 			if (claimed) return;
 		}
@@ -2348,22 +2348,18 @@ export class Scheduler {
 		const txFn = this.ctx.db.transaction(() => {
 			// #1076: the row carries the version its change_log entry does, past the claim's.
 			const version = nextTaskVersion(this.ctx.db, task.id);
+			const before = readTaskRowForWrite(this.ctx.db, task.id);
 			const result = this.ctx.db
 				.query(
-					"UPDATE tasks SET status = 'running', lease_id = ?, heartbeat_at = ?, modified_at = ? WHERE id = ? AND status = 'claimed' AND claimed_by = ?", // outbox-routed: explicit createChangeLogEntry follows the CAS UPDATE in this transaction (claimed → running, includes heartbeat_at)
+					"UPDATE tasks SET status = 'running', lease_id = ?, heartbeat_at = ?, modified_at = ? WHERE id = ? AND status = 'claimed' AND claimed_by = ?", // outbox-routed: logTaskCasWrite follows the CAS UPDATE in this transaction (claimed → running, includes heartbeat_at)
 				)
 				.run(leaseId, now, version, task.id, this.ctx.siteId);
-			if (result.changes === 0) {
+			if (result.changes === 0 || !before) {
 				return null;
 			}
 
-			// Generate changelog entry for the successful CAS
-			return createChangeLogEntry(this.ctx.db, "tasks", task.id, this.ctx.siteId, {
-				status: "running",
-				lease_id: leaseId,
-				heartbeat_at: now,
-				modified_at: version,
-			});
+			// Full row and keys for the successful CAS; a start raises only run_modified_at.
+			return logTaskCasWrite(this.ctx.db, this.ctx.siteId, before, version);
 		});
 
 		// Write lock first: the version read cannot be upgraded to a write after a peer's commit.
@@ -3492,19 +3488,15 @@ export class Scheduler {
 					// CAS: only claim if still pending (prevents duplicate event execution)
 					const txFn = this.ctx.db.transaction(() => {
 						const version = nextTaskVersion(this.ctx.db, task.id);
+						const before = readTaskRowForWrite(this.ctx.db, task.id);
 						const result = this.ctx.db
 							.query(
-								"UPDATE tasks SET status = 'claimed', claimed_by = ?, claimed_at = ?, modified_at = ? WHERE id = ? AND status = 'pending'", // outbox-routed: explicit createChangeLogEntry follows the CAS UPDATE in this transaction (post-eviction reclaim)
+								"UPDATE tasks SET status = 'claimed', claimed_by = ?, claimed_at = ?, modified_at = ? WHERE id = ? AND status = 'pending'", // outbox-routed: logTaskCasWrite follows the CAS UPDATE in this transaction (post-eviction reclaim)
 							)
 							.run(this.ctx.siteId, claimedAt, version, task.id);
-						if (result.changes > 0) {
-							// Generate changelog entry for the successful claim
-							return createChangeLogEntry(this.ctx.db, "tasks", task.id, this.ctx.siteId, {
-								status: "claimed",
-								claimed_by: this.ctx.siteId,
-								claimed_at: claimedAt,
-								modified_at: version,
-							});
+						if (result.changes > 0 && before) {
+							// Full row and keys for the successful claim
+							return logTaskCasWrite(this.ctx.db, this.ctx.siteId, before, version, "claim");
 						}
 						return null;
 					});

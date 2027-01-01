@@ -104,7 +104,12 @@ export function createSyncTestSchema(
 			result TEXT,
 			error TEXT,
 			modified_at TEXT NOT NULL,
-			deleted INTEGER DEFAULT 0
+			deleted INTEGER DEFAULT 0,
+			settings_modified_at TEXT,
+			run_epoch INTEGER,
+			run_gen INTEGER,
+			run_gen_key TEXT,
+			run_modified_at TEXT
 		) STRICT
 	`);
 
@@ -221,7 +226,12 @@ const FULL_SCHEMA = `
 		created_at TEXT NOT NULL,
 		created_by TEXT NOT NULL,
 		modified_at TEXT NOT NULL,
-		deleted INTEGER NOT NULL DEFAULT 0
+		deleted INTEGER NOT NULL DEFAULT 0,
+		settings_modified_at TEXT,
+		run_epoch INTEGER,
+		run_gen INTEGER,
+		run_gen_key TEXT,
+		run_modified_at TEXT
 	);
 
 	CREATE TABLE files (

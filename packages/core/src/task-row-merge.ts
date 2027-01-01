@@ -14,8 +14,10 @@
  *   run key:      (run_epoch, deleted, cancelled, run_gen, run_gen_key,
  *                  run_modified_at, image of the run group and its keys)
  *
- * Writers: claims and lease-ending writes (eviction, stale-claim expiry) raise run_gen and
- * set run_gen_key; only cancel and delete raise run_epoch (and run_gen). No write moves a
+ * Writers: claims and writes that end another host's lease (eviction, stale-claim expiry)
+ * raise run_gen and set run_gen_key; only cancel and delete raise run_epoch (and run_gen).
+ * A host ending its own claim (boot recovery, release) raises only run_modified_at, so an
+ * old copy of its own cannot tie with another host's newer claim. No write moves a
  * task out of cancelled or deleted: one that tries does so without raising run_epoch and
  * loses to the cancel. Refreshes, starts and finishes raise only run_modified_at; edits
  * and thread assignment raise only settings_modified_at. A write that touches both groups
@@ -131,9 +133,12 @@ const compare = (a: readonly KeyValue[], b: readonly KeyValue[]): number => {
 	return 0;
 };
 
-/** A copy written by a host that does not yet write the key columns. */
+/** A key column that holds no value: absent, or NULL in a row stored before the keys existed. */
+const unset = (v: unknown): boolean => v === undefined || v === null;
+
+/** A copy written by a host that does not yet write the key columns, or stored before them. */
 export function isLegacyTaskRow(row: TaskRowCopy): boolean {
-	return KEY_COLUMNS.every((c) => row[c] === undefined);
+	return KEY_COLUMNS.every((c) => unset(row[c]));
 }
 
 /** Today's rule (applyLWWReducer on an existing row). */
@@ -146,14 +151,15 @@ function mergeLegacy(stored: TaskRowCopy, incoming: TaskRowCopy): TaskRowCopy {
 
 /**
  * Checks a copy for keyed merging and reads a copy without keys as epoch 0, generation 0.
- * Undefined means absent; null is a value. Partial copies are refused, because a missing
- * column would otherwise be merged as null.
+ * In group columns undefined means absent and null is a value; partial copies are refused,
+ * because a missing column would otherwise be merged as null. Key columns that are all
+ * absent or NULL mean no keys; a mix of set and unset keys is refused.
  */
 function readKeyed(row: TaskRowCopy): TaskRowCopy {
 	if (row.id === undefined) throw new Error("mergeTaskRows: copy without id");
 	for (const c of [...TASK_SETTINGS_COLUMNS, ...TASK_RUN_COLUMNS])
 		if (row[c] === undefined) throw new Error(`mergeTaskRows: partial copy, no ${c}`);
-	const present = KEY_COLUMNS.filter((c) => row[c] !== undefined);
+	const present = KEY_COLUMNS.filter((c) => !unset(row[c]));
 	if (present.length === KEY_COLUMNS.length) return row;
 	if (present.length > 0) throw new Error("mergeTaskRows: copy with only some key columns");
 	return {

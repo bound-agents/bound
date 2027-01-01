@@ -25,6 +25,26 @@ import {
 
 type RowData = Record<string, SQLQueryBindings>;
 
+/** Ordering keys of a `tasks` row (#1112, core task-row-merge.ts). */
+const TASK_KEY_COLUMNS = [
+	"settings_modified_at",
+	"run_epoch",
+	"run_gen",
+	"run_gen_key",
+	"run_modified_at",
+] as const;
+
+/**
+ * A `tasks` copy from a release that does not write the ordering keys carries none of
+ * them. When it wins, the stored keys no longer describe the row, and hosts would keep
+ * different hashes at the same modified_at. Such a copy clears them instead (#1112).
+ * Which copy wins is decided before this and does not change.
+ */
+function withClearedTaskKeys<T extends Record<string, unknown>>(table: string, row: T): T {
+	if (table !== "tasks" || TASK_KEY_COLUMNS.some((c) => Object.hasOwn(row, c))) return row;
+	return { ...row, ...Object.fromEntries(TASK_KEY_COLUMNS.map((c) => [c, null])) };
+}
+
 export interface ReducerOptions {
 	/** Optional logger. Used to surface invariant violations on replay. */
 	logger?: Logger;
@@ -304,16 +324,17 @@ export function applyLWWReducer(
 		}
 	}
 
-	const columnsToUpdate = Object.keys(rowData).filter(
+	const columnsToUpdate = Object.keys(withClearedTaskKeys(event.table_name, rowData)).filter(
 		(col) => validateColumnName(col) && schemaColumns.includes(col) && col !== pkColumn,
 	);
+	const winning = withClearedTaskKeys(event.table_name, rowData);
 
 	if (columnsToUpdate.length === 0) {
 		return { applied: false };
 	}
 
 	const updateSetClauses = columnsToUpdate.map((col) => `${col} = ?`);
-	const valuesToUpdate = columnsToUpdate.map((col) => rowData[col]);
+	const valuesToUpdate = columnsToUpdate.map((col) => winning[col]);
 	valuesToUpdate.push(pkValue);
 
 	db.run(
@@ -804,7 +825,8 @@ export function applySnapshotRowsWithCounts(
 			Object.entries(row).filter(([column]) => schemaColumns.has(column)),
 		);
 		if (Object.keys(known).length !== Object.keys(row).length) droppedColumns = true;
-		return known;
+		// Applied only where the upsert's modified_at check lets the copy win.
+		return schemaColumns.has("run_gen") ? withClearedTaskKeys(tableName, known) : known;
 	});
 	if (droppedColumns) {
 		logger?.debug("[snapshot] Dropped columns this host does not have", { tableName });
