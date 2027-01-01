@@ -145,6 +145,9 @@ export function applyExternalWakeSendsSchema(db: Database): void {
 	db.run(
 		"CREATE INDEX IF NOT EXISTS idx_external_wake_sends_owner ON external_wake_sends(owner_id) WHERE owner_id IS NOT NULL",
 	);
+	db.run(
+		"CREATE INDEX IF NOT EXISTS idx_external_wake_sends_message_thread ON external_wake_sends(thread_id) WHERE turn_kind = 'message'",
+	);
 }
 
 function rebuildExternalWakeSends(db: Database): void {
@@ -491,6 +494,33 @@ export function findRunExternalWake(
 			)
 			.get(ownerId, turnKind) ?? null
 	);
+}
+
+/**
+ * Step 9 (R-ET74): the route host of the thread's external message turn that may be
+ * running there now: a frame for its wake may have left (`sending`), the route host
+ * accepted it, or acceptance is uncertain. A `queued` wake has not left this host and a
+ * settled one has ended, so neither names a running turn. With no message record this
+ * is one read on the partial message-thread index. `null` when the database has no
+ * `external_wake_sends` table, as {@link findLatestTurnHostForThread} does for `turns`.
+ */
+export function findRunningExternalMessageTurnHost(db: Database, threadId: string): string | null {
+	try {
+		return (
+			db
+				.query<{ route_site_id: string }, [string]>(
+					`SELECT route_site_id FROM external_wake_sends
+					 WHERE thread_id = ? AND turn_kind = 'message'
+					   AND state IN ('sending', 'accepted', 'uncertain') AND route_site_id IS NOT NULL
+					 ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+				)
+				.get(threadId)?.route_site_id ?? null
+		);
+	} catch (err) {
+		if (err instanceof Error && err.message.includes("no such table: external_wake_sends"))
+			return null;
+		throw err;
+	}
 }
 
 /** Step 9 S3: the owning run took this settled record's outcome. One CAS; false if unsettled or taken. */

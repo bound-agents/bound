@@ -283,6 +283,157 @@ describe("routeNotificationWakeup to the thread's loop host", () => {
 	});
 });
 
+/**
+ * Step 9 (R-ET74): a wakeup for a thread whose external message turn may be running on
+ * its route host goes there first, before every other rule. Without such a record every
+ * rule gives today's answer.
+ */
+describe("routeNotificationWakeup to a running external turn's route host (R-ET74)", () => {
+	let db: Database;
+	let eventBus: TypedEventEmitter;
+	const localSite = "local-site";
+	const threadId = "thread-et74";
+	const payload = { type: "proactive", content: "hello", source_thread: null };
+
+	function sendRecord(
+		state: string,
+		opts: { kind?: string; route?: string | null; createdAt?: string } = {},
+	) {
+		const now = opts.createdAt ?? new Date().toISOString();
+		db.prepare(
+			"INSERT INTO external_wake_sends (wake_id, thread_id, turn_kind, owner_id, state, route_site_id, created_at, modified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		).run(
+			randomUUID(),
+			threadId,
+			opts.kind ?? "message",
+			opts.kind && opts.kind !== "message" ? "owner-1" : null,
+			state,
+			opts.route === undefined ? "route-site" : opts.route,
+			now,
+			now,
+		);
+	}
+
+	beforeEach(() => {
+		db = new Database(":memory:");
+		applySchema(db);
+		applyMetricsSchema(db);
+		eventBus = new TypedEventEmitter();
+		insertHost(db, localSite, "local-host", new Date().toISOString());
+		insertHost(db, "route-site", "route-host", new Date().toISOString());
+		// A session on this host: today's rule 2 would enqueue locally.
+		insertSession(db, threadId, localSite);
+	});
+
+	afterEach(() => {
+		db.close();
+	});
+
+	for (const state of ["sending", "accepted", "uncertain"]) {
+		it(`relays to the route host of a ${state} message turn before the session rule`, () => {
+			sendRecord(state);
+			const result = routeNotificationWakeup(db, eventBus, localSite, threadId, payload);
+			expect(result).toMatchObject({ delivery: "relayed", targetSiteId: "route-site" });
+			expect(getDispatchRows(db, threadId)).toHaveLength(0);
+			expect(getOutboxRows(db).map((r) => r.target_site_id)).toEqual(["route-site"]);
+		});
+	}
+
+	for (const state of [
+		"queued",
+		"result_received",
+		"refused",
+		"withdrawn",
+		"stopped",
+		"interrupted",
+	]) {
+		it(`keeps today's answer for a ${state} message record`, () => {
+			sendRecord(state);
+			expect(routeNotificationWakeup(db, eventBus, localSite, threadId, payload).delivery).toBe(
+				"local",
+			);
+			expect(getOutboxRows(db)).toHaveLength(0);
+		});
+	}
+
+	it("keeps today's answer for a task or aux record", () => {
+		sendRecord("accepted", { kind: "task" });
+		sendRecord("accepted", { kind: "aux" });
+		expect(routeNotificationWakeup(db, eventBus, localSite, threadId, payload).delivery).toBe(
+			"local",
+		);
+	});
+
+	it("keeps today's answer when the route host is this host or has no route", () => {
+		sendRecord("accepted", { route: localSite });
+		sendRecord("accepted", { route: null });
+		expect(routeNotificationWakeup(db, eventBus, localSite, threadId, payload).delivery).toBe(
+			"local",
+		);
+	});
+
+	it("falls through to today's rules when the route host is not live", () => {
+		db.prepare("UPDATE hosts SET modified_at = ?, online_at = ? WHERE site_id = 'route-site'").run(
+			new Date(Date.now() - 60 * 60_000).toISOString(),
+			new Date(Date.now() - 60 * 60_000).toISOString(),
+		);
+		sendRecord("accepted");
+		expect(routeNotificationWakeup(db, eventBus, localSite, threadId, payload).delivery).toBe(
+			"local",
+		);
+	});
+
+	it("another thread's running turn does not move this thread's wakeup", () => {
+		sendRecord("accepted");
+		expect(routeNotificationWakeup(db, eventBus, localSite, "other-thread", payload).delivery).toBe(
+			"local",
+		);
+	});
+
+	it("a newest record without a route host does not hide an older live one", () => {
+		sendRecord("accepted", { createdAt: "2027-01-01T00:00:00.000Z" });
+		sendRecord("accepted", { route: null, createdAt: "2027-01-01T00:00:01.000Z" });
+		expect(routeNotificationWakeup(db, eventBus, localSite, threadId, payload)).toMatchObject({
+			delivery: "relayed",
+			targetSiteId: "route-site",
+		});
+	});
+
+	it("the newest of two unsettled message records wins", () => {
+		insertHost(db, "older-route-site", "older-route-host", new Date().toISOString());
+		sendRecord("uncertain", { route: "older-route-site", createdAt: "2027-01-01T00:00:00.000Z" });
+		sendRecord("accepted", { createdAt: "2027-01-01T00:00:01.000Z" });
+		expect(routeNotificationWakeup(db, eventBus, localSite, threadId, payload)).toMatchObject({
+			delivery: "relayed",
+			targetSiteId: "route-site",
+		});
+	});
+
+	it("wins over a live client session on a third host", () => {
+		insertHost(db, "session-site", "session-host", new Date().toISOString());
+		insertSession(db, threadId, "session-site");
+		sendRecord("accepted");
+		expect(routeNotificationWakeup(db, eventBus, localSite, threadId, payload)).toMatchObject({
+			delivery: "relayed",
+			targetSiteId: "route-site",
+		});
+	});
+
+	it("looks the record up through the partial message-thread index", () => {
+		const plan = db
+			.prepare(
+				`EXPLAIN QUERY PLAN SELECT route_site_id FROM external_wake_sends
+				 WHERE thread_id = ? AND turn_kind = 'message'
+				   AND state IN ('sending', 'accepted', 'uncertain') AND route_site_id IS NOT NULL
+				 ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+			)
+			.all(threadId) as Array<{ detail: string }>;
+		expect(plan.map((p) => p.detail).join("\n")).toContain(
+			"idx_external_wake_sends_message_thread",
+		);
+	});
+});
+
 describe("routeNotificationWakeup without the metrics schema", () => {
 	it("enqueues locally when the database has no turns table", () => {
 		const bare = new Database(":memory:");
@@ -296,6 +447,42 @@ describe("routeNotificationWakeup without the metrics schema", () => {
 			});
 			expect(result.delivery).toBe("local");
 			expect(getDispatchRows(bare, "thread-818")).toHaveLength(1);
+		} finally {
+			bare.close();
+		}
+	});
+
+	it("enqueues locally when the database has no external_wake_sends table", () => {
+		const bare = new Database(":memory:");
+		try {
+			applySchema(bare);
+			applyMetricsSchema(bare);
+			bare.run("DROP TABLE external_wake_sends");
+			const result = routeNotificationWakeup(bare, new TypedEventEmitter(), "local-site", "t-1", {
+				type: "proactive",
+				content: "hello",
+				source_thread: null,
+			});
+			expect(result.delivery).toBe("local");
+			expect(getDispatchRows(bare, "t-1")).toHaveLength(1);
+		} finally {
+			bare.close();
+		}
+	});
+
+	it("does not swallow any other error reading the send records", () => {
+		const bare = new Database(":memory:");
+		try {
+			applySchema(bare);
+			applyMetricsSchema(bare);
+			bare.run("DROP TABLE external_wake_sends");
+			bare.run("CREATE TABLE external_wake_sends (wake_id TEXT PRIMARY KEY, thread_id TEXT)");
+			expect(() =>
+				routeNotificationWakeup(bare, new TypedEventEmitter(), "local-site", "t-1", {
+					type: "proactive",
+				}),
+			).toThrow(/no such column/);
+			expect(getDispatchRows(bare, "t-1")).toHaveLength(0);
 		} finally {
 			bare.close();
 		}

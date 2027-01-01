@@ -480,6 +480,13 @@ describe("step 9 S3: the run's deadline on the send record", () => {
 				)
 				.get(),
 		).toEqual({ name: "idx_external_wake_sends_owner" });
+		expect(
+			db
+				.query(
+					"SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_external_wake_sends_message_thread'",
+				)
+				.get(),
+		).toEqual({ name: "idx_external_wake_sends_message_thread" });
 		const triggers = db
 			.query<{ name: string }, []>(
 				"SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'external_wake_send%' ORDER BY name",

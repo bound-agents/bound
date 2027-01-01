@@ -275,6 +275,7 @@ export {
 	type ExternalWakeTurnKind,
 	externalWakePathSupported,
 	findRunExternalWake,
+	findRunningExternalMessageTurnHost,
 	markExternalWakeOutcomeTaken,
 	queueExternalWake,
 	readExternalWakeSend,

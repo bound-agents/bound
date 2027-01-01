@@ -8,6 +8,7 @@ import {
 	enqueueNotification,
 	findHostRoutingRowById,
 	findLatestTurnHostForThread,
+	findRunningExternalMessageTurnHost,
 	isHostReachable,
 	listClientSessionSiteIdsByThreadId,
 	listUndeliveredPeerDurableWorkByKind,
@@ -40,6 +41,11 @@ import type { TopologyRole } from "./topology";
  * into its own dispatch spool and wakes the thread beside its session.
  *
  * Routing, first match wins:
+ *   0. the thread's external message turn may be running on a live REMOTE route
+ *      host (R-ET74) → relay the wakeup there. This reads the starting host's own
+ *      send record (`external_wake_sends`, host-local and unsynced: `sending`,
+ *      `accepted` or `uncertain`), not the synced `turns` row, which the route host
+ *      writes only once its turn has started and which may not have replicated yet.
  *   1. live session on a REMOTE host → relay the wakeup there.
  *   2. a session on THIS host → enqueue locally.
  *   3. the thread's loop host — the site that recorded its latest turn — is
@@ -232,6 +238,14 @@ function resolveWakeupHost(
 	threadId: string,
 	localSiteId: string,
 ): EligibleHost | null {
+	// Rule 0 (R-ET74): a message for a thread whose external message turn may be running
+	// on its route host reaches that host first. Without such a record this is one read
+	// on a partial index and every later rule gives today's answer.
+	const routeSite = findRunningExternalMessageTurnHost(db, threadId);
+	if (routeSite && routeSite !== localSiteId) {
+		const routeHost = liveHost(db, routeSite, CLIENT_SESSION_HOST_STALE_MS);
+		if (routeHost) return routeHost;
+	}
 	const sessionHost = resolveClientSessionHost(db, threadId, localSiteId);
 	if (sessionHost) return sessionHost;
 	const sessionSites = listClientSessionSiteIdsByThreadId(db, threadId);
