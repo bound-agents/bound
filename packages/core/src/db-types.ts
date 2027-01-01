@@ -218,6 +218,7 @@ export const BOUND_TABLE_COLUMNS = {
 		mcp_capabilities: "text?",
 		work_spool_capable: "integer",
 		credentials_capable: "integer",
+		task_row_keys_capable: "integer",
 		models: "text?",
 		online_at: "text?",
 		modified_at: "text",

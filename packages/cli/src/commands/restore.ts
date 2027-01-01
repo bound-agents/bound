@@ -1,12 +1,13 @@
 import { resolve } from "node:path";
 import {
-	createChangeLogEntry,
 	findLatestChangeLogRowAtOrBefore,
 	getSiteId,
 	isStoredRowRedacted,
 	listChangeLogRowsAffectedAfter,
+	tombstoneRestoredRow,
 	validateColumnName,
 	withoutOutdatedSummary,
+	writeRestoredRow,
 } from "@bound/core";
 import type { SyncedTableName } from "@bound/shared";
 import { openBoundDB } from "../lib/db";
@@ -139,23 +140,16 @@ export async function runRestore(args: RestoreArgs): Promise<void> {
 					if (args.preview) {
 						console.log(`  RESTORE ${table_name}.${row_id} -> snapshot at ${priorEntry.timestamp}`);
 					} else {
-						const placeholders = columns.map(() => "?").join(", ");
-						const updateClause = columns
-							.filter((c) => c !== "id")
-							.map((c) => `${c} = excluded.${c}`)
-							.join(", ");
-						const values = columns.map((c) => {
-							const v = rowData[c];
-							return v === null || v === undefined ? null : v;
-						});
-						// Raw read justification: this call is a validated dynamic-table restore write, not a read.
-						db.query(
-							`INSERT INTO ${table_name} (${columns.join(", ")})
-							VALUES (${placeholders})
-							ON CONFLICT(id) DO UPDATE SET ${updateClause}`,
-						).run(...(values as Array<string | number | null>));
-						// Write change_log entry for outbox compliance
-						createChangeLogEntry(db, table_name as SyncedTableName, row_id, siteId, rowData);
+						// Keeps a task's ordering keys so the restore never outranks a cancel (#1112).
+						const { keptRun } = writeRestoredRow(
+							db,
+							table_name as SyncedTableName,
+							row_id,
+							siteId,
+							rowData,
+						);
+						if (keptRun)
+							console.log(`  KEEP CANCELLED ${table_name}.${row_id} (settings restored, run kept)`);
 					}
 					restoredCount++;
 				} else {
@@ -163,20 +157,7 @@ export async function runRestore(args: RestoreArgs): Promise<void> {
 					if (args.preview) {
 						console.log(`  TOMBSTONE ${table_name}.${row_id} (created after safe timestamp)`);
 					} else {
-						const now = new Date().toISOString();
-						// Raw read justification: this call is a validated dynamic-table tombstone write, not a read.
-						db.query(`UPDATE ${table_name} SET deleted = 1, modified_at = ? WHERE id = ?`).run(
-							now,
-							row_id,
-						);
-						// Fetch updated row for change_log snapshot
-						const deletedRow = db
-							// Raw read justification: restore reads a runtime-selected, validated table snapshot.
-							.query(`SELECT * FROM ${table_name} WHERE id = ?`)
-							.get(row_id) as Record<string, unknown> | null;
-						if (deletedRow) {
-							createChangeLogEntry(db, table_name as SyncedTableName, row_id, siteId, deletedRow);
-						}
+						tombstoneRestoredRow(db, table_name as SyncedTableName, row_id, siteId);
 					}
 					tombstonedCount++;
 				}

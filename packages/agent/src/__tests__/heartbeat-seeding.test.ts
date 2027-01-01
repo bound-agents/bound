@@ -16,7 +16,11 @@ import { join } from "node:path";
 import { applyMetricsSchema, applySchema, createDatabase, findTaskById } from "@bound/core";
 import { BOUND_NAMESPACE, deterministicUUID } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
-import { DEFAULT_HEARTBEAT_INTERVAL_MS, seedHeartbeat } from "../task-resolution";
+import {
+	DEFAULT_HEARTBEAT_INTERVAL_MS,
+	seedConsolidation,
+	seedHeartbeat,
+} from "../task-resolution";
 
 describe("seedHeartbeat", () => {
 	let tmpDir: string;
@@ -138,4 +142,48 @@ describe("seedHeartbeat", () => {
 		expect(task.error).toBeNull();
 		expect(task.deleted).toBe(0);
 	});
+
+	// #1112: a cancelled row is never revived in place; seeding adds a successor.
+	for (const type of ["heartbeat", "consolidation"] as const) {
+		const seed = type === "heartbeat" ? seedHeartbeat : seedConsolidation;
+		const rows = () =>
+			db.query("SELECT id, status FROM tasks WHERE type = ?").all(type) as Array<{
+				id: string;
+				status: string;
+			}>;
+
+		it(`seeds a live ${type} successor when the seeded row is cancelled, once`, () => {
+			seed(db, siteId);
+			const seededId = deterministicUUID(BOUND_NAMESPACE, type);
+			db.run("UPDATE tasks SET status = 'cancelled' WHERE id = ?", [seededId]);
+
+			seed(db, siteId);
+			seed(db, siteId);
+			seed(db, siteId);
+
+			const all = rows();
+			expect(all).toHaveLength(2);
+			expect(all.find((r) => r.id === seededId)?.status).toBe("cancelled");
+			const live = all.filter((r) => r.status !== "cancelled");
+			expect(live).toHaveLength(1);
+			expect(live[0]?.status).toBe("pending");
+		});
+
+		it(`seeds no ${type} while a live one exists under another id`, () => {
+			seed(db, siteId);
+			const seededId = deterministicUUID(BOUND_NAMESPACE, type);
+			db.run("UPDATE tasks SET id = 'elsewhere' WHERE id = ?", [seededId]);
+			seed(db, siteId);
+			expect(rows().map((r) => r.id)).toEqual(["elsewhere"]);
+		});
+
+		it(`seeds a live ${type} successor when the seeded row is deleted`, () => {
+			seed(db, siteId);
+			const seededId = deterministicUUID(BOUND_NAMESPACE, type);
+			db.run("UPDATE tasks SET deleted = 1 WHERE id = ?", [seededId]);
+			seed(db, siteId);
+			seed(db, siteId);
+			expect(rows()).toHaveLength(2);
+		});
+	}
 });

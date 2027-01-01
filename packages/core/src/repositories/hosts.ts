@@ -349,6 +349,28 @@ export function findHostCredentialsCapabilityById(
 }
 
 /**
+ * True only when at least one live host exists and every live host advertises
+ * `task_row_keys_capable` (#1112). A host that never advertised it reads the
+ * column default 0, so a mixed-version cluster keeps keyed task-row merging off.
+ */
+export function allLiveHostsWriteTaskRowKeys(db: Database): boolean {
+	const row = getOne(
+		db,
+		queryBuilder
+			.selectFrom("hosts")
+			.select((eb) => [
+				eb.fn.countAll<number>().as("live"),
+				eb.fn
+					.sum<number>(eb.case().when("task_row_keys_capable", "=", 1).then(1).else(0).end())
+					.as("capable"),
+			])
+			.where("deleted", "=", 0),
+	);
+	const live = Number(row?.live ?? 0);
+	return live > 0 && Number(row?.capable ?? 0) === live;
+}
+
+/**
  * Remote hosts with a non-null `mcp_capabilities` inventory, most recently
  * beating first. Feeds MCP Events host routing (`findFreshMcpEventHost`).
  */

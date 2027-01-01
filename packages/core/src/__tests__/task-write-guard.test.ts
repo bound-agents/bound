@@ -40,8 +40,8 @@ const ALLOWED: Record<string, { found: Partial<Record<Kind, number>>; why: strin
 		why: "host-local no_history repair via dangerouslyExecuteRawWrite; not synced",
 	},
 	"core/src/change-log.ts": {
-		found: { raw: 1, dynamic: 4, changeLog: 1 },
-		why: "the helpers themselves: stampTaskKeys, logTaskCasWrite (full row) and insertRow/updateRow/updateRowIf/softDelete",
+		found: { raw: 1, dynamic: 6, changeLog: 1 },
+		why: "the helpers themselves: stampTaskKeys, logTaskCasWrite (full row), insertRow/updateRow/updateRowIf/softDelete and the restore writers writeRestoredRow/tombstoneRestoredRow",
 	},
 	"core/src/schema.ts": {
 		found: { dynamic: 2 },
@@ -54,10 +54,6 @@ const ALLOWED: Record<string, { found: Partial<Record<Kind, number>>; why: strin
 	"sync/src/recovery-merge.ts": {
 		found: { dynamic: 1 },
 		why: "recovery applies a full row image with every column, keys included (page columns must equal the local schema)",
-	},
-	"cli/src/commands/restore.ts": {
-		found: { dynamic: 2 },
-		why: "restore rewrites rows from a backup; left to the next #1112 slice",
 	},
 };
 function sources(dir: string, out: string[] = []): string[] {

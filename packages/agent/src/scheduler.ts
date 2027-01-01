@@ -11,6 +11,7 @@ import {
 	findClusterConfigValueByKey,
 	findMessageById,
 	findTaskById,
+	findTaskIdAndStatusById,
 	findTaskWorkspaceBinding,
 	findThreadById,
 	findThreadIdById,
@@ -78,10 +79,13 @@ import {
 import { closeTaskFailureAdvisory, raiseTaskFailureAdvisory } from "./task-failure-advisory";
 import { resolveTaskExecutionOwnership, TASK_OWNERSHIP_PARK_REASON } from "./task-ownership";
 import {
+	cancelExtraSystemTasks,
 	computeFiringKey,
 	computeNextRunAt,
 	deriveFiringArtifactId,
 	deriveFiringWakeupIds,
+	ensureLiveSystemTask,
+	findLiveSystemTaskId,
 	shouldDispatchHere,
 	verifyLeaseStillHeld,
 } from "./task-resolution";
@@ -830,6 +834,10 @@ export function rescheduleHeartbeat(
 ): void {
 	const nextRunAtIso = getHeartbeatNextRunAt(task, lastUserInteractionAt, logger);
 	if (nextRunAtIso === null) return;
+	// #1112: no write moves a task out of cancelled in place; a cancelled
+	// heartbeat or consolidation gets a successor instead (healStuckTasks).
+	const current = findTaskIdAndStatusById(db, task.id);
+	if (!current || current.status === "cancelled") return;
 
 	updateRow(db, "tasks", task.id, { next_run_at: nextRunAtIso, status: "pending" }, siteId);
 
@@ -859,14 +867,37 @@ export function healStuckTasks(
 	held?: ReadonlySet<string>,
 ): number {
 	const stuckThreshold = new Date(Date.now() - STUCK_THRESHOLD).toISOString();
+	let recovered = 0;
+	// #1112: at most one live heartbeat and one live consolidation. Extras (two
+	// hosts seeding before they synced) are cancelled; every host keeps the same one.
+	for (const type of ["heartbeat", "consolidation"] as const) {
+		try {
+			for (const id of cancelExtraSystemTasks(db, siteId, type, held)) {
+				logger.warn("[scheduler] healStuckTasks: cancelled an extra live system task", {
+					taskId: id,
+					type,
+					keptId: findLiveSystemTaskId(db, type),
+				});
+				recovered++;
+			}
+		} catch (err) {
+			logger.error("[scheduler] healStuckTasks: error cancelling extra system tasks", {
+				type,
+				error: formatError(err),
+			});
+		}
+	}
 	const stuck = db
 		.query(
 			// Type-aware recovery predicate (#87). The old predicate was
 			// `status IN ('failed', 'cancelled')` for every type, which had two
 			// defects:
-			//   1. Heartbeats are uncancellable by design, so a cancelled heartbeat
-			//      must be revived — that is the ONLY type for which 'cancelled' is
-			//      a recoverable state. For cron/event/deferred, cancellation is a
+			//   1. Heartbeats and consolidation are uncancellable by design, so a
+			//      cancelled one is replaced by a live successor under a new id (the
+			//      cancelled row itself stays cancelled, #1112). A cancelled row is
+			//      selected with or without claim metadata, so a cancel written
+			//      properly (claim cleared) is healed on the next tick. For
+			//      cron/event/deferred, cancellation is a
 			//      deliberate terminal action and re-dispatching them resurrects
 			//      work the operator explicitly stopped.
 			//   2. A deferred task whose retries are exhausted
@@ -886,20 +917,30 @@ export function healStuckTasks(
 			// a valid schedule re-arms atomically; invalid schedules need correction.
 			`SELECT * FROM tasks
 			WHERE deleted = 0
-			  AND claimed_by IS NOT NULL
-			  AND claimed_at < ?
 			  AND (
-			    (type IN ('heartbeat', 'consolidation') AND status IN ('failed', 'cancelled', 'completed'))
-			    OR (type = 'event' AND status IN ('failed', 'completed'))
-			    OR (type = 'cron' AND status = 'failed')
-			    OR (type = 'deferred' AND status = 'failed' AND consecutive_failures < ?)
+			    (type IN ('heartbeat', 'consolidation') AND status = 'cancelled' AND claimed_by IS NULL)
+			    OR (claimed_by IS NOT NULL
+			      AND claimed_at < ?
+			      AND (
+			        (type IN ('heartbeat', 'consolidation') AND status IN ('failed', 'cancelled', 'completed'))
+			        OR (type = 'event' AND status IN ('failed', 'completed'))
+			        OR (type = 'cron' AND status = 'failed')
+			        OR (type = 'deferred' AND status = 'failed' AND consecutive_failures < ?)
+			      ))
 			  )`,
 		)
 		.all(stuckThreshold, DEFERRED_MAX_RETRIES) as Task[];
 
-	let recovered = 0;
 	for (const task of stuck) {
 		if (held?.has(task.id)) continue;
+		// #1112: a cancelled perpetual task stays cancelled. Once a live successor
+		// exists the row needs nothing more, so it is not reported every tick.
+		if (
+			(task.type === "heartbeat" || task.type === "consolidation") &&
+			task.status === "cancelled" &&
+			findLiveSystemTaskId(db, task.type)
+		)
+			continue;
 		try {
 			logger.warn("[scheduler] healStuckTasks: recovering stuck row", {
 				taskId: task.id,
@@ -917,6 +958,19 @@ export function healStuckTasks(
 					break;
 				case "heartbeat":
 				case "consolidation":
+					if (task.status === "cancelled") {
+						// Leave the cancelled row alone; start a live successor under a new id
+						// derived from it, so every host names the same successor.
+						const successor = ensureLiveSystemTask(db, siteId, task.type, task.id);
+						if (successor) {
+							logger.warn("[scheduler] healStuckTasks: replaced a cancelled system task", {
+								taskId: task.id,
+								successorId: successor,
+							});
+							recovered++;
+						}
+						break;
+					}
 					rescheduleHeartbeat(db, task, logger, "stuck-row healer", siteId, lastUserInteractionAt);
 					// rescheduleHeartbeat updates next_run_at + status via the outbox.
 					// It does NOT clear claim metadata; that is left to the next phase1 claim CAS, which

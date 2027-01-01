@@ -329,6 +329,8 @@ export interface Host extends SoftDeletable {
 	work_spool_capable: number;
 	/** 1 when the host runs the replicated credential store (R-CS14). */
 	credentials_capable?: number;
+	/** 1 when every `tasks` write on the host keeps the row ordering keys (#1112). */
+	task_row_keys_capable?: number;
 	models: string | null;
 	online_at: string | null;
 	modified_at: string;

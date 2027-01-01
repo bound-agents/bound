@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applySchema, type createAppContext, createDatabase } from "@bound/core";
+import { applySchema, type createAppContext, createDatabase, insertRow } from "@bound/core";
 import type { Task } from "@bound/shared";
 import { TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
@@ -12,8 +12,10 @@ import {
 	DEFERRED_MAX_RETRIES,
 	DEFERRED_RETRY_BACKOFF_MS_DEFAULT,
 	healStuckTasks,
+	rescheduleHeartbeat,
 	STUCK_THRESHOLD,
 } from "../scheduler";
+import { findLiveSystemTaskId } from "../task-resolution";
 
 describe("healStuckTasks", () => {
 	let tmpDir: string;
@@ -484,16 +486,148 @@ describe("healStuckTasks", () => {
 			expect(nextRunAt).toBeLessThanOrEqual(after + backoff);
 		});
 
-		it("still revives a cancelled heartbeat (uncancellable by design)", () => {
-			cleanupDb();
-			const taskId = randomUUID();
-			insertStuckTask(taskId, "heartbeat", "cancelled", 0, '{"interval_ms":120000}');
+		for (const type of ["heartbeat", "consolidation"] as const) {
+			const spec = type === "heartbeat" ? '{"interval_ms":120000}' : '{"interval_ms":14400000}';
+			const rowsOfType = () =>
+				db.query("SELECT * FROM tasks WHERE type = ? ORDER BY created_at").all(type) as Task[];
+			const insertLive = (id: string, createdAt: string) =>
+				insertRow(
+					db,
+					"tasks",
+					{
+						id,
+						type,
+						status: "pending",
+						trigger_spec: spec,
+						next_run_at: new Date(Date.now() + 60_000).toISOString(),
+						created_at: createdAt,
+						modified_at: createdAt,
+						deleted: 0,
+					} as never,
+					siteId,
+				);
 
-			expect(healStuckTasks(db, appContext.logger, siteId, new Date())).toBe(1);
-			const updated = db.query("SELECT status FROM tasks WHERE id = ?").get(taskId) as
-				Partial<Task> | undefined;
-			expect(updated?.status).toBe("pending");
-		});
+			it(`cancels every live ${type} but the first by (created_at, id)`, () => {
+				cleanupDb();
+				insertLive("later", "2027-01-01T00:00:01.000Z");
+				insertLive("zz", "2027-01-01T00:00:00.000Z");
+				insertLive("aa", "2027-01-01T00:00:00.000Z");
+				const before = new Map(rowsOfType().map((t) => [t.id, t as Record<string, unknown>]));
+
+				healStuckTasks(db, appContext.logger, siteId, new Date());
+
+				const rows = rowsOfType() as unknown as Array<Record<string, unknown>>;
+				const live = rows.filter((t) => t.status !== "cancelled" && t.deleted === 0);
+				expect(live.map((t) => t.id)).toEqual(["aa"]);
+				expect(findLiveSystemTaskId(db, type)).toBe("aa");
+				for (const id of ["zz", "later"]) {
+					const r = rows.find((t) => t.id === id) as Record<string, unknown>;
+					const b = before.get(id) as Record<string, unknown>;
+					expect(r.status).toBe("cancelled");
+					expect(r.run_epoch).toBe(Number(b.run_epoch) + 1);
+					expect(r.run_gen).toBe(Number(b.run_gen) + 1);
+				}
+				// Converged: a second tick changes nothing.
+				const logged = (db.query("SELECT COUNT(*) AS c FROM change_log").get() as { c: number }).c;
+				healStuckTasks(db, appContext.logger, siteId, new Date());
+				expect((db.query("SELECT COUNT(*) AS c FROM change_log").get() as { c: number }).c).toBe(
+					logged,
+				);
+			});
+
+			it(`heals a cancelled ${type} with no claim on the next tick`, () => {
+				cleanupDb();
+				insertLive("gone", "2027-01-01T00:00:00.000Z");
+				db.run("UPDATE tasks SET status = 'cancelled', claimed_by = NULL WHERE id = 'gone'");
+
+				expect(healStuckTasks(db, appContext.logger, siteId, new Date())).toBe(1);
+				const live = rowsOfType().filter((t) => t.status !== "cancelled");
+				expect(live).toHaveLength(1);
+				expect(live[0]?.id).not.toBe("gone");
+				expect(healStuckTasks(db, appContext.logger, siteId, new Date())).toBe(0);
+			});
+
+			it(`leaves a cancelled ${type} cancelled and starts a live successor (#1112)`, () => {
+				cleanupDb();
+				const taskId = randomUUID();
+				insertStuckTask(taskId, type, "cancelled", 0, spec);
+
+				expect(healStuckTasks(db, appContext.logger, siteId, new Date())).toBe(1);
+				const cancelled = db.query("SELECT status FROM tasks WHERE id = ?").get(taskId) as
+					Partial<Task> | undefined;
+				expect(cancelled?.status).toBe("cancelled");
+				const live = rowsOfType().filter((t) => t.status !== "cancelled");
+				expect(live).toHaveLength(1);
+				expect(live[0]?.id).not.toBe(taskId);
+				expect(live[0]?.status).toBe("pending");
+				expect(live[0]?.deleted).toBe(0);
+				expect(live[0]?.next_run_at).not.toBeNull();
+				// No change-log entry moves the cancelled row.
+				const logged = db
+					.query("SELECT COUNT(*) as c FROM change_log WHERE row_id = ?")
+					.get(taskId) as { c: number };
+				expect(logged.c).toBe(0);
+			});
+
+			it(`heals a cancelled ${type} once: repeated ticks keep one successor`, () => {
+				cleanupDb();
+				const taskId = randomUUID();
+				insertStuckTask(taskId, type, "cancelled", 0, spec);
+
+				expect(healStuckTasks(db, appContext.logger, siteId, new Date())).toBe(1);
+				expect(healStuckTasks(db, appContext.logger, siteId, new Date())).toBe(0);
+				expect(healStuckTasks(db, appContext.logger, siteId, new Date())).toBe(0);
+				expect(rowsOfType()).toHaveLength(2);
+				expect(rowsOfType().filter((t) => t.status === "pending")).toHaveLength(1);
+			});
+
+			it(`starts no successor for a cancelled ${type} while a live one exists`, () => {
+				cleanupDb();
+				const cancelledId = randomUUID();
+				const liveId = randomUUID();
+				insertStuckTask(cancelledId, type, "cancelled", 0, spec);
+				insertStuckTask(liveId, type, "completed", 0, spec);
+
+				// Only the completed row is revived, in place.
+				expect(healStuckTasks(db, appContext.logger, siteId, new Date())).toBe(1);
+				const rows = rowsOfType();
+				expect(rows).toHaveLength(2);
+				expect(rows.find((t) => t.id === cancelledId)?.status).toBe("cancelled");
+				expect(rows.find((t) => t.id === liveId)?.status).toBe("pending");
+			});
+
+			it(`two hosts healing the same cancelled ${type} name the same successor`, () => {
+				cleanupDb();
+				const taskId = randomUUID();
+				insertStuckTask(taskId, type, "cancelled", 0, spec);
+				healStuckTasks(db, appContext.logger, siteId, new Date());
+				const first = rowsOfType().find((t) => t.id !== taskId)?.id;
+				cleanupDb();
+				insertStuckTask(taskId, type, "cancelled", 0, spec);
+				healStuckTasks(db, appContext.logger, randomUUID(), new Date());
+				expect(rowsOfType().find((t) => t.id !== taskId)?.id).toBe(first);
+			});
+			it(`rescheduleHeartbeat leaves a cancelled ${type} cancelled`, () => {
+				cleanupDb();
+				const taskId = randomUUID();
+				insertStuckTask(taskId, type, "cancelled", 0, spec);
+				const task = db.query("SELECT * FROM tasks WHERE id = ?").get(taskId) as Task;
+				rescheduleHeartbeat(db, task, appContext.logger, "test", siteId, new Date());
+				const after = db.query("SELECT status FROM tasks WHERE id = ?").get(taskId) as Task;
+				expect(after.status).toBe("cancelled");
+			});
+			it(`stops reporting a cancelled ${type} once its successor is live`, () => {
+				cleanupDb();
+				insertStuckTask(randomUUID(), type, "cancelled", 0, spec);
+				const warns: string[] = [];
+				const logger = { ...appContext.logger, warn: (m: string) => warns.push(m) };
+				healStuckTasks(db, logger, siteId, new Date());
+				const first = warns.length;
+				expect(first).toBeGreaterThan(0);
+				healStuckTasks(db, logger, siteId, new Date());
+				expect(warns.length).toBe(first);
+			});
+		}
 
 		it("revives a heartbeat stuck in completed state (#104)", () => {
 			cleanupDb();
@@ -506,7 +640,7 @@ describe("healStuckTasks", () => {
 			expect(updated?.status).toBe("pending");
 			expect(updated?.next_run_at).not.toBeNull();
 		});
-		for (const status of ["completed", "failed", "cancelled"] as const) {
+		for (const status of ["completed", "failed"] as const) {
 			it(`revives a consolidation task stuck in ${status} state (perpetual system task)`, () => {
 				cleanupDb();
 				const taskId = randomUUID();

@@ -1970,6 +1970,11 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 	// credential store read the conservative 0 until their next registration.
 	ensureColumn(db, "hosts", "credentials_capable", "INTEGER NOT NULL DEFAULT 0");
 
+	// #1112: synced capability flag for hosts whose every `tasks` write keeps the
+	// per-row ordering keys. Hosts predating it read the conservative 0 until
+	// their next registration, which keeps keyed task-row merging switched off.
+	ensureColumn(db, "hosts", "task_row_keys_capable", "INTEGER NOT NULL DEFAULT 0");
+
 	// #430: each host advertises its booted sync crypto status as
 	// `{"suite": string, "pskPeers": string[]}` JSON (peer site ids with a
 	// pre-shared key configured; never key material). NULL when sync is not

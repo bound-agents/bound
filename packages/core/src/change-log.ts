@@ -147,6 +147,117 @@ export function readTaskRowForWrite(db: Database, id: string): Record<string, un
 	return readTaskRow(db, id);
 }
 
+const inWriteTx = <T>(db: Database, fn: () => T): T =>
+	db.inTransaction ? fn() : db.transaction(fn).immediate();
+
+/** What {@link writeRestoredRow} wrote. */
+export interface RestoredRowWrite {
+	/** The change-log HLC. */
+	hlc: string;
+	/** A cancelled or deleted task kept its whole run group; only its settings were restored. */
+	keptRun: boolean;
+}
+
+/**
+ * `boundctl restore` writing a row back from a change-log snapshot (#1112). For
+ * `tasks`, the stored run_epoch, run_gen and run_gen_key are kept (a row stored
+ * before the keys reads as 0, 0, ""), whatever the snapshot carries, and both
+ * stamps move past the stored ones. A cancelled or deleted task keeps its whole
+ * run group and only its settings are restored, so the restore never revives a
+ * cancel or delete, even on an epoch tie. A restore that moves the claim raises
+ * run_gen under a fresh key, so it cannot tie with a current claim. A missing
+ * row gets the keys of a new task. Other tables are written as given. Logs the
+ * row as stored.
+ */
+export function writeRestoredRow(
+	db: Database,
+	table: SyncedTableName,
+	id: string,
+	siteId: string,
+	rowData: Record<string, unknown>,
+): RestoredRowWrite {
+	return inWriteTx(db, () => {
+		let data = rowData;
+		let keptRun = false;
+		if (table === "tasks") {
+			const stored = readTaskRow(db, id);
+			const wanted =
+				typeof rowData.modified_at === "string" ? rowData.modified_at : new Date().toISOString();
+			if (!stored) {
+				data = { ...rowData, ...initialTaskKeys(wanted) };
+			} else {
+				const legacy = TASK_KEY_COLUMNS.every((c) => stored[c] === null || stored[c] === undefined);
+				const base: Record<string, unknown> = legacy
+					? {
+							settings_modified_at: stored.modified_at,
+							run_epoch: 0,
+							run_gen: 0,
+							run_gen_key: "",
+							run_modified_at: stored.modified_at,
+						}
+					: stored;
+				const settings_modified_at = stampAfter(base.settings_modified_at, wanted);
+				if (stored.status === "cancelled" || Number(stored.deleted ?? 0) === 1) {
+					keptRun = true;
+					data = { ...rowData, settings_modified_at };
+					for (const c of TASK_RUN_COLUMNS) data[c] = stored[c];
+					for (const c of ["run_epoch", "run_gen", "run_gen_key", "run_modified_at"] as const)
+						data[c] = base[c];
+				} else {
+					const claimMoved = (["claimed_by", "lease_id"] as const).some(
+						(c) => c in rowData && !sameValue(stored[c], rowData[c]),
+					);
+					data = {
+						...rowData,
+						settings_modified_at,
+						run_epoch: Number(base.run_epoch ?? 0),
+						run_gen: Number(base.run_gen ?? 0) + (claimMoved ? 1 : 0),
+						run_gen_key: claimMoved ? randomUUID() : String(base.run_gen_key ?? ""),
+						run_modified_at: stampAfter(base.run_modified_at, wanted),
+					};
+				}
+			}
+		}
+		const pk = getPkColumn(table);
+		const columns = Object.keys(data);
+		columns.forEach(validateColumnName);
+		const update = columns.filter((c) => c !== pk).map((c) => `${c} = excluded.${c}`);
+		db.run(
+			`INSERT INTO ${table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})
+			ON CONFLICT(${pk}) DO UPDATE SET ${update.join(", ")}`,
+			columns.map((c) => data[c] ?? null) as SqlBinding[],
+		);
+		const logged = table === "tasks" ? (readTaskRow(db, id) ?? data) : data;
+		return { hlc: createChangeLogEntry(db, table, id, siteId, logged), keptRun };
+	});
+}
+
+/**
+ * `boundctl restore` removing a row created after the restore point (#1112). A
+ * task is tombstoned as a delete: run_epoch and run_gen rise. Logs the full row.
+ * Returns the change-log HLC, or null when the row does not exist.
+ */
+export function tombstoneRestoredRow(
+	db: Database,
+	table: SyncedTableName,
+	id: string,
+	siteId: string,
+): string | null {
+	return inWriteTx(db, () => {
+		const now = new Date().toISOString();
+		const pk = getPkColumn(table);
+		const before = table === "tasks" ? readTaskRow(db, id) : null;
+		db.run(`UPDATE ${table} SET deleted = 1, modified_at = ? WHERE ${pk} = ?`, [now, id]);
+		let after = db.query(`SELECT * FROM ${table} WHERE ${pk} = ?`).get(id) as Record<
+			string,
+			unknown
+		> | null;
+		if (!after) return null;
+		if (before) after = stampTaskKeys(db, before, after, now);
+		return createChangeLogEntry(db, table, id, siteId, after);
+	});
+}
+
 // Validate column names to prevent SQL injection
 // Only allow lowercase letters, numbers, and underscores
 const VALID_COLUMN_NAME = /^[a-z_]+$/;

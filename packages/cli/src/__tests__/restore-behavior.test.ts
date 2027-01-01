@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applySchema, createDatabase, getSiteId } from "@bound/core";
+import { applySchema, createDatabase, getSiteId, insertRow, updateRow } from "@bound/core";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { runRestore } from "../commands/restore.js";
 
@@ -82,6 +82,38 @@ describe("restore command — restore and tombstone writes", () => {
 			},
 		};
 	}
+
+	it("keeps a task cancelled since the cutoff cancelled and says so (#1112)", async () => {
+		const db = setupDb();
+		const before = new Date(Date.now() - 120000).toISOString();
+		const task = {
+			id: "t1",
+			type: "cron",
+			status: "pending",
+			trigger_spec: "0 * * * *",
+			model_hint: null,
+			created_at: before,
+			modified_at: before,
+			deleted: 0,
+		};
+		insertRow(db, "tasks", { ...task, model_hint: "edited" } as never, SITE);
+		updateRow(db, "tasks", "t1", { status: "cancelled" }, SITE);
+		seedChangeLog(db, { table: "tasks", rowId: "t1", timestamp: before, rowData: task });
+		db.close();
+
+		const cap = captureLog();
+		try {
+			await runRestore({ before, preview: false, configDir: tempDir });
+		} finally {
+			cap.restore();
+		}
+
+		const reopened = createDatabase(join(tempDir, "bound.db"));
+		const row = reopened.query("SELECT status, model_hint FROM tasks WHERE id = 't1'").get();
+		reopened.close();
+		expect(row).toEqual({ status: "cancelled", model_hint: null });
+		expect(cap.lines.join("\n")).toContain("KEEP CANCELLED tasks.t1");
+	});
 
 	it("restores a row to its prior snapshot when a post-cutoff change edited it", async () => {
 		const db = setupDb();

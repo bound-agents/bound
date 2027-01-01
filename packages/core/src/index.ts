@@ -17,12 +17,14 @@ export {
 	setChangelogEventBus,
 	softDelete,
 	type TaskWriteKind,
+	tombstoneRestoredRow,
 	updateRow,
 	updateRowIf,
 	validateColumnName,
 	withChangeLog,
 	withTx,
 	writeMessageMetadata,
+	writeRestoredRow,
 } from "./change-log";
 export {
 	type ConfigError,

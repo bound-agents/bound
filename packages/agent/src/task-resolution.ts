@@ -10,6 +10,7 @@ import {
 	insertRow,
 	listHostsWithLiveness,
 	listSyncState,
+	updateRow,
 } from "@bound/core";
 import type { Task } from "@bound/shared";
 import { BOUND_NAMESPACE, deterministicUUID, formatError, SYSTEM_TASK_OWNER } from "@bound/shared";
@@ -655,6 +656,146 @@ export function canRunHere(db: Database, task: Task, hostName: string, siteId: s
 	return true;
 }
 
+type SystemTaskType = "heartbeat" | "consolidation";
+
+/**
+ * The live task of a perpetual system type: not deleted, not cancelled (#1112).
+ * Seeding, healing and the cancel refusal look it up by type, because a
+ * cancelled row is never moved back to pending in place; it gets a successor.
+ */
+export function findLiveSystemTaskId(db: Database, type: SystemTaskType): string | null {
+	const row = db
+		.query(
+			"SELECT id FROM tasks WHERE type = ? AND deleted = 0 AND status != 'cancelled' ORDER BY created_at, id LIMIT 1",
+		)
+		.get(type) as { id: string } | null;
+	return row?.id ?? null;
+}
+
+/**
+ * The first unused id in the successor chain starting at `id`. Each successor
+ * id derives from its predecessor, so two hosts replacing the same cancelled
+ * row name the same successor and sync converges on one row.
+ */
+function unusedSuccessorId(db: Database, id: string): string {
+	let next = id;
+	while (findTaskIdById(db, next)) next = deterministicUUID(BOUND_NAMESPACE, `successor:${next}`);
+	return next;
+}
+
+function insertSystemTask(
+	db: Database,
+	siteId: string,
+	type: SystemTaskType,
+	id: string,
+	intervalMs: number,
+): void {
+	const now = new Date();
+	const nextBoundary = Math.ceil(now.getTime() / intervalMs) * intervalMs;
+	insertRow(
+		db,
+		"tasks",
+		{
+			id,
+			type,
+			status: "pending",
+			trigger_spec: JSON.stringify({ type, interval_ms: intervalMs }),
+			payload: null,
+			created_at: now.toISOString(),
+			created_by: "system",
+			thread_id: null,
+			origin_thread_id: null,
+			owner_user_id: SYSTEM_TASK_OWNER,
+			claimed_by: null,
+			claimed_at: null,
+			lease_id: null,
+			next_run_at: new Date(nextBoundary).toISOString(),
+			last_run_at: null,
+			run_count: 0,
+			max_runs: null,
+			requires: null,
+			model_hint: null,
+			no_history: 1,
+			inject_mode: "status",
+			depends_on: null,
+			require_success: 0,
+			alert_threshold: 5,
+			consecutive_failures: 0,
+			event_depth: 0,
+			no_quiescence: 0,
+			allow_fallback: 0,
+			system_prompt_addition: null,
+			heartbeat_at: null,
+			result: null,
+			error: null,
+			modified_at: now.toISOString(),
+			deleted: 0,
+		},
+		siteId,
+	);
+}
+
+const systemTaskInterval = (type: SystemTaskType): number =>
+	type === "heartbeat" ? DEFAULT_HEARTBEAT_INTERVAL_MS : DEFAULT_CONSOLIDATION_INTERVAL_MS;
+
+/**
+ * Make sure a live task of `type` exists (#1112). With none, a new one is
+ * inserted at the first unused id of the chain starting at `fromId`. Returns
+ * the id inserted, or null when a live task already existed.
+ */
+export function ensureLiveSystemTask(
+	db: Database,
+	siteId: string,
+	type: SystemTaskType,
+	fromId: string = deterministicUUID(BOUND_NAMESPACE, type),
+): string | null {
+	if (findLiveSystemTaskId(db, type)) return null;
+	const id = unusedSuccessorId(db, fromId);
+	insertSystemTask(db, siteId, type, id, systemTaskInterval(type));
+	return id;
+}
+
+/**
+ * Cancel every live task of `type` but the one {@link findLiveSystemTaskId}
+ * names, the first by (created_at, id) (#1112). Two hosts seeding or healing
+ * before they sync can each start one; every host keeps the same keeper. The
+ * cancel ends the run's claim and raises run_epoch and run_gen, as any cancel
+ * does. Rows in `skip` (running here) are left for a later tick. Returns the
+ * ids cancelled.
+ */
+export function cancelExtraSystemTasks(
+	db: Database,
+	siteId: string,
+	type: SystemTaskType,
+	skip?: ReadonlySet<string>,
+): string[] {
+	const live = db
+		.query(
+			"SELECT id FROM tasks WHERE type = ? AND deleted = 0 AND status != 'cancelled' ORDER BY created_at, id",
+		)
+		.all(type) as Array<{ id: string }>;
+	const cancelled: string[] = [];
+	for (const { id } of live.slice(1)) {
+		if (skip?.has(id)) continue;
+		updateRow(
+			db,
+			"tasks",
+			id,
+			{
+				status: "cancelled",
+				next_run_at: null,
+				claimed_by: null,
+				claimed_at: null,
+				lease_id: null,
+			},
+			siteId,
+			{ supersede: true },
+		);
+		cancelled.push(id);
+	}
+	return cancelled;
+}
+
 /**
  * Default heartbeat cadence. The heartbeat is a system-managed, uncancellable
  * task seeded once per install. It has no operator config surface — the cadence
@@ -663,60 +804,8 @@ export function canRunHere(db: Database, task: Task, hostName: string, siteId: s
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 1_800_000; // 30 minutes
 
 export function seedHeartbeat(db: Database, siteId: string): void {
-	const id = deterministicUUID(BOUND_NAMESPACE, "heartbeat");
-	const now = new Date();
-	const intervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS;
-	const nextBoundary = Math.ceil(now.getTime() / intervalMs) * intervalMs;
-	const nextRunAt = new Date(nextBoundary).toISOString();
-	const triggerSpec = JSON.stringify({ type: "heartbeat", interval_ms: intervalMs });
-	const modelHint = null;
-
-	// Check if heartbeat task already exists (idempotent)
-	const existing = findTaskIdById(db, id);
-
-	if (!existing) {
-		insertRow(
-			db,
-			"tasks",
-			{
-				id,
-				type: "heartbeat",
-				status: "pending",
-				trigger_spec: triggerSpec,
-				payload: null,
-				created_at: now.toISOString(),
-				created_by: "system",
-				thread_id: null,
-				origin_thread_id: null,
-				owner_user_id: SYSTEM_TASK_OWNER,
-				claimed_by: null,
-				claimed_at: null,
-				lease_id: null,
-				next_run_at: nextRunAt,
-				last_run_at: null,
-				run_count: 0,
-				max_runs: null,
-				requires: null,
-				model_hint: modelHint,
-				no_history: 1,
-				inject_mode: "status",
-				depends_on: null,
-				require_success: 0,
-				alert_threshold: 5,
-				consecutive_failures: 0,
-				event_depth: 0,
-				no_quiescence: 0,
-				allow_fallback: 0,
-				system_prompt_addition: null,
-				heartbeat_at: null,
-				result: null,
-				error: null,
-				modified_at: now.toISOString(),
-				deleted: 0,
-			},
-			siteId,
-		);
-	}
+	// Idempotent: nothing is inserted while a live heartbeat exists.
+	ensureLiveSystemTask(db, siteId, "heartbeat");
 
 	// Migrate existing heartbeat tasks: the heartbeat doesn't need conversation
 	// history — it receives volatile enrichment (standing instructions, task digest,
@@ -736,58 +825,7 @@ export function seedHeartbeat(db: Database, siteId: string): void {
 const DEFAULT_CONSOLIDATION_INTERVAL_MS = 14_400_000; // 4 hours
 
 export function seedConsolidation(db: Database, siteId: string): void {
-	const id = deterministicUUID(BOUND_NAMESPACE, "consolidation");
-	const now = new Date();
-	const intervalMs = DEFAULT_CONSOLIDATION_INTERVAL_MS;
-	const nextBoundary = Math.ceil(now.getTime() / intervalMs) * intervalMs;
-	const nextRunAt = new Date(nextBoundary).toISOString();
-	const triggerSpec = JSON.stringify({ type: "consolidation", interval_ms: intervalMs });
-
-	const existing = findTaskIdById(db, id);
-
-	if (!existing) {
-		insertRow(
-			db,
-			"tasks",
-			{
-				id,
-				type: "consolidation",
-				status: "pending",
-				trigger_spec: triggerSpec,
-				payload: null,
-				created_at: now.toISOString(),
-				created_by: "system",
-				thread_id: null,
-				origin_thread_id: null,
-				owner_user_id: SYSTEM_TASK_OWNER,
-				claimed_by: null,
-				claimed_at: null,
-				lease_id: null,
-				next_run_at: nextRunAt,
-				last_run_at: null,
-				run_count: 0,
-				max_runs: null,
-				requires: null,
-				model_hint: null,
-				no_history: 1,
-				inject_mode: "status",
-				depends_on: null,
-				require_success: 0,
-				alert_threshold: 5,
-				consecutive_failures: 0,
-				event_depth: 0,
-				no_quiescence: 0,
-				allow_fallback: 0,
-				system_prompt_addition: null,
-				heartbeat_at: null,
-				result: null,
-				error: null,
-				modified_at: now.toISOString(),
-				deleted: 0,
-			},
-			siteId,
-		);
-	}
+	ensureLiveSystemTask(db, siteId, "consolidation");
 
 	dangerouslyExecuteRawWrite(db, {
 		sql: "UPDATE tasks SET no_history = 1 WHERE type = 'consolidation' AND no_history = 0",

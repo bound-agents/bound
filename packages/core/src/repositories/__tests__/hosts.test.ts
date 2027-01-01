@@ -4,6 +4,7 @@ import type { Host } from "@bound/shared";
 import { createCoreTestDb } from "../../__tests__/test-database";
 import { insertRow, softDelete } from "../../index";
 import {
+	allLiveHostsWriteTaskRowKeys,
 	findHostCredentialsCapabilityById,
 	findHostDoctorRowById,
 	findHostNameAndVersionById,
@@ -291,6 +292,53 @@ describe("repositories/hosts finders", () => {
 		it("listHostMcpInfo projects mcp metadata, excludes deleted (zero-extra case)", () => {
 			const rows = listHostMcpInfo(db).map((r) => r.site_id);
 			expect(rows).toEqual(["h1", "h2"]);
+		});
+	});
+
+	// ---- #1112: task ordering-key capability ---------------------------------
+
+	describe("allLiveHostsWriteTaskRowKeys (#1112)", () => {
+		const add = (siteId: string, capable?: 0 | 1) =>
+			insertRow(
+				db,
+				"hosts",
+				{
+					...makeHost({ site_id: siteId }),
+					...(capable === undefined ? {} : { task_row_keys_capable: capable }),
+				},
+				SITE,
+			);
+
+		it("is true when every live host advertises it", () => {
+			add("a", 1);
+			add("b", 1);
+			expect(allLiveHostsWriteTaskRowKeys(db)).toBe(true);
+		});
+
+		it("is false in a mixed-version cluster", () => {
+			add("a", 1);
+			add("b", 0);
+			expect(allLiveHostsWriteTaskRowKeys(db)).toBe(false);
+		});
+
+		it("reads a host that never advertised it (column default) as not capable", () => {
+			add("a", 1);
+			add("old");
+			expect(allLiveHostsWriteTaskRowKeys(db)).toBe(false);
+		});
+
+		it("ignores a removed old host", () => {
+			add("a", 1);
+			add("old", 0);
+			softDelete(db, "hosts", "old", SITE);
+			expect(allLiveHostsWriteTaskRowKeys(db)).toBe(true);
+		});
+
+		it("is false with no live hosts, so an unregistered cluster never switches on", () => {
+			expect(allLiveHostsWriteTaskRowKeys(db)).toBe(false);
+			add("gone", 1);
+			softDelete(db, "hosts", "gone", SITE);
+			expect(allLiveHostsWriteTaskRowKeys(db)).toBe(false);
 		});
 	});
 });
