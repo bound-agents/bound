@@ -4,7 +4,9 @@
  * The turn's usage is the sum of the usage in the final response to each of
  * its prompts; `usage_update` notifications never reach here (the ACP client
  * drops them, R-ET147). Counts follow Bound's convention: `input` is the
- * uncached input, the harness's `inputTokens` less `cachedReadTokens`. The
+ * uncached input. ACP's `inputTokens` already excludes `cachedReadTokens`
+ * (agy 1.6.5: `totalTokens` = `inputTokens` + `outputTokens` + `cachedReadTokens`,
+ * and `outputTokens` includes `thoughtTokens`), so it is taken as is. The
  * total is `estimated` when a prompt was cancelled, failed, did not resolve,
  * or resolved without usage (R-ET148).
  */
@@ -57,7 +59,7 @@ export class AgyTurnUsageAccumulator {
 			return;
 		}
 		const cacheRead = count(usage.cachedReadTokens);
-		this.input += Math.max(0, count(usage.inputTokens) - cacheRead);
+		this.input += count(usage.inputTokens);
 		this.output += count(usage.outputTokens);
 		this.cacheRead += cacheRead;
 		this.cacheWrite += count(usage.cachedWriteTokens);

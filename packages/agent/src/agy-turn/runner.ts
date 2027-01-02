@@ -174,12 +174,15 @@ const isFinished = (status: string | null) => status === "completed" || status =
 const tokenCount = (value: unknown): number | null =>
 	typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 
-/** A prompt's final usage in the record's terms; an unreported cache count stays null (R-ET147). */
+/**
+ * A prompt's final usage in the record's terms; an unreported cache count stays null (R-ET147).
+ * ACP's `inputTokens` already excludes `cachedReadTokens` (agy 1.6.5).
+ */
 function externalUsage(usage: AgyPromptUsage | null): ExternalPromptUsage | null {
 	if (!usage) return null;
 	const cacheRead = tokenCount(usage.cachedReadTokens);
 	return {
-		tokens_in: Math.max(0, (tokenCount(usage.inputTokens) ?? 0) - (cacheRead ?? 0)),
+		tokens_in: tokenCount(usage.inputTokens) ?? 0,
 		tokens_out: tokenCount(usage.outputTokens) ?? 0,
 		tokens_cache_read: cacheRead,
 		tokens_cache_write: tokenCount(usage.cachedWriteTokens),

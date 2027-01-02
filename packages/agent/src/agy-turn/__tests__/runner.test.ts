@@ -259,13 +259,13 @@ describe("a turn that completes (R-ET143 to R-ET148, R-ET169)", () => {
 				turnId: "turn-1",
 				end: {
 					status: "ok",
-					usage: { input: 90, output: 20, cacheRead: 10, cacheWrite: 0, estimated: false },
+					usage: { input: 100, output: 20, cacheRead: 10, cacheWrite: 0, estimated: false },
 					// Per prompt, an unreported cache count stays null (R-ET147).
 					prompts: [
 						{
 							outcome: "resolved",
 							usage: {
-								tokens_in: 90,
+								tokens_in: 100,
 								tokens_out: 20,
 								tokens_cache_read: 10,
 								tokens_cache_write: null,

@@ -22,21 +22,26 @@ describe("print-mode result (R-ET9, R-ET12)", () => {
 			response: "T",
 			structured: { title: "T" },
 			error: null,
-			usage: { input: 21800 - 17228, output: 149, cacheRead: 17228 },
+			usage: { input: 21800, output: 149, cacheRead: 17228 },
 		});
 		expect(parseAgyPrintResult("no events\n")).toBeNull();
 		const two = `${result({ status: "ERROR", error: "first" })}${result({ status: "SUCCESS", response: "last" })}`;
 		expect(parseAgyPrintResult(two)?.response).toBe("last");
 	});
-	it("input counts only uncached tokens, as Bound's usage does, and never goes negative", () => {
+	it("input_tokens is already uncached in agy 1.6.5, so it is taken as is", () => {
 		const u = (usage: Record<string, unknown>) =>
 			parseAgyPrintResult(result({ status: "SUCCESS", response: "T", usage }))?.usage;
-		expect(u({ input_tokens: 100, cache_read_tokens: 40 })).toEqual({
-			input: 60,
-			output: 0,
-			cacheRead: 40,
-		});
-		expect(u({ input_tokens: 10, cache_read_tokens: 40 })?.input).toBe(0);
+		// Recorded live: a second frame read 10733 tokens from cache on top of 2294 new ones.
+		expect(
+			u({
+				input_tokens: 2294,
+				output_tokens: 282,
+				thinking_tokens: 172,
+				cache_read_tokens: 10733,
+				total_tokens: 2576,
+			}),
+		).toEqual({ input: 2294, output: 282, cacheRead: 10733 });
+		expect(u({ input_tokens: -5, cache_read_tokens: 40 })?.input).toBe(0);
 	});
 });
 
@@ -81,6 +86,19 @@ describe("outcomes (R-ET16, R-ET17)", () => {
 			kind: "transport",
 			message: "agy printed no result (exit 3)",
 		});
+	});
+	it("a flag error whose help text mentions sign-in is a transport failure, not signed_out", () => {
+		for (const line of [
+			"Error: flags provided but not defined: -disable-telemetry",
+			"Error: flag provided but not defined: -disable-telemetry",
+			"Error: unknown flag: --disable-telemetry",
+		]) {
+			const stderr = `${line}\nUsage: antigravity [flags]\n  login   Sign in to your account\n`;
+			expect(classifyAgyPrintOutput("", 2, stderr)).toEqual({
+				kind: "transport",
+				message: "agy rejected its arguments (exit 2)",
+			});
+		}
 	});
 	it("a SUCCESS with an error field and no answer is not completed", () => {
 		expect(ok({ status: "SUCCESS", response: "", error: "RESOURCE_EXHAUSTED" }).kind).toBe(

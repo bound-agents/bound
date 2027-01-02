@@ -7,25 +7,58 @@ import { AgyTurnUsageAccumulator } from "../usage";
 const usage = (input: number, output: number, cacheRead?: number | null, cacheWrite?: number) => ({
 	inputTokens: input,
 	outputTokens: output,
-	totalTokens: input + output,
+	totalTokens: input + output + (cacheRead ?? 0),
 	...(cacheRead !== undefined && { cachedReadTokens: cacheRead }),
 	...(cacheWrite !== undefined && { cachedWriteTokens: cacheWrite }),
 });
 
 describe("AgyTurnUsageAccumulator", () => {
-	it("sums the final response of every prompt, input without the cached part (R-ET147)", () => {
+	it("sums the final response of every prompt; ACP's inputTokens is already uncached (R-ET147)", () => {
 		const acc = new AgyTurnUsageAccumulator();
 		const a = acc.promptSent();
 		const b = acc.promptSent();
 		acc.promptResolved(a, { stopReason: "end_turn", usage: usage(1000, 50, 800, 10) });
 		acc.promptResolved(b, { stopReason: "end_turn", usage: usage(300, 20, null) });
 		expect(acc.total()).toEqual({
-			input: 200 + 300,
+			input: 1000 + 300,
 			output: 70,
 			cacheRead: 800,
 			cacheWrite: 10,
 			estimated: false,
 		});
+	});
+
+	it("reads agy 1.6.5's per-prompt PromptResponse.usage as recorded live", () => {
+		// Two prompts in one session: each response is that prompt's own usage;
+		// totalTokens = inputTokens + outputTokens + cachedReadTokens, thoughts inside outputTokens.
+		const first = {
+			inputTokens: 12284,
+			outputTokens: 38,
+			cachedReadTokens: 0,
+			cachedWriteTokens: 0,
+			thoughtTokens: 36,
+			totalTokens: 12322,
+		};
+		const second = {
+			inputTokens: 2311,
+			outputTokens: 739,
+			cachedReadTokens: 10095,
+			cachedWriteTokens: 0,
+			thoughtTokens: 608,
+			totalTokens: 13145,
+		};
+		const acc = new AgyTurnUsageAccumulator();
+		acc.promptResolved(acc.promptSent(), { stopReason: "end_turn", usage: first });
+		acc.promptResolved(acc.promptSent(), { stopReason: "end_turn", usage: second });
+		const t = acc.total();
+		expect(t).toEqual({
+			input: 12284 + 2311,
+			output: 38 + 739,
+			cacheRead: 10095,
+			cacheWrite: 0,
+			estimated: false,
+		});
+		expect(t.input + t.output + t.cacheRead).toBe(first.totalTokens + second.totalTokens);
 	});
 
 	it("takes one final response per prompt; a repeat or an unknown prompt adds nothing (R-ET147)", () => {
@@ -37,11 +70,11 @@ describe("AgyTurnUsageAccumulator", () => {
 		expect(acc.total()).toMatchObject({ input: 100, output: 10, estimated: false });
 	});
 
-	it("never counts input below zero, nor a bad count", () => {
+	it("never counts a bad count", () => {
 		const acc = new AgyTurnUsageAccumulator();
 		acc.promptResolved(acc.promptSent(), {
 			stopReason: "end_turn",
-			usage: { inputTokens: 10, outputTokens: Number.NaN, cachedReadTokens: 50 },
+			usage: { inputTokens: -1, outputTokens: Number.NaN, cachedReadTokens: 50 },
 		});
 		expect(acc.total()).toEqual({
 			input: 0,

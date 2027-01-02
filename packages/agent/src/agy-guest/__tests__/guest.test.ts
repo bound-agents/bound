@@ -433,6 +433,8 @@ describe("namespace scripts (R-ET44–R-ET46, §4.4)", () => {
 			"-w",
 			"--",
 			"setpriv",
+			"--pdeathsig",
+			"KILL",
 			"--no-new-privs",
 			"--inh-caps=-all",
 			"--ambient-caps=-all",

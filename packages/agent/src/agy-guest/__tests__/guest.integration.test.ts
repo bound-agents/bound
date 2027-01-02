@@ -128,7 +128,7 @@ test(
 			expect(await ok("t1", "ls -A /data")).toBe("");
 			expect(await ok("t1", "ls -A /home; ls -A /mnt /media")).toBe("user\n/media:\n\n/mnt:\n");
 			expect(await ok("t1", "ls -A /run /run/bound")).toBe(
-				"/run:\nbound\n\n/run/bound:\nbin\nexternal\n",
+				"/run:\nbound\n\n/run/bound:\nbin\nconfig\nexternal\n",
 			);
 
 			// 3. /dev holds no block device; /proc/sys and /sys are read-only.
@@ -173,6 +173,24 @@ test(
 			await Bun.sleep(500);
 			expect((await root(sleepers)).stdout.trim()).toBe("0");
 			expect((await root("cat /data/agy-layers/t2/upper/etc/agy-probe")).stdout).toBe("two\n");
+
+			// 6b. SIGKILL on a joined command's handle ends the command, not only nsenter (R-ET162).
+			const t1Pid = guest.namespacePid("t1");
+			if (t1Pid === undefined) throw new Error("t1 has no namespace");
+			// One argv word: only the sleep, not nsenter or setpriv, has `654` alone.
+			const join = agyJoinArgv(t1Pid, ["sh", "-c", "exec sleep 654"]);
+			const joined = await executor.spawn(join.file, join.args, { cwd: "/" });
+			void joined.stdout.pipeTo(new WritableStream()).catch(() => {});
+			void joined.stderr.pipeTo(new WritableStream()).catch(() => {});
+			const joinedSleepers = "cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' '\\n' | grep -cx 654";
+			const until = Date.now() + 10_000;
+			while ((await root(joinedSleepers)).stdout.trim() !== "1" && Date.now() < until)
+				await Bun.sleep(200);
+			expect((await root(joinedSleepers)).stdout.trim()).toBe("1");
+			joined.kill("SIGKILL");
+			await joined.ended;
+			await Bun.sleep(500);
+			expect((await root(joinedSleepers)).stdout.trim()).toBe("0");
 
 			// 8. An idle harness stops its holder; the layer stays for the next namespace.
 			const firstPid = guest.namespacePid("t1");

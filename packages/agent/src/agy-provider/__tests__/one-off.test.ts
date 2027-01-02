@@ -144,7 +144,8 @@ describe("plan (R-ET9–R-ET12, R-ET14)", () => {
 		expect(p.agentMd).toContain("inheritCustomizations: false");
 		expect(p.agentMd).toContain("Be terse.");
 		expect(p.prompt).toBe("Title this");
-		expect(p.command).toContain("--disable-telemetry");
+		// agy 1.6.5's print mode rejects --disable-telemetry (exit 2).
+		expect(p.command).not.toContain("--disable-telemetry");
 		expect(p.command.slice(p.command.indexOf("--agent"), p.command.indexOf("--agent") + 2)).toEqual(
 			["--agent", AGY_ONE_OFF_AGENT],
 		);

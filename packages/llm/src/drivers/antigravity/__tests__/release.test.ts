@@ -51,11 +51,19 @@ describe("binary digest (R-ET26)", () => {
 });
 
 describe("telemetry, self-update, surveys (R-ET22, R-ET23)", () => {
-	it("passes --disable-telemetry to every mode that accepts it", () => {
+	it("passes --disable-telemetry only to acp, the one mode agy 1.6.5 defines it on", () => {
 		expect(agyArgv("acp", [])).toEqual([AGY_BINARY_PATH, "acp", "--disable-telemetry"]);
 		const print = agyArgv("print", ["--model", "m"]);
-		expect(print[0]).toBe(AGY_BINARY_PATH);
-		expect(print).toContain("--disable-telemetry");
+		expect(print).toEqual([
+			AGY_BINARY_PATH,
+			"--input-format",
+			"stream-json",
+			"--output-format",
+			"stream-json",
+			"--model",
+			"m",
+		]);
+		expect(agyArgv("usage", [])).toEqual([AGY_BINARY_PATH, "usage", "--json"]);
 	});
 	it("keeps self-update off in every process's environment", () => {
 		expect(agyCommandEnv().AGY_CLI_DISABLE_AUTO_UPDATE).toBe("1");

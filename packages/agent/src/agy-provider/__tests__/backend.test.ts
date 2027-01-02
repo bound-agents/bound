@@ -144,7 +144,7 @@ describe("Antigravity one-off backend (§4.5, R-ET14, R-ET17)", () => {
 			{
 				type: "done",
 				usage: {
-					input_tokens: 40,
+					input_tokens: 100,
 					output_tokens: 7,
 					cache_read_tokens: 60,
 					cache_write_tokens: null,

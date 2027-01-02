@@ -11,8 +11,9 @@
 
 /**
  * Token counts in Bound's convention (the `done` chunk's `usage`): `input` is
- * only the uncached input, `cacheRead` the cached part; the harness reports
- * `input_tokens` with the cached part included, so it is subtracted.
+ * only the uncached input, `cacheRead` the cached part. agy 1.6.5 already
+ * reports `input_tokens` without the cached part (`total_tokens` =
+ * `input_tokens` + `output_tokens`), so it is taken as is.
  */
 export interface AgyPrintUsage {
 	/** Uncached input tokens. */
@@ -61,7 +62,7 @@ export function parseAgyPrintResult(stdout: string): AgyPrintResult | null {
 		error: typeof last.error === "string" && last.error !== "" ? last.error : null,
 		usage: usage
 			? {
-					input: Math.max(0, count(usage.input_tokens) - cacheRead),
+					input: count(usage.input_tokens),
 					output: count(usage.output_tokens),
 					cacheRead,
 				}
@@ -95,6 +96,7 @@ const REFUSED = /blocked by content safety|STATUS_BLOCKED_CONTENT|\bSAFETY\b|PRO
 const RATE_LIMITED = /RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|rate limit|quota/i;
 const SIGNED_OUT = /not logged in|UNAUTHENTICATED|sign in|log in again/i;
 const OUTPUT_LIMIT = /MAX_TOKENS|max_output_tokens|output limit/i;
+const FLAG_ERROR = /flags? provided but not defined|unknown (shorthand )?flag/i;
 
 function hasAnswer(text: string, structured: unknown): boolean {
 	return text.trim() !== "" || (structured !== null && structured !== undefined);
@@ -112,6 +114,9 @@ export function classifyAgyPrintOutput(
 ): AgyPrintOutcome {
 	const r = parseAgyPrintResult(stdout);
 	if (!r) {
+		if (FLAG_ERROR.test(stderrTail)) {
+			return { kind: "transport", message: `agy rejected its arguments (exit ${exitCode})` };
+		}
 		if (REFUSED.test(stderrTail)) return { kind: "refused", message: "agy refused the request" };
 		if (SIGNED_OUT.test(stderrTail)) return { kind: "signed_out", message: "agy is not signed in" };
 		if (RATE_LIMITED.test(stderrTail)) {

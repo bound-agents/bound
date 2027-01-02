@@ -89,9 +89,21 @@ const MODE_ARGS = {
 
 export type AgyMode = keyof typeof MODE_ARGS;
 
-/** argv of an `agy` process: telemetry off in every mode (R-ET23). */
+/**
+ * Modes whose command line takes `--disable-telemetry`. agy 1.6.5 defines it
+ * only on `acp`; print mode and `usage` exit 2 on it ("flags provided but not
+ * defined"), before or after the subcommand.
+ */
+const TELEMETRY_FLAG_MODES: ReadonlySet<AgyMode> = new Set<AgyMode>(["acp"]);
+
+/** argv of an `agy` process: telemetry off wherever the command line can say so (R-ET23). */
 export function agyArgv(mode: AgyMode, extra: readonly string[]): string[] {
-	return [AGY_BINARY_PATH, ...MODE_ARGS[mode], "--disable-telemetry", ...extra];
+	return [
+		AGY_BINARY_PATH,
+		...MODE_ARGS[mode],
+		...(TELEMETRY_FLAG_MODES.has(mode) ? ["--disable-telemetry"] : []),
+		...extra,
+	];
 }
 
 /** Environment of every `agy` process: self-update off, whatever the caller passed (R-ET22). */

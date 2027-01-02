@@ -146,10 +146,14 @@ export function agyLayerPaths(root: string, runId: string): AgyLayerPaths {
 	};
 }
 
-/** `setpriv` argv that keeps only {@link AGY_KEPT_CAPS} for the program after it (R-ET45). */
-function agyPrivilegeDrop(): string[] {
+/**
+ * `setpriv` argv that keeps only {@link AGY_KEPT_CAPS} for the program after it (R-ET45).
+ * With `dieWithParent`, the program gets SIGKILL when its parent dies.
+ */
+function agyPrivilegeDrop(opts: { dieWithParent?: boolean } = {}): string[] {
 	return [
 		"setpriv",
+		...(opts.dieWithParent ? ["--pdeathsig", "KILL"] : []),
 		"--no-new-privs",
 		"--inh-caps=-all",
 		"--ambient-caps=-all",
@@ -306,7 +310,13 @@ export function agyHolderArgv(paths: AgyLayerPaths): { file: string; args: strin
 	};
 }
 
-/** argv that runs `command` inside the namespace whose init is `nsPid`, privileges dropped (R-ET45). */
+/**
+ * argv that runs `command` inside the namespace whose init is `nsPid`, privileges dropped (R-ET45).
+ * `nsenter -p` forks: `command` is nsenter's child, not nsenter itself, so a
+ * SIGKILL to the spawned handle reaches only nsenter. `--pdeathsig KILL` ends
+ * `command` with it instead of leaving it running under the namespace's init
+ * while the holder lives (R-ET162).
+ */
 export function agyJoinArgv(
 	nsPid: number,
 	command: readonly string[],
@@ -325,7 +335,7 @@ export function agyJoinArgv(
 			"-r",
 			"-w",
 			"--",
-			...agyPrivilegeDrop(),
+			...agyPrivilegeDrop({ dieWithParent: true }),
 			...command,
 		],
 	};
