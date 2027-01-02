@@ -48,6 +48,13 @@ export interface ExecutorRunResult {
 	retry?: Error;
 	/** Nothing was claimed, or the claims gave the turn nothing to read, so no turn ran (#966). */
 	noTurn?: boolean;
+	/**
+	 * #1085 D9-3: another writer (the external turn's route host, or the erasure drain) already
+	 * wrote the thread's notice of how this turn ended. It decides how `turnEndOf` classifies
+	 * the end: an `aborted` run stopped by the route host (`external turn stopped`, no error)
+	 * ends `cancelled`, as a native cancel does, rather than `failed`.
+	 */
+	noticeAlreadyWritten?: boolean;
 	[key: string]: unknown;
 }
 
@@ -88,6 +95,14 @@ export function failureText(error: unknown): string {
 
 function turnEndOf(result: ExecutorRunResult): TurnEnd {
 	if (result.outcome === "aborted" && !result.abortReason) return { outcome: "cancelled" };
+	// D9-3: a user's stop the route host applied ends cancelled, as a native cancel does.
+	if (
+		result.noticeAlreadyWritten &&
+		result.outcome === "aborted" &&
+		result.error === undefined &&
+		result.abortReason === "external turn stopped"
+	)
+		return { outcome: "cancelled" };
 	const reasons = [
 		result.error,
 		result.refusal,

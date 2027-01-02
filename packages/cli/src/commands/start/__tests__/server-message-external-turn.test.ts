@@ -442,7 +442,7 @@ describe("initServer — message external turn (#1085 S5g)", () => {
 		expect(claims(threadId)).toEqual(["processing"]);
 	});
 
-	it("an external turn that ended on its route host is not failed again here (D9-3)", async () => {
+	it("an external turn that ended on its route host reports its end once, with no second notice (D9-3)", async () => {
 		const { factory } = externalLoop();
 		const ctx = await boot(factory, "0.0.1");
 		const { threadId } = seedTurn(ctx);
@@ -451,14 +451,18 @@ describe("initServer — message external turn (#1085 S5g)", () => {
 		await until(ended(threadId));
 		const r = returned.find((x) => x.threadId === threadId)?.r;
 		expect(r?.claimedIds).toHaveLength(1);
-		expect(r?.error).toBeUndefined();
-		expect(r?.abortReason).toBeUndefined();
+		// The loop's own end is returned, marked as already told to the thread.
+		expect(r?.outcome).toBe("aborted");
+		expect(r?.error).toBe("External turn interrupted; it may have run on the route host");
+		expect(r?.noticeAlreadyWritten).toBe(true);
 		expect(claims(threadId)).toEqual(["consumed"]);
 		expect(
 			db
 				.query("SELECT COUNT(*) AS n FROM messages WHERE thread_id = ? AND role = 'alert'")
 				.get(threadId),
 		).toEqual({ n: 0 });
+		// One run: no retry of a turn whose notice the route host wrote.
+		expect(returned.filter((x) => x.threadId === threadId)).toHaveLength(1);
 	});
 
 	it("a second stale wake is a failure reported here, not a silent completion", async () => {

@@ -5,6 +5,7 @@ import {
 	acceptExternalWakeAnswer,
 	type ExternalWakeAnswer,
 	type ExternalWakeAnswerLogger,
+	markExternalWakeOutcomeTaken,
 	readExternalWakeSend,
 } from "./external-wake-sends";
 import { noteExternalTurnInterrupted } from "./external-wake-turns";
@@ -347,6 +348,80 @@ export class ExternalWakeMessageSweep {
 		const host = findHostRoutingRowById(this.db, routeSiteId);
 		return host !== null && isHostFresh(host, now, this.staleMs);
 	}
+}
+
+/**
+ * #1085 companion sweep, starting host: task and aux wakes whose owner is over while their
+ * outcome is still untaken. An aux owner is over when its seed message is gone, deleted,
+ * marked `foreground_settled`, or its background report was delivered (`background_reported`);
+ * a seed that only carries `background_parent` is a live dispatcher-owned errand. A task owner
+ * (`firing:<taskId>:<at>` or `event:<taskId>:<message>`) is over when the task is missing,
+ * deleted, or neither `claimed` nor `running`. A settled record is marked taken, as
+ * {@link retireRunExternalWakes} does; an unsettled one is settled `interrupted` with the one
+ * R-ET168 notice and then marked taken, so no later run resumes it. Message wakes are never
+ * read. Each record is one immediate transaction. With no untaken run record a pass is one
+ * indexed read.
+ */
+export function retireOrphanedRunExternalWakes(
+	db: Database,
+	siteId: string,
+	logger: ExternalWakeAnswerLogger,
+): { retired: number; interrupted: number } {
+	const rows = db
+		.query<{ wake_id: string; turn_kind: "task" | "aux"; owner_id: string; state: string }, []>(
+			`SELECT wake_id, turn_kind, owner_id, state FROM external_wake_sends
+			 WHERE turn_kind IN ('task', 'aux') AND owner_id IS NOT NULL AND outcome_taken_at IS NULL
+			 ORDER BY created_at, rowid`,
+		)
+		.all();
+	let retired = 0;
+	let interrupted = 0;
+	for (const row of rows) {
+		if (!runOwnerOver(db, row.turn_kind, row.owner_id)) continue;
+		consumeExternalWakeAnswers(db, siteId, logger, row.wake_id);
+		const entry = readExternalWakeSend(db, row.wake_id);
+		if (!entry || entry.outcome_taken_at !== null) continue;
+		if (!INTERRUPTIBLE.has(entry.state)) {
+			if (markExternalWakeOutcomeTaken(db, row.wake_id)) retired++;
+			continue;
+		}
+		const settled = withTx(
+			db,
+			() =>
+				interruptExternalWake(db, row.wake_id, entry.state, siteId) &&
+				markExternalWakeOutcomeTaken(db, row.wake_id),
+			{ immediate: true },
+		);
+		if (settled) interrupted++;
+	}
+	return { retired, interrupted };
+}
+
+function runOwnerOver(db: Database, kind: "task" | "aux", ownerId: string): boolean {
+	if (kind === "aux") {
+		const seed = db
+			.query<{ deleted: number; metadata: string | null }, [string]>(
+				"SELECT deleted, metadata FROM messages WHERE id = ?",
+			)
+			.get(ownerId);
+		if (!seed || seed.deleted !== 0) return true;
+		let meta: Record<string, unknown> = {};
+		try {
+			const parsed = seed.metadata ? (JSON.parse(seed.metadata) as unknown) : null;
+			if (parsed && typeof parsed === "object") meta = parsed as Record<string, unknown>;
+		} catch {
+			// Unreadable metadata settles nothing: the seed stays live.
+		}
+		return meta.foreground_settled !== undefined || meta.background_reported === true;
+	}
+	const match = /^(?:firing|event):(.+?):/.exec(ownerId);
+	if (!match?.[1]) return false;
+	const task = db
+		.query<{ status: string; deleted: number }, [string]>(
+			"SELECT status, deleted FROM tasks WHERE id = ?",
+		)
+		.get(match[1]);
+	return !task || task.deleted !== 0 || (task.status !== "claimed" && task.status !== "running");
 }
 
 function readFinalMessage(db: Database, id: string | null): ExternalWakeFinalMessage | null {

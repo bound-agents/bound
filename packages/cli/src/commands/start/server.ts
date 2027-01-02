@@ -2065,8 +2065,19 @@ export async function initServer(deps: ServerDeps): Promise<ServerResult> {
 						if (abortSignal.aborted) return {};
 						settleTurn();
 						if (userCancelled) return { claimedIds, outcome: "aborted" as const };
-						if (routeHostReported) return { claimedIds };
 						const { outcome, error, abortReason, refusal } = loopEnd;
+						// D9-3: the route host already told the thread how the turn ended. The end is still
+						// reported (turn:ended, the stored turn outcome), marked so nothing writes a second
+						// notice or runs the turn again.
+						if (routeHostReported)
+							return {
+								claimedIds,
+								outcome,
+								error,
+								abortReason,
+								refusal,
+								noticeAlreadyWritten: true,
+							};
 						return { claimedIds, outcome, error, abortReason, refusal };
 					} catch (error) {
 						const message = failureText(error);

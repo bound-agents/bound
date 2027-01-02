@@ -38,6 +38,7 @@ import {
 	findLiveThreadById,
 	findMessageById,
 	findOtherLiveTaskWake,
+	findRunningExternalWakeForThread,
 	findThreadIdById,
 	getClientToolCallStatus,
 	getDurableWork,
@@ -65,6 +66,7 @@ import {
 	refuseClaimedExternalWakes,
 	releaseDurableWorkClaim,
 	reopenIntakeAwaitingSync,
+	retireOrphanedRunExternalWakes,
 	setExternalTurnReleaseHook,
 	startThreadRun,
 	stopExternalWake,
@@ -540,6 +542,17 @@ export interface ExternalTurnProvider extends ExternalTurnStopper {
 		payload: ExternalNotifyWakeupPayload;
 		held: HeldWork[];
 	}): Promise<void>;
+	/**
+	 * #1085 R-ET155: offer a notification that reached this host while the thread's external
+	 * turn runs here to the harness as a further prompt. `model` is the running turn's model
+	 * when known. Accepted: the harness took it and nothing else runs it. Anything else (refused,
+	 * a throw) leaves it held for the turn (R-ET156 to R-ET158). `messageId` is the relay entry's
+	 * id, stable across redeliveries of the same notification, so a provider can deduplicate.
+	 */
+	steer?(
+		threadId: string,
+		prompt: { messageId: string; text: string; model?: string },
+	): Promise<{ accepted: boolean; reason?: string }>;
 }
 
 /** The answer of a wake whose provider settled before its turn opened. No harness detail. */
@@ -948,6 +961,12 @@ export class RelayProcessor {
 				messageSweep.run();
 			} catch (error) {
 				this.logger.error("External wake message sweep failed", { error });
+			}
+			// #1085 companion sweep: task and aux wakes whose owner is over are retired.
+			try {
+				retireOrphanedRunExternalWakes(this.db, this.siteId, this.logger);
+			} catch (error) {
+				this.logger.error("External wake orphan sweep failed", { error });
 			}
 		};
 		runMessageSweep();
@@ -2613,6 +2632,11 @@ export class RelayProcessor {
 			threadId: payload.thread_id,
 			sourceSiteId: entry.source_site_id,
 		});
+		if (
+			payload.payload &&
+			(await this.steerRunningExternalTurn(entry, payload.thread_id, payload.payload))
+		)
+			return null;
 		deliverNotificationWakeup(this.db, this.eventBus, {
 			thread_id: payload.thread_id,
 			payload: payload.payload,
@@ -2620,6 +2644,54 @@ export class RelayProcessor {
 			idempotency_key: entry.idempotency_key ?? payload.idempotency_key,
 		});
 		return null;
+	}
+
+	/**
+	 * #1085 R-ET155: while an external turn holds the thread here, the provider's `steer` is
+	 * offered the notification first. Only a plain notification whose `content` is a string is
+	 * offered; a typed payload (a background result, a silent or task-completion notice) always
+	 * falls through and is stored as a row. True only when the harness accepted it; then no native
+	 * turn and no held row follow. A refusal, a throw or no `steer` returns false, and the
+	 * notification is held for the turn as before (R-ET156 to R-ET158). Logged without text.
+	 */
+	private async steerRunningExternalTurn(
+		entry: RelayInboxEntry,
+		threadId: string,
+		notification: Record<string, unknown>,
+	): Promise<boolean> {
+		if (typeof notification.content !== "string") return false;
+		const steer = this.externalTurnProvider?.steer;
+		if (!steer) return false;
+		const wakeId = findRunningExternalWakeForThread(this.db, threadId);
+		if (!wakeId) return false;
+		const model =
+			this.db
+				.query<{ model_id: string | null }, [string]>(
+					`SELECT t.model_id FROM external_wake_turns l JOIN turns t ON t.id = l.turn_id
+					 WHERE l.wake_id = ?`,
+				)
+				.get(wakeId)?.model_id ?? undefined;
+		const text = notification.content;
+		try {
+			const answer = await steer.call(this.externalTurnProvider, threadId, {
+				messageId: entry.id,
+				text,
+				...(model && { model }),
+			});
+			if (answer.accepted) return true;
+			this.logger.info("[relay] External turn steer refused; notification held", {
+				entryId: entry.id,
+				wakeId,
+				reason: answer.reason,
+			});
+		} catch (error) {
+			this.logger.warn("[relay] External turn steer failed; notification held", {
+				entryId: entry.id,
+				wakeId,
+				error: error instanceof Error ? error.name : "unknown",
+			});
+		}
+		return false;
 	}
 
 	/**

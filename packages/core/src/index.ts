@@ -263,6 +263,7 @@ export {
 	type ExternalWakeUnstartedProbe,
 	type ExternalWakeWaitOptions,
 	type ExternalWakeWaitOutcome,
+	retireOrphanedRunExternalWakes,
 	type SyncedFinalMessageWaitOptions,
 } from "./external-wake-answers";
 export {

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Logger } from "@bound/shared";
+import { type Logger, type NumberedMessage, TypedEventEmitter } from "@bound/shared";
 import { cleanupTmpDirSync } from "@bound/shared/test-utils";
 import { createDatabase } from "../database";
 import { acknowledgeBatch, claimPending, enqueueMessage } from "../dispatch";
@@ -771,4 +771,30 @@ describe("ThreadExecutor drain mode (#530)", () => {
 		await execution;
 		expect(await executor.waitForIdle(20)).toBe(true);
 	});
+});
+
+describe("ThreadExecutor turn end of a route-host stop (#1085 D9-3)", () => {
+	const message = (n: number): NumberedMessage => ({ client_id: "c", client_seq: n });
+	const stopped = { outcome: "aborted", abortReason: "external turn stopped" };
+	const cases: Array<[ExecutorRunResult, string]> = [
+		[{ ...stopped, noticeAlreadyWritten: true }, "cancelled"],
+		[stopped, "failed"],
+	];
+	for (const [result, outcome] of cases) {
+		it(`ends ${JSON.stringify(result)} as ${outcome}`, async () => {
+			const eventBus = new TypedEventEmitter();
+			const ended: string[] = [];
+			eventBus.on("turn:ended", (e) => {
+				ended.push(e.outcome);
+			});
+			const reporting = new ThreadExecutor(db, noopLogger, { eventBus });
+			const threadId = randomUUID();
+			enqueueMessage(db, randomUUID(), threadId, message(1));
+			await reporting.execute(threadId, async () => {
+				drainOnce(threadId);
+				return result;
+			});
+			expect(ended).toEqual([outcome]);
+		});
+	}
 });
