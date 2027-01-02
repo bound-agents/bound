@@ -229,6 +229,7 @@ export type ExternalTurnEndKind =
 	| "failed"
 	| "erased"
 	| "interrupted"
+	| "continued"
 	| "timed_out"
 	| "stopped"
 	| "released";

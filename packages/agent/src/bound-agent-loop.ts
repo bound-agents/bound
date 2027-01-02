@@ -96,13 +96,17 @@ import {
 	segmentConfirmedMessages,
 } from "./delegation-segments";
 import {
+	areTurnToolOutcomesKnown,
 	type ExternalTurnAssembleCaller,
 	type ExternalTurnHook,
 	type ExternalTurnHookInput,
 	type ExternalTurnRunResult,
+	externalFailureNext,
 	externalTurnLoopEnd,
+	hasUnknownToolOutcomeSince,
 } from "./external-turn-runner";
 import type { ExternalWakeBuildInput } from "./external-wake-builder";
+import { takeOverExternalWakeContinuation } from "./external-wake-continuation";
 import { trackFilePath } from "./file-thread-tracker";
 import { reportFriction } from "./friction";
 import { describeHeldDeletions } from "./held-deletions";
@@ -349,7 +353,16 @@ type BranchStart = {
 	redirected: boolean;
 	redirectedFrom: string | null;
 	excludedSite: string | null;
+	/** #1085 piece 14d (R-ET38): the external turn continues a failed native turn. */
+	continuationCue?: string;
 };
+
+/** #1085 piece 14d (R-ET38): the cue a continuing external turn's prompt carries. */
+const EXTERNAL_CONTINUATION_CUE =
+	"The previous attempt at this work stopped partway because its model route failed. The completed steps are in the session above; continue the work from there without repeating them.";
+
+/** #1085 piece 14d: mode switches one run may make, so turn modes never ping-pong. */
+const MAX_TURN_MODE_SWITCHES = 1;
 
 /**
  * Read-only boundless client tools (#622). Their precommit start only builds
@@ -1108,6 +1121,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		routeId: string | null,
 		routeSiteId: string,
 		caller: ExternalTurnAssembleCaller,
+		continuationCue?: string,
 	): ExternalWakeBuildInput {
 		if (routeId === null) throw new Error("external turn: the resolved route has no RouteId");
 		const { assembled, nowMs, tools } = this.assembleExternalContext(res);
@@ -1127,6 +1141,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 				description: t.function.description,
 				parameters: t.function.parameters,
 			})),
+			...(continuationCue ? { continuationCue } : {}),
 			nowMs,
 		};
 	}
@@ -1268,7 +1283,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					routeSiteId,
 					redirected,
 					redirectedFrom,
-					assemble: (caller) => this.externalWakeInput(res, routeId, routeSiteId, caller),
+					...(start?.continuationCue ? { continuationCue: start.continuationCue } : {}),
+					assemble: (caller) =>
+						this.externalWakeInput(res, routeId, routeSiteId, caller, start?.continuationCue),
 				});
 			} catch (error) {
 				// A wake may already be queued: end the run with no retry and no native turn,
@@ -1299,6 +1316,63 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 					return { waitAborted: true };
 				}
 				continue;
+			}
+			// #1085 piece 14d (R-ET33 to R-ET35, R-ET18, R-ET19): the external route failed.
+			if (outcome.kind === "failed" && outcome.reason === "failed") {
+				const next = externalFailureNext({
+					toolOutcomesKnown: areTurnToolOutcomesKnown(
+						this.ctx.db,
+						this.ctx.siteId,
+						this.config.threadId,
+						outcome.wakeId,
+					),
+					switchesUsed: this.turnModeSwitches,
+					maxSwitches: MAX_TURN_MODE_SWITCHES,
+				});
+				if (next === "interrupted" && outcome.wakeId !== null) {
+					// R-ET35: a tool call's outcome is unknown, so the work does not continue.
+					const interrupted: ExternalTurnRunResult = {
+						kind: "interrupted",
+						wakeId: outcome.wakeId,
+						take: outcome.take,
+					};
+					this.externalTurnOutcome = interrupted;
+					const end = externalTurnLoopEnd(interrupted);
+					return {
+						ended: { kind: "error", error: end.error ?? "external turn interrupted", endRun: end },
+						waitAborted: false,
+					};
+				}
+				if (next === "continue_native") {
+					// R-ET34: a new native turn on the next eligible route. The failed prompt is
+					// never sent again (R-ET18); what the turn recorded stays in the thread
+					// (R-ET19), so the native assembly continues from it. `take` is still marked.
+					if (outcome.routeId !== null) this.failedRouteIds.add(outcome.routeId);
+					this.turnModeSwitches++;
+					this.ctx.logger.warn("[agent-loop] External route failed; continuing natively", {
+						threadId: this.config.threadId,
+						wakeId: outcome.wakeId,
+						routeId: outcome.routeId,
+					});
+					if (this.aborted || this.config.abortSignal?.aborted === true)
+						return { waitAborted: true };
+					return { waitAborted: await this.resolveAndWait(hintedModel, pin, false, waitBudgetMs) };
+				}
+			}
+			// M1 (R-ET36): the route host returned the work as a continuation while this run
+			// waited. Within the switch budget the run takes it over (consuming the
+			// `continuation:<wakeId>` notification, so no second turn starts) and continues
+			// natively here, so its caller sees the real outcome. Otherwise it ends quietly and
+			// the notification drives the continuing turn.
+			if (
+				outcome.kind === "continued" &&
+				this.turnModeSwitches < MAX_TURN_MODE_SWITCHES &&
+				takeOverExternalWakeContinuation(this.ctx.db, this.config.threadId, outcome.wakeId)
+			) {
+				if (routeId !== null) this.failedRouteIds.add(routeId);
+				this.turnModeSwitches++;
+				if (this.aborted || this.config.abortSignal?.aborted === true) return { waitAborted: true };
+				return { waitAborted: await this.resolveAndWait(hintedModel, pin, false, waitBudgetMs) };
 			}
 			const end = externalTurnLoopEnd(outcome);
 			return {
@@ -1371,6 +1445,8 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			...(this.externalTurnOutcome !== null && {
 				externalTurn: { kind: this.externalTurnOutcome.kind, take: this.externalTurnOutcome.take },
 			}),
+			// #1085 piece 14d: an external handoff's end, which a `stop` decision cannot carry.
+			...(this.externalHandoffEnd ?? {}),
 			...extra,
 		});
 		this.finalRefusal = null;
@@ -1809,6 +1885,11 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			from = backendId;
 		}
 
+		// #1085 piece 14d (R-ET33, R-ET34, R-ET38): at a step boundary the work may continue
+		// in a new turn on an external route. Bounded so turn modes never ping-pong.
+		const handoff = await this.failOverToExternalTurn();
+		if (handoff) return handoff;
+
 		// Re-resolve the SAME logical model over the unified ranked pool (§5.1)
 		// minus every route this chain consumed: the next candidate may be another
 		// local route or a remote host, whichever ranks next. When a refusal walk
@@ -1891,6 +1972,86 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		// or capability set: rebuild the frame against it instead of replaying the
 		// message array and tools assembled for the failed route.
 		return { action: "retry", rebuildFrame: true };
+	}
+
+	/** #1085 piece 14d: turn-mode switches this run made (bounded by MAX_TURN_MODE_SWITCHES). */
+	private turnModeSwitches = 0;
+	/** #1085 piece 14d: the end of an external turn a failover handed off to, merged into the result. */
+	private externalHandoffEnd: Partial<AgentLoopResult> | null = null;
+	/** #1085 piece 14d (R-ET35): when this run started; its own tool rows are those since. */
+	private runStartedIso = new Date().toISOString();
+
+	/**
+	 * #1085 piece 14d (R-ET33, R-ET34, R-ET38): a native route failed at a step boundary
+	 * (no model output reached the caller; every earlier tool call's result is stored, since
+	 * a round persists its results before the next model call). When the failover walk,
+	 * excluding every failed route, lands on a `whole_turn` external route, the work
+	 * continues there in a new turn carrying the continuation cue. Null leaves the ordinary
+	 * native walk in charge. At most MAX_TURN_MODE_SWITCHES per run: no ping-pong.
+	 */
+	private async failOverToExternalTurn(): Promise<LoopTurnDecision | null> {
+		const hook = this.config.externalTurn;
+		if (!hook || this.config.noTools === true) return null;
+		if (this.modelCallDeliveredOutput) return null;
+		if (this.turnModeSwitches >= MAX_TURN_MODE_SWITCHES) return null;
+		const { logicalModel, pin } = parseModelHint(this.config.modelId);
+		if (pin !== null || !hook.admits()) return null;
+		const resolved = resolveModel(
+			this.config.modelId,
+			this.modelRouter,
+			this.ctx.db,
+			this.ctx.siteId,
+			{ ...this.requirements, whole_turn: true },
+			{
+				threadId: this.config.threadId,
+				claimTrial: true,
+				effort: this.effortRequest(),
+				excludeRouteIds: new Set(this.failedRouteIds),
+				sameLogicalModelOnly: true,
+				atStepBoundary: true,
+			},
+		);
+		if (resolved.kind === "error") return null;
+		if (resolved.turnMode !== "external") {
+			releaseUntrackedTrial(this.modelRouter, resolved);
+			return null;
+		}
+		// R-ET35: a call of this run whose outcome is unknown keeps the work off an external
+		// route. The next eligible route is external, so the run ends interrupted; no request
+		// is sent to any route.
+		if (hasUnknownToolOutcomeSince(this.ctx.db, this.config.threadId, this.runStartedIso)) {
+			releaseUntrackedTrial(this.modelRouter, resolved);
+			this.externalTurnEnded = true;
+			this.externalHandoffEnd = {
+				error: "Turn interrupted: a tool call's outcome is unknown, so the work does not continue",
+				abortReason: "turn interrupted",
+				mayHaveRun: true as const,
+			};
+			return { action: "stop", outcome: "aborted", reason: "turn interrupted" };
+		}
+		this.turnModeSwitches++;
+		this.lastModelResolution = resolved;
+		this.trackClaimedTrial(resolved);
+		const branch = await this.branchExternalTurn(hook, logicalModel, pin, 0, {
+			redirected: false,
+			redirectedFrom: null,
+			excludedSite: null,
+			continuationCue: EXTERNAL_CONTINUATION_CUE,
+		});
+		if (!branch.ended) return null;
+		this.externalTurnEnded = true;
+		const end = branch.ended.endRun;
+		// A `stop` decision carries only outcome and reason: keep the rest for the result.
+		this.externalHandoffEnd = {
+			...(end?.error !== undefined && { error: end.error }),
+			...(end?.abortReason !== undefined && { abortReason: end.abortReason }),
+			...(end?.mayHaveRun === true && { mayHaveRun: true as const }),
+		};
+		return {
+			action: "stop",
+			outcome: end?.outcome ?? "model-failed",
+			reason: end?.abortReason ?? end?.error ?? "external continuation",
+		};
 	}
 
 	/** Retry a brief 429 only when no other route can take over. Do not park the
@@ -4202,6 +4363,9 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 		this.externalTurnPending = true;
 		this.externalTurnOutcome = null;
 		this.externalTurnEnded = false;
+		this.turnModeSwitches = 0;
+		this.externalHandoffEnd = null;
+		this.runStartedIso = new Date().toISOString();
 		return super.run();
 	}
 

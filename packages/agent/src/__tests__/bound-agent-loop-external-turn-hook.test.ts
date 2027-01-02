@@ -9,7 +9,12 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { AppContext } from "@bound/core";
-import { applyMetricsSchema, applySchema, EXTERNAL_WAKE_MIN_VERSION } from "@bound/core";
+import {
+	applyMetricsSchema,
+	applySchema,
+	EXTERNAL_WAKE_MIN_VERSION,
+	enqueueNotification,
+} from "@bound/core";
 import type { ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { LLMError, ModelRouter } from "@bound/llm";
 import { MainAgentLoop } from "../agent-loop";
@@ -19,6 +24,7 @@ import {
 	type ExternalTurnRunResult,
 	externalTurnLoopEnd,
 } from "../external-turn-runner";
+import type { ExternalWakeBuildInput } from "../external-wake-builder";
 
 const SITE = "site-local";
 const LOGICAL = "shared-model";
@@ -260,9 +266,9 @@ describe("external turn hook after the first resolution (S5d)", () => {
 		expect(result.externalTurn).toEqual({ kind: "redirect", take: "w0" });
 	});
 
-	it("failed ends the run model-failed; interrupted and released end it aborted, no model request", async () => {
+	it("a stale failure ends the run model-failed; interrupted and released end it aborted, no model request", async () => {
 		const failed = fakeHook([
-			{ kind: "failed", wakeId: "w1", routeId: EXT_ROUTE, reason: "failed", take: "w1" },
+			{ kind: "failed", wakeId: "w1", routeId: EXT_ROUTE, reason: "stale", take: "w1" },
 		]);
 		const r1 = await makeLoop(failed.hook).run();
 		expect(r1.outcome).toBe("model-failed");
@@ -427,6 +433,427 @@ describe("external turn hook after the first resolution (S5d)", () => {
 		// A second resolution in the same run (changed hint at a turn boundary) does not ask.
 		await (loop as unknown as { resolveModel: () => Promise<unknown> }).resolveModel();
 		expect(seen).toEqual([true, false]);
+	});
+
+	// #1085 piece 14d (R-ET34, R-ET38): a native route that fails before any output hands
+	// the work to an external route with the continuation cue; at most one mode switch.
+	it("a native pre-output failure at a step boundary continues on the external route with the cue", async () => {
+		const failing = new (class extends CountingBackend {
+			override async *chat(params: ChatParams): AsyncGenerator<StreamChunk> {
+				if (this.calls === 0) {
+					this.calls++;
+					throw new LLMError("Unauthorized", "test", 401);
+				}
+				yield* super.chat(params);
+			}
+		})();
+		router = new ModelRouter(
+			new Map<string, LLMBackend>([
+				[NATIVE, failing],
+				[EXT, ext],
+			]),
+			NATIVE,
+			undefined,
+			new Map([
+				[NATIVE, { id: NATIVE, provider: "test", model: NATIVE, logicalModel: LOGICAL }],
+				[
+					EXT,
+					{
+						id: EXT,
+						provider: "test",
+						model: EXT,
+						logicalModel: LOGICAL,
+						turnMode: "external" as const,
+					},
+				],
+			]),
+			undefined,
+			Date.now,
+			new Map([
+				[EXT, { routeId: EXT_ROUTE, reasoningOrigin: `${SITE}:test` }],
+				[NATIVE, { routeId: `${SITE}:test:${NATIVE}`, reasoningOrigin: `${SITE}:test` }],
+			]),
+		);
+		let asked = 0;
+		// The first pick is native (the hook admits nothing yet); failover may go external.
+		const { hook, calls } = fakeHook([{ kind: "interrupted", wakeId: "w1", take: "w1" }], {
+			admits: () => asked++ > 0,
+		});
+		const loop = makeLoop(hook);
+		const result = await loop.run();
+		expect(failing.calls).toBe(1);
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.routeId).toBe(EXT_ROUTE);
+		expect(calls[0]?.continuationCue).toContain("stopped partway");
+		expect(ext.calls).toBe(0);
+		expect(result.outcome).toBe("aborted");
+		// The budget is spent: a second route failure never switches mode again.
+		const raw = loop as unknown as { failOverToExternalTurn: () => Promise<unknown> };
+		expect(await raw.failOverToExternalTurn()).toBeNull();
+		expect(calls).toHaveLength(1);
+		// #1085 piece 14d: the handoff keeps the external end's mayHaveRun and reason.
+		expect(result.mayHaveRun).toBe(true);
+		expect(result.abortReason).toBe("external turn interrupted");
+		expect(result.externalTurn).toEqual({ kind: "interrupted", take: "w1" });
+	});
+
+	it("no step-boundary handoff after model output reached the caller", async () => {
+		const { hook, calls } = fakeHook([], { admits: () => true });
+		const loop = makeLoop(hook);
+		(loop as unknown as { modelCallDeliveredOutput: boolean }).modelCallDeliveredOutput = true;
+		const raw = loop as unknown as { failOverToExternalTurn: () => Promise<unknown> };
+		expect(await raw.failOverToExternalTurn()).toBeNull();
+		expect(calls).toHaveLength(0);
+	});
+
+	/** A native route that fails once before output, then an external route of the same model. */
+	function useFailoverRouter(): CountingBackend {
+		const failing = new (class extends CountingBackend {
+			override async *chat(params: ChatParams): AsyncGenerator<StreamChunk> {
+				if (this.calls === 0) {
+					this.calls++;
+					throw new LLMError("Unauthorized", "test", 401);
+				}
+				yield* super.chat(params);
+			}
+		})();
+		router = new ModelRouter(
+			new Map<string, LLMBackend>([
+				[NATIVE, failing],
+				[EXT, ext],
+			]),
+			NATIVE,
+			undefined,
+			new Map([
+				[NATIVE, { id: NATIVE, provider: "test", model: NATIVE, logicalModel: LOGICAL }],
+				[
+					EXT,
+					{
+						id: EXT,
+						provider: "test",
+						model: EXT,
+						logicalModel: LOGICAL,
+						turnMode: "external" as const,
+					},
+				],
+			]),
+			undefined,
+			Date.now,
+			new Map([
+				[EXT, { routeId: EXT_ROUTE, reasoningOrigin: `${SITE}:test` }],
+				[NATIVE, { routeId: `${SITE}:test:${NATIVE}`, reasoningOrigin: `${SITE}:test` }],
+			]),
+		);
+		return failing;
+	}
+
+	const CALLER = {
+		triggers: [{ message_id: "m1" }],
+		triggerCount: 1,
+		ownerUserId: "u",
+		fileReadScope: "all" as const,
+		thinkingLevel: "high" as const,
+		confirmedWatermark: "0000000000000_0000_0000000000000000",
+	};
+
+	/** A hook that assembles its wake input, as a real hook's `runExternalTurn` does. */
+	function assemblingHook(results: ExternalTurnRunResult[], admits: () => boolean) {
+		const built: ExternalWakeBuildInput[] = [];
+		const hook: ExternalTurnHook = {
+			admits,
+			pathSupported: () => true,
+			run: async (input) => {
+				built.push(input.assemble(CALLER));
+				const next = results.shift();
+				if (!next) throw new Error("hook called more often than expected");
+				return next;
+			},
+		};
+		return { hook, built };
+	}
+
+	// #1085 piece 14d (R-ET38): the cue reaches the builder input the hook assembles.
+	it("a continuing external turn's assembled wake input carries the continuation cue", async () => {
+		useFailoverRouter();
+		let asked = 0;
+		const { hook, built } = assemblingHook(
+			[{ kind: "interrupted", wakeId: "w1", take: "w1" }],
+			() => asked++ > 0,
+		);
+		await makeLoop(hook).run();
+		expect(built).toHaveLength(1);
+		expect(built[0]?.continuationCue).toContain("stopped partway");
+	});
+
+	it("a first external pick's assembled wake input carries no cue", async () => {
+		const { hook, built } = assemblingHook(
+			[{ kind: "interrupted", wakeId: "w1", take: "w1" }],
+			() => true,
+		);
+		await makeLoop(hook).run();
+		expect(built).toHaveLength(1);
+		expect(built[0]?.continuationCue).toBeUndefined();
+	});
+
+	// #1085 piece 14d (R-ET33 to R-ET35, R-ET18, R-ET19): an external turn whose route failed.
+	describe("an external route failure", () => {
+		const at = (ms: number) => new Date(Date.now() + ms).toISOString();
+		function sent(wakeId: string): void {
+			const t = at(1000);
+			db.run(
+				"INSERT INTO external_wake_sends (wake_id, thread_id, turn_kind, owner_id, state, left_host, route_site_id, created_at, modified_at) VALUES (?, ?, 'message', NULL, 'accepted', 0, ?, ?, ?)",
+				[wakeId, threadId, SITE, t, t],
+			);
+		}
+		function toolCall(callId: string, result: string | null): void {
+			const t = at(2000);
+			db.run(
+				`INSERT INTO messages (id, thread_id, role, content, created_at, modified_at, host_origin, deleted)
+				 VALUES (?, ?, 'tool_call', ?, ?, ?, ?, 0)`,
+				[
+					randomUUID(),
+					threadId,
+					JSON.stringify([{ type: "tool_use", id: callId, name: "bash", input: {} }]),
+					t,
+					t,
+					SITE,
+				],
+			);
+			if (result === null) return;
+			db.run(
+				`INSERT INTO messages (id, thread_id, role, content, tool_name, created_at, modified_at, host_origin, deleted)
+				 VALUES (?, ?, 'tool_result', ?, ?, ?, ?, ?, 0)`,
+				[randomUUID(), threadId, result, callId, at(2500), at(2500), SITE],
+			);
+		}
+		const toolRows = () =>
+			(
+				db
+					.query(
+						"SELECT count(*) AS n FROM messages WHERE thread_id = ? AND role IN ('tool_call', 'tool_result')",
+					)
+					.get(threadId) as { n: number }
+			).n;
+		const failed = (w: string): ExternalTurnRunResult => ({
+			kind: "failed",
+			wakeId: w,
+			routeId: EXT_ROUTE,
+			reason: "failed",
+			take: w,
+		});
+
+		it("continues natively when every tool outcome is known: no resend, records kept", async () => {
+			sent("w1");
+			toolCall("c1", "ok");
+			const { hook, calls } = fakeHook([failed("w1")]);
+			const result = await makeLoop(hook).run();
+			expect(result.outcome).toBe("completed");
+			// R-ET18: the failed prompt is not sent again; the work goes on natively.
+			expect(calls).toHaveLength(1);
+			expect(ext.calls).toBe(0);
+			expect(native.calls).toBe(1);
+			// R-ET19: what the external turn recorded stays.
+			expect(toolRows()).toBe(2);
+			expect(result.externalTurn).toEqual({ kind: "failed", take: "w1" });
+		});
+
+		for (const [label, result] of [
+			["a call with no result", null],
+			[
+				"an outcome unknown result",
+				'Error: tool "bash" outcome unknown: it did not confirm it stopped',
+			],
+		] as const) {
+			it(`is marked interrupted and does not continue on ${label} (R-ET35)`, async () => {
+				sent("w1");
+				toolCall("c1", result);
+				const { hook, calls } = fakeHook([failed("w1")]);
+				const end = await makeLoop(hook).run();
+				expect(end.outcome).toBe("aborted");
+				expect(end.abortReason).toBe("external turn interrupted");
+				expect(end.mayHaveRun).toBe(true);
+				expect(end.externalTurn).toEqual({ kind: "interrupted", take: "w1" });
+				expect(calls).toHaveLength(1);
+				expect(ext.calls + native.calls).toBe(0);
+			});
+		}
+
+		it("ends with the mode-switch budget spent: no ping-pong back to native", async () => {
+			const failing = useFailoverRouter();
+			sent("w1");
+			toolCall("c1", "ok");
+			let asked = 0;
+			const { hook, calls } = fakeHook([failed("w1")], { admits: () => asked++ > 0 });
+			const result = await makeLoop(hook).run();
+			expect(result.outcome).toBe("model-failed");
+			expect(result.error).toContain("External turn failed (failed)");
+			expect(result.mayHaveRun).toBe(true);
+			expect(calls).toHaveLength(1);
+			expect(failing.calls).toBe(1);
+			expect(result.externalTurn).toEqual({ kind: "failed", take: "w1" });
+		});
+
+		// M4 (R-ET35, R-ET36): a remote route's rows are not here; never continue natively.
+		it("a remote route with known outcomes does not continue natively: interrupted", async () => {
+			sent("w1");
+			db.run("UPDATE external_wake_sends SET route_site_id = 'remote-host' WHERE wake_id = 'w1'");
+			toolCall("c1", "ok");
+			const { hook } = fakeHook([failed("w1")]);
+			const end = await makeLoop(hook).run();
+			expect(end.outcome).toBe("aborted");
+			expect(end.externalTurn).toEqual({ kind: "interrupted", take: "w1" });
+			expect(ext.calls + native.calls).toBe(0);
+		});
+
+		// S3: only the anchored unknown-outcome result is unknown.
+		it("ordinary output mentioning outcome unknown counts as known", async () => {
+			sent("w1");
+			toolCall("c1", "log line: outcome unknown: retrying");
+			const { hook } = fakeHook([failed("w1")]);
+			const end = await makeLoop(hook).run();
+			expect(end.outcome).toBe("completed");
+			expect(native.calls).toBe(1);
+		});
+	});
+
+	// M1 (R-ET36): a live waiter whose wake is continued takes the continuation over: it
+	// consumes `continuation:<wakeId>` and continues natively inside the same run.
+	const continuationRows = () =>
+		db
+			.query(
+				"SELECT claim_state FROM durable_work WHERE kind = 'dispatch_message' AND idempotency_key = 'continuation:w1'",
+			)
+			.all() as Array<{ claim_state: string }>;
+	const queueContinuation = () =>
+		enqueueNotification(
+			db,
+			threadId,
+			{ kind: "external_turn_continuation", continues: "turn-1", wake_id: "w1" },
+			"continuation:w1",
+		);
+
+	for (const queuedFirst of [true, false]) {
+		it(`a continued live waiter continues natively in-run (notification ${queuedFirst ? "queued" : "not yet queued"})`, async () => {
+			const hook: ExternalTurnHook = {
+				admits: () => true,
+				pathSupported: () => true,
+				run: async () => {
+					if (queuedFirst) queueContinuation();
+					return { kind: "continued", wakeId: "w1", take: "w1" };
+				},
+			};
+			const end = await makeLoop(hook).run();
+			expect(end.outcome).toBe("completed");
+			expect(end.error).toBeUndefined();
+			expect(ext.calls).toBe(0);
+			expect(native.calls).toBe(1);
+			expect(end.externalTurn).toEqual({ kind: "continued", take: "w1" });
+			// A later delivery of the notification adds nothing: no second continuing turn.
+			queueContinuation();
+			expect(continuationRows()).toEqual([{ claim_state: "consumed" }]);
+		});
+	}
+
+	it("a continued waiter whose notification was already claimed ends quietly, no native turn", async () => {
+		const hook: ExternalTurnHook = {
+			admits: () => true,
+			pathSupported: () => true,
+			run: async () => {
+				queueContinuation();
+				db.run(
+					"UPDATE durable_work SET claim_state = 'processing' WHERE idempotency_key = 'continuation:w1'",
+				);
+				return { kind: "continued", wakeId: "w1", take: "w1" };
+			},
+		};
+		const end = await makeLoop(hook).run();
+		expect(end.outcome).toBe("completed");
+		expect(ext.calls + native.calls).toBe(0);
+		expect(continuationRows()).toEqual([{ claim_state: "processing" }]);
+	});
+
+	it("a continued waiter with the switch budget spent ends quietly and leaves the notification", async () => {
+		const failing = useFailoverRouter();
+		let asked = 0;
+		const hook: ExternalTurnHook = {
+			admits: () => asked++ > 0,
+			pathSupported: () => true,
+			run: async () => {
+				queueContinuation();
+				return { kind: "continued", wakeId: "w1", take: "w1" };
+			},
+		};
+		const end = await makeLoop(hook).run();
+		expect(end.outcome).toBe("completed");
+		expect(failing.calls).toBe(1);
+		expect(ext.calls).toBe(0);
+		expect(continuationRows()).toEqual([{ claim_state: "pending" }]);
+	});
+
+	// M5 (R-ET35): a native failure whose next eligible route is external, with an unknown
+	// outcome in this run, ends the run interrupted: no request to any route.
+	it("a native failure with an unknown outcome and an external next pick ends interrupted", async () => {
+		const failing = new (class extends CountingBackend {
+			override async *chat(params: ChatParams): AsyncGenerator<StreamChunk> {
+				if (this.calls === 0) {
+					this.calls++;
+					const t = new Date().toISOString();
+					db.run(
+						`INSERT INTO messages (id, thread_id, role, content, tool_name, created_at, modified_at, host_origin, deleted)
+						 VALUES (?, ?, 'tool_result', ?, 'c9', ?, ?, ?, 0)`,
+						[
+							randomUUID(),
+							threadId,
+							'Error: tool "bash" outcome unknown: it did not confirm it stopped',
+							t,
+							t,
+							SITE,
+						],
+					);
+					throw new LLMError("Unauthorized", "test", 401);
+				}
+				yield* super.chat(params);
+			}
+		})();
+		router = new ModelRouter(
+			new Map<string, LLMBackend>([
+				[NATIVE, failing],
+				[EXT, ext],
+			]),
+			NATIVE,
+			undefined,
+			new Map([
+				[NATIVE, { id: NATIVE, provider: "test", model: NATIVE, logicalModel: LOGICAL }],
+				[
+					EXT,
+					{
+						id: EXT,
+						provider: "test",
+						model: EXT,
+						logicalModel: LOGICAL,
+						turnMode: "external" as const,
+					},
+				],
+			]),
+			undefined,
+			Date.now,
+			new Map([
+				[EXT, { routeId: EXT_ROUTE, reasoningOrigin: `${SITE}:test` }],
+				[NATIVE, { routeId: `${SITE}:test:${NATIVE}`, reasoningOrigin: `${SITE}:test` }],
+			]),
+		);
+		let asked = 0;
+		const { hook, calls } = fakeHook([{ kind: "interrupted", wakeId: "w1", take: "w1" }], {
+			admits: () => asked++ > 0,
+		});
+		const result = await makeLoop(hook).run();
+		expect(failing.calls).toBe(1);
+		expect(calls).toHaveLength(0);
+		expect(ext.calls).toBe(0);
+		expect(result.outcome).toBe("aborted");
+		expect(result.mayHaveRun).toBe(true);
+		expect(result.abortReason).toBe("turn interrupted");
+		expect(result.error).toContain("outcome is unknown");
 	});
 
 	function countFrames(loop: MainAgentLoop): { n: number } {

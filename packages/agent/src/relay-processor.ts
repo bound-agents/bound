@@ -282,6 +282,7 @@ function parseTraceCarrier(raw: string | null | undefined): Record<string, strin
 	return null;
 }
 
+import { acceptExternalWakeContinuation } from "./external-wake-continuation.js";
 import {
 	buildMCPDispatchRegistry,
 	formatMcpHelp,
@@ -2411,6 +2412,44 @@ export class RelayProcessor {
 	 */
 	private async handleNotifyWakeup(entry: RelayInboxEntry): Promise<null> {
 		const classified = parseNotifyWakeup(entry.payload);
+		// #1085 piece 14d (R-ET36, R-ET37): a route host returning an external turn's work.
+		if (classified.form === "continuation-invalid") {
+			this.logger.warn("[relay] External continuation refused: invalid", {
+				entryId: entry.id,
+				error: classified.error,
+			});
+			throw new PayloadParseError();
+		}
+		if (classified.form === "continuation") {
+			const wake = classified.value;
+			const taken = acceptExternalWakeContinuation(
+				this.db,
+				this.siteId,
+				entry.source_site_id || null,
+				wake,
+			);
+			// M2: a redelivered continuation whose acceptance committed before its notification
+			// was queued queues it now; the same key makes a repeat add nothing.
+			if (!taken.accepted && taken.redeliver !== true) {
+				this.logger.warn("[relay] External continuation refused", {
+					entryId: entry.id,
+					wakeId: wake.wake_id,
+					source: entry.source_site_id,
+					reason: taken.reason,
+				});
+				throw new PayloadParseError();
+			}
+			deliverNotificationWakeup(this.db, this.eventBus, {
+				thread_id: wake.thread_id,
+				payload: {
+					kind: "external_turn_continuation",
+					continues: wake.continues,
+					wake_id: wake.wake_id,
+				},
+				idempotency_key: `continuation:${wake.wake_id}`,
+			});
+			return null;
+		}
 		if (classified.form === "external" || classified.form === "external-invalid") {
 			// Piece 13 step 3: the claim wrote this wake's link. A repeat (boot recovery,
 			// a hub resend after the inbox row was pruned, a redrive) never starts a second

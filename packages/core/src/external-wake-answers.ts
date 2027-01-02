@@ -65,6 +65,8 @@ export type ExternalWakeWaitOutcome =
 	/** #1085 R-ET177, R-ET193: refused because another wake of the task is live there. */
 	| { outcome: "task_wake_live" }
 	| { outcome: "interrupted" }
+	/** #1085 R-ET36: the route host returned the work as a continuation; a queued notification drives it. */
+	| { outcome: "continued" }
 	| { outcome: "aborted" };
 
 export interface ExternalWakeWaitOptions {
@@ -397,6 +399,7 @@ export async function awaitExternalWakeOutcome(
 		if (!entry) return { outcome: "interrupted" };
 		switch (entry.state) {
 			case "result_received":
+				if (entry.answer_kind === "continuation") return { outcome: "continued" };
 				if (entry.answer_kind !== "result") return { outcome: "failed" };
 				// Only a normal completion is a result (the route host writes ok, error,
 				// aborted or interrupted); anything else ends interrupted.

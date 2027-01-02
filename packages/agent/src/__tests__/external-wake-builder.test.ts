@@ -797,3 +797,33 @@ describe("build and queue as one operation (piece 13 step 8)", () => {
 		expect(run(db, r)).toEqual({ ok: false, reason: "history_changed" });
 	});
 });
+
+// #1085 piece 14d (R-ET38): a wake that continues a failed turn says so at the head of its tail.
+describe("external wake continuation cue", () => {
+	const CUE = "The previous attempt stopped partway; continue it.";
+	it("prepends the cue to a string varying tail", () => {
+		const db = seed(null);
+		msg(db, "m1", "user", "hello", -60_000);
+		const r = assemble(db);
+		const plain = build(db, r);
+		const cued = build(db, r, { continuationCue: CUE });
+		if (!plain.ok || !cued.ok) throw new Error("not built");
+		expect(JSON.stringify(plain.wake.context.varying)).not.toContain(CUE);
+		const tail = plain.wake.context.varying;
+		if (typeof tail === "string") expect(cued.wake.context.varying).toBe(`${CUE}\n\n${tail}`);
+		else expect(cued.wake.context.varying).toEqual([{ type: "text", text: CUE }, ...tail]);
+		expect(cued.wake.context.history).toEqual(plain.wake.context.history);
+	});
+
+	it("prepends the cue as a text block to a block varying tail", () => {
+		const db = seed(null);
+		msg(db, "m1", "user", "hello", -60_000);
+		const r = assemble(db);
+		if (!r.parts) throw new Error("no parts");
+		const blocks = [{ type: "text", text: "TAIL" }];
+		const withBlocks = { ...r, parts: { ...r.parts, varying: blocks as never } };
+		const cued = build(db, withBlocks, { continuationCue: CUE });
+		if (!cued.ok) throw new Error(cued.reason);
+		expect(cued.wake.context.varying).toEqual([{ type: "text", text: CUE }, ...blocks]);
+	});
+});

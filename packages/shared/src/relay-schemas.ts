@@ -623,11 +623,50 @@ export const EXTERNAL_WAKE_FIELDS = [
 	"context",
 ] as const;
 
+/**
+ * #1085 piece 14d (R-ET36, §4.3): the continuation form of `notify_wakeup`, sent by
+ * a route host back to the starting host when an external turn's work continues on a
+ * native route. `continues` is the turn, `wake_id` the starting host's wake being
+ * continued, `records` the rows the turn recorded, each keeping its ID so storing
+ * them again changes nothing. A `system` role is never carried (invariant #19).
+ */
+export const continuationRecordSchema = z.object({
+	id: z.string().min(1),
+	role: z.enum(["assistant", "tool_call", "tool_result"]),
+	content: z.string(),
+	created_at: z.string().datetime({ offset: true }),
+	tool_name: z.string().min(1).nullable().optional(),
+	model_id: z.string().min(1).nullable().optional(),
+	exit_code: z.number().int().nullable().optional(),
+	metadata: z.string().nullable().optional(),
+});
+export type ContinuationRecord = z.infer<typeof continuationRecordSchema>;
+
+export const continuationNotifyWakeupPayloadSchema = z.object({
+	thread_id: z.string().min(1),
+	continues: z.string().min(1),
+	wake_id: z.string().min(1),
+	records: z
+		.array(continuationRecordSchema)
+		.refine((rows) => new Set(rows.map((r) => r.id)).size === rows.length, {
+			message: "duplicate id",
+		}),
+	idempotency_key: z.string().min(1).optional(),
+});
+export type ContinuationNotifyWakeupPayload = z.infer<typeof continuationNotifyWakeupPayloadSchema>;
+
+/** A decoded `notify_wakeup` is the continuation form when it names `continues`. */
+export function isContinuationNotifyWakeup(raw: unknown): boolean {
+	return typeof raw === "object" && raw !== null && Object.hasOwn(raw, "continues");
+}
+
 export type ParsedNotifyWakeup =
 	| { form: "legacy"; value: LegacyNotifyWakeupPayload }
 	| { form: "legacy-invalid"; error: string }
 	| { form: "external"; value: ExternalNotifyWakeupPayload }
-	| { form: "external-invalid"; error: string };
+	| { form: "external-invalid"; error: string }
+	| { form: "continuation"; value: ContinuationNotifyWakeupPayload }
+	| { form: "continuation-invalid"; error: string };
 
 /**
  * Classify and validate a `notify_wakeup` payload. A payload naming none of
@@ -641,6 +680,18 @@ export function parseNotifyWakeup(json: string): ParsedNotifyWakeup {
 		raw = JSON.parse(json);
 	} catch (e) {
 		return { form: "legacy-invalid", error: `JSON parse failed: ${(e as Error).message}` };
+	}
+	if (isContinuationNotifyWakeup(raw)) {
+		const parsed = continuationNotifyWakeupPayloadSchema.safeParse(raw);
+		// Paths and codes only: a record's content is turn text.
+		return parsed.success
+			? { form: "continuation", value: parsed.data }
+			: {
+					form: "continuation-invalid",
+					error: parsed.error.issues
+						.map((issue) => `${issue.path.join(".") || "(root)"}: ${issue.code}`)
+						.join("; "),
+				};
 	}
 	if (isExternalNotifyWakeup(raw)) {
 		const parsed = externalNotifyWakeupPayloadSchema.safeParse(raw);

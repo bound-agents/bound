@@ -13,6 +13,7 @@ import {
 	readExternalWakeSend,
 	updateRowIf,
 } from "@bound/core";
+import { BUILTIN_OUTCOME_UNKNOWN } from "./agy-turn/builtin-calls";
 import { buildAndQueueExternalWake, type ExternalWakeBuildInput } from "./external-wake-builder";
 import type { ModelResolution } from "./model-resolution";
 
@@ -77,6 +78,13 @@ export type ExternalTurnRunResult = (
 				reason: ExternalTurnNotAcceptedReason | "failed" | "stale";
 			})
 	| { kind: "erased"; wakeId: string }
+	/**
+	 * #1085 R-ET36: the route host returned the work as a continuation. A live waiting run
+	 * within its mode-switch budget takes it over (consuming `continuation:<wakeId>`) and
+	 * continues natively in the same run; otherwise the run ends quietly and the queued
+	 * `external_turn_continuation` notification drives the one continuing turn.
+	 */
+	| { kind: "continued"; wakeId: string }
 	| { kind: "interrupted"; wakeId: string }
 	/**
 	 * `wakeId` is the wake the signal ended, or the last wake sent when the signal
@@ -383,6 +391,8 @@ export async function runExternalTurn(input: ExternalTurnRunInput): Promise<Exte
 				return { kind: "erased", wakeId, take: wakeId };
 			case "interrupted":
 				return { kind: "interrupted", wakeId, take: wakeId };
+			case "continued":
+				return { kind: "continued", wakeId, take: wakeId };
 			case "stopped":
 			case "timed_out":
 				return { kind: outcome.outcome, wakeId, take: wakeId };
@@ -390,6 +400,102 @@ export async function runExternalTurn(input: ExternalTurnRunInput): Promise<Exte
 				return { kind: "released", wakeId, take: null };
 		}
 	}
+}
+
+/**
+ * #1085 piece 14d (R-ET33 to R-ET35, R-ET18, R-ET19): what follows an external turn whose
+ * route failed. `continue_native`: every tool call it started has a known outcome, so the
+ * turn ends and the work continues in a new turn on the next eligible route (excluding
+ * the failed ones), within the run's mode-switch budget. `interrupted`: a tool call's
+ * outcome is unknown, so the turn is marked interrupted and does not continue. `end`:
+ * the budget is spent. The failed prompt is never sent again either way; the partial
+ * text and records the turn wrote are kept where they are.
+ */
+export function externalFailureNext(input: {
+	toolOutcomesKnown: boolean;
+	switchesUsed: number;
+	maxSwitches: number;
+}): "continue_native" | "interrupted" | "end" {
+	if (!input.toolOutcomesKnown) return "interrupted";
+	if (input.switchesUsed >= input.maxSwitches) return "end";
+	return "continue_native";
+}
+
+/**
+ * S3: the exact result `HarnessToolRecorder` (agy-turn/builtin-calls) and
+ * `ToolCallDispatcher` write for a call whose outcome is unknown, anchored at the start so
+ * ordinary tool output that mentions the phrase is not read as one.
+ */
+const UNKNOWN_OUTCOME_RESULT = new RegExp(`^Error: tool "[^"\\n]*" ${BUILTIN_OUTCOME_UNKNOWN}: `);
+
+function isUnknownOutcomeResult(content: string): boolean {
+	return UNKNOWN_OUTCOME_RESULT.test(content);
+}
+
+/**
+ * #1085 piece 14d (R-ET35): whether any tool result recorded in the thread since `since`
+ * is an unknown outcome. A native run checks its own rows before handing its work to an
+ * external route.
+ */
+export function hasUnknownToolOutcomeSince(db: Database, threadId: string, since: string): boolean {
+	const rows = db
+		.query(
+			`SELECT content FROM messages
+			 WHERE thread_id = ? AND deleted = 0 AND created_at >= ? AND role = 'tool_result'`,
+		)
+		.all(threadId, since) as Array<{ content: string }>;
+	return rows.some((row) => isUnknownOutcomeResult(row.content));
+}
+
+/**
+ * #1085 piece 14d (R-ET33, R-ET35): whether every tool call the external turn of `wakeId`
+ * recorded in the thread has a known outcome. The turn's rows are those written since its
+ * wake was queued; a call with no result, or whose result is `outcome unknown`, is unknown.
+ * No wake sent: nothing ran, so known. A wake with no send record: unknown. The rows are
+ * read here, so they are complete only when the route ran on this host (`siteId`); a
+ * remote route's outcomes are unknown here and come back in its continuation (R-ET36).
+ */
+export function areTurnToolOutcomesKnown(
+	db: Database,
+	siteId: string,
+	threadId: string,
+	wakeId: string | null,
+): boolean {
+	if (wakeId === null) return true;
+	const send = readExternalWakeSend(db, wakeId);
+	if (!send) return false;
+	if (send.route_site_id !== siteId) return false;
+	const rows = db
+		.query(
+			`SELECT role, content, tool_name FROM messages
+			 WHERE thread_id = ? AND deleted = 0 AND created_at >= ? AND role IN ('tool_call', 'tool_result')`,
+		)
+		.all(threadId, send.created_at) as Array<{
+		role: string;
+		content: string;
+		tool_name: string | null;
+	}>;
+	const started = new Set<string>();
+	const known = new Set<string>();
+	for (const row of rows) {
+		if (row.role === "tool_result") {
+			if (row.tool_name && !isUnknownOutcomeResult(row.content)) known.add(row.tool_name);
+			continue;
+		}
+		let blocks: unknown;
+		try {
+			blocks = JSON.parse(row.content);
+		} catch {
+			return false;
+		}
+		if (!Array.isArray(blocks)) return false;
+		for (const block of blocks) {
+			const id = (block as { id?: unknown } | null)?.id;
+			if (typeof id === "string") started.add(id);
+		}
+	}
+	for (const id of started) if (!known.has(id)) return false;
+	return true;
 }
 
 /** What the loop hands the hook for one external attempt (step 9 S5d). */
@@ -404,6 +510,12 @@ export interface ExternalTurnHookInput {
 	redirected: boolean;
 	/** The redirect's `take`: pass it as `redirectedFrom` (undefined before a redirect). */
 	redirectedFrom: string | null | undefined;
+	/**
+	 * #1085 piece 14d (R-ET38): set when this external turn continues a native turn whose
+	 * route failed at a step boundary. The prompt must say the work stopped partway and is
+	 * to be continued from the completed steps the rendered session holds.
+	 */
+	continuationCue?: string;
 	/**
 	 * Assembles the thread cold, with parts, from the same inputs a native cold assembly
 	 * of this run would use, and returns the builder input: pass it as
@@ -546,6 +658,9 @@ export function externalTurnLoopEnd(outcome: ExternalTurnRunResult): {
 } {
 	switch (outcome.kind) {
 		case "result":
+			return { outcome: "completed" };
+		case "continued":
+			// Quiet: the continuation's own turn reports the work.
 			return { outcome: "completed" };
 		case "failed":
 		case "redirect": {

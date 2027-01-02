@@ -51,6 +51,11 @@ export interface ExternalWakeBuildInput {
 	confirmedWatermark?: string;
 	/** #1085 R-ET176: the task of a task run's wake. */
 	taskId?: string;
+	/**
+	 * #1085 piece 14d (R-ET38): set when the turn continues a failed turn. Prepended to the
+	 * varying tail, so the prompt says the work stopped partway and is to be continued.
+	 */
+	continuationCue?: string;
 }
 
 export type ExternalWakeBuildResult =
@@ -165,11 +170,19 @@ export function buildExternalWake(
 					id: s.id,
 					content_hash: s.contentHash,
 				})),
-				varying: parts.varying,
+				varying: withContinuationCue(parts.varying, input.continuationCue),
 			},
 		});
 		return parsed.success ? { ok: true, wake: parsed.data } : { ok: false, reason: "invalid" };
 	})();
+}
+
+/** The varying tail with the R-ET38 cue at its head; unchanged without a cue. */
+type VaryingTail = NonNullable<ContextAssemblyResult["parts"]>["varying"];
+function withContinuationCue(varying: VaryingTail, cue: string | undefined): VaryingTail {
+	if (!cue) return varying;
+	if (typeof varying === "string") return varying ? `${cue}\n\n${varying}` : cue;
+	return [{ type: "text", text: cue }, ...varying];
 }
 
 /**

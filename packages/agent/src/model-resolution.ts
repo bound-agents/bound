@@ -466,17 +466,26 @@ export interface ResolveModelPrefs {
 	 * of the run (inline substitute, changed hint, failover walk) drops it.
 	 */
 	firstResolution?: true;
+	/**
+	 * #1085 piece 14d (R-ET34): this failover walk starts at a step boundary: no model
+	 * output reached the caller and every tool call the turn started has a known
+	 * outcome. Only then may a walk keep `whole_turn` and continue on an external route.
+	 */
+	atStepBoundary?: true;
 }
 
 /**
- * `whole_turn` is kept only on a run's first resolution that is not a
- * route-failure walk: a started run never moves to an external route (R-ET34).
+ * `whole_turn` is kept on a run's first resolution that is not a route-failure walk,
+ * and on a failover walk marked `atStepBoundary` (R-ET34: the work continues in a new
+ * turn on the external route). A walk after partial output or with a tool call of
+ * unknown outcome drops it, so a started step never moves to an external route.
  */
 function normaliseWholeTurn(
 	requirements: CapabilityRequirements,
 	prefs: ResolveModelPrefs | undefined,
 ): CapabilityRequirements {
 	if (requirements.whole_turn === undefined) return requirements;
+	if (prefs?.atStepBoundary === true) return requirements;
 	if (prefs?.firstResolution === true && prefs.sameLogicalModelOnly !== true) return requirements;
 	const { whole_turn: _wholeTurn, ...rest } = requirements;
 	return rest;

@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import {
 	acknowledgeClientToolCall,
 	applySchema,
+	awaitExternalWakeOutcome,
 	hasPending,
 	insertRow,
 	ThreadExecutor,
@@ -11,6 +12,7 @@ import {
 import type { ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { ModelRouter } from "@bound/llm";
 import type { Logger, TypedEventEmitter } from "@bound/shared";
+import { acceptExternalWakeContinuation } from "../external-wake-continuation";
 import type { MCPClient } from "../mcp-client";
 import { RelayProcessor } from "../relay-processor";
 import { nameClientResults, waitFor } from "./helpers";
@@ -2067,5 +2069,155 @@ describe("RelayProcessor - handleClientTool", () => {
 		const err = readResponse(db, id, "error");
 		if (!err) throw new Error("expected error response");
 		expect(JSON.parse(err.payload).retriable).toBe(false);
+	});
+});
+
+// #1085 piece 14d (R-ET36, R-ET37): a route host returning an external turn's work.
+describe("RelayProcessor - handleNotifyWakeup continuation", () => {
+	const ROUTE_HOST = "route-host";
+	function sendRecord(): void {
+		db.run(
+			"INSERT INTO external_wake_sends (wake_id, thread_id, turn_kind, owner_id, state, left_host, route_site_id, created_at, modified_at) VALUES ('w-c', 'thread-c', 'message', NULL, 'accepted', 1, ?, 'x', 'x')",
+			[ROUTE_HOST],
+		);
+	}
+	const continuation = () => ({
+		thread_id: "thread-c",
+		continues: "turn-c",
+		wake_id: "w-c",
+		records: [
+			{ id: "cm1", role: "assistant", content: "partial", created_at: "2027-01-02T00:00:00.000Z" },
+			{ id: "cm2", role: "tool_call", content: "[]", created_at: "2027-01-02T00:00:01.000Z" },
+		],
+	});
+	async function handle(
+		payload: unknown,
+		source: string,
+	): Promise<{ error: unknown; emitted: Array<{ event: string; args: unknown }> }> {
+		const { eventBus, emitted } = createTrackedEventBus();
+		const processor = new RelayProcessor(
+			db,
+			SITE,
+			new Map<string, MCPClient>(),
+			makeRouter(),
+			createMockLogger(),
+			eventBus,
+		);
+		const id = randomUUID();
+		const entry = {
+			id,
+			source_site_id: source,
+			kind: "notify_wakeup",
+			ref_id: null,
+			idempotency_key: id,
+			stream_id: null,
+			payload: JSON.stringify(payload),
+			expires_at: new Date(Date.now() + 60000).toISOString(),
+			received_at: new Date().toISOString(),
+			processed: 0,
+			trace_context: null,
+		};
+		try {
+			await (
+				processor as unknown as { handleNotifyWakeup: (e: unknown) => Promise<null> }
+			).handleNotifyWakeup(entry);
+			return { error: null, emitted };
+		} catch (error) {
+			return { error, emitted };
+		}
+	}
+	const stored = () =>
+		(
+			db.query("SELECT id FROM messages WHERE thread_id = 'thread-c' ORDER BY id").all() as Array<{
+				id: string;
+			}>
+		).map((r) => r.id);
+	const queued = () =>
+		db
+			.query(
+				"SELECT idempotency_key AS k, json_extract(payload, '$.event_payload') AS p FROM durable_work WHERE kind = 'dispatch_message'",
+			)
+			.all() as Array<{ k: string; p: string }>;
+
+	it("stores the carried rows once and wakes the thread with the continuation", async () => {
+		insertThread(db, "thread-c");
+		sendRecord();
+		const first = await handle(continuation(), ROUTE_HOST);
+		expect(first.error).toBeNull();
+		expect(stored()).toEqual(["cm1", "cm2"]);
+		const rows = queued();
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.k).toBe("continuation:w-c");
+		expect(JSON.parse(rows[0]?.p ?? "{}")).toEqual({
+			kind: "external_turn_continuation",
+			continues: "turn-c",
+			wake_id: "w-c",
+		});
+		expect(first.emitted.some((e) => e.event === "notify:enqueued")).toBe(true);
+		// A replay stores nothing and queues nothing new: the same key is already queued.
+		const again = await handle(continuation(), ROUTE_HOST);
+		expect(again.error).toBeNull();
+		expect(stored()).toEqual(["cm1", "cm2"]);
+		expect(queued()).toHaveLength(1);
+	});
+
+	// M2: the acceptance committed but the notification was never queued (a crash between).
+	it("a redelivery after commit-without-enqueue queues the notification once", async () => {
+		insertThread(db, "thread-c");
+		sendRecord();
+		expect(acceptExternalWakeContinuation(db, SITE, ROUTE_HOST, continuation()).accepted).toBe(
+			true,
+		);
+		expect(queued()).toEqual([]);
+		expect((await handle(continuation(), ROUTE_HOST)).error).toBeNull();
+		expect((await handle(continuation(), ROUTE_HOST)).error).toBeNull();
+		const rows = queued();
+		expect(rows).toHaveLength(1);
+		expect(rows[0]?.k).toBe("continuation:w-c");
+	});
+
+	// M1: a live waiter and an accepted continuation: the waiter ends `continued`.
+	it("a live waiter ends continued when the continuation is accepted, one notification", async () => {
+		insertThread(db, "thread-c");
+		sendRecord();
+		const waiting = awaitExternalWakeOutcome(
+			db,
+			"w-c",
+			SITE,
+			{ warn: () => {} },
+			{
+				leaderLive: () => true,
+				pollMs: 5,
+			},
+		);
+		await new Promise((r) => setTimeout(r, 20));
+		expect((await handle(continuation(), ROUTE_HOST)).error).toBeNull();
+		expect(await waiting).toEqual({ outcome: "continued" });
+		expect(queued()).toHaveLength(1);
+	});
+
+	it("refuses a continuation from a host other than the wake's route host", async () => {
+		insertThread(db, "thread-c");
+		sendRecord();
+		const { error, emitted } = await handle(continuation(), "other-host");
+		expect((error as Error | null)?.constructor.name).toBe("PayloadParseError");
+		expect(stored()).toEqual([]);
+		expect(queued()).toEqual([]);
+		expect(emitted.some((e) => e.event === "notify:enqueued")).toBe(false);
+		const entry = db.query("SELECT state FROM external_wake_sends WHERE wake_id = 'w-c'").get() as {
+			state: string;
+		};
+		expect(entry.state).toBe("accepted");
+	});
+
+	it("refuses an invalid continuation (a system row) before storing anything", async () => {
+		insertThread(db, "thread-c");
+		sendRecord();
+		const bad = continuation();
+		bad.records[0] = { ...bad.records[0], role: "system" } as (typeof bad.records)[number];
+		const { error } = await handle(bad, ROUTE_HOST);
+		expect((error as Error | null)?.constructor.name).toBe("PayloadParseError");
+		expect(stored()).toEqual([]);
+		expect(queued()).toEqual([]);
 	});
 });

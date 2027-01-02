@@ -802,6 +802,20 @@ describe("whole_turn admission flag (D9-1, R-ET20)", () => {
 		expect(walk.kind === "error" && walk.reason).toBe("capability-mismatch");
 	});
 
+	// #1085 piece 14d (R-ET34): a failover walk at a step boundary may continue on an
+	// external route; mid-step (no atStepBoundary) it still drops the flag.
+	it("a failover walk marked atStepBoundary keeps the flag and may pick an external route", () => {
+		const only = router([{ id: "ext", turnMode: "external" }]);
+		const walk = resolveModel("ext", only, db, "local-site", WT, {
+			sameLogicalModelOnly: true,
+			atStepBoundary: true,
+		});
+		expect(walk.kind === "local" && walk.modelId).toBe("ext");
+		expect(walk.kind === "local" && walk.turnMode).toBe("external");
+		const midStep = resolveModel("ext", only, db, "local-site", WT, { sameLogicalModelOnly: true });
+		expect(midStep.kind === "error" && midStep.reason).toBe("capability-mismatch");
+	});
+
 	it("an offline external-only model waits with firstResolution, mismatches with the flag alone", () => {
 		const old = new Date(Date.now() - 24 * 3600_000).toISOString();
 		db.run(

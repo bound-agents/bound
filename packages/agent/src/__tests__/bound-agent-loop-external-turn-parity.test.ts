@@ -408,9 +408,18 @@ describe("S5d parity with origin/main's loop", () => {
 			const closed = await record(scenario, true);
 			expect(bare.out).toEqual(expected[scenario]);
 			expect(closed.out).toEqual(expected[scenario]);
-			expect(closed.hookCalls).toBe(
-				scenario === "noTools" ? 0 : SCENARIOS[scenario]?.restart ? 2 : 1,
-			);
+			// Step-boundary route failure (R-ET34) also consults the hook's gate before falling back to native.
+			const expectedHookCalls =
+				scenario === "noTools"
+					? 0
+					: scenario === "failover"
+						? 2
+						: scenario === "parked run resumed after a restart"
+							? 3
+							: SCENARIOS[scenario]?.restart
+								? 2
+								: 1;
+			expect(closed.hookCalls).toBe(expectedHookCalls);
 		});
 	}
 });

@@ -48,6 +48,10 @@ function threadNotePrefix(
 
 /** Render a notification payload as the developer-message text the agent reads. */
 export function formatNotification(payload: Record<string, unknown>): string {
+	// #1085 piece 14d (R-ET36): an external turn's work returned here to continue natively.
+	if (payload.kind === "external_turn_continuation") {
+		return `${NOTIFICATION_TAG_PREFIX} The external turn ${String(payload.continues ?? "unknown")} stopped partway and its work returned to this host. Its completed steps are in the history above; continue the work from there without repeating them.`;
+	}
 	switch (notificationKind(payload)) {
 		case "task_complete":
 			return `${NOTIFICATION_TAG_PREFIX} Task "${payload.task_name}" completed. Result: ${payload.result ?? "success"}`;
