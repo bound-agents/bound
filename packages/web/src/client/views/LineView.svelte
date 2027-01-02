@@ -49,7 +49,9 @@
 		mcpAppHost,
 		mcpAppInstances,
 		reconstructInstancesFromMessages,
+		unresolvedAppServers,
 	} from "../lib/mcp-app-store";
+	import { requestRefreshForUnknownServer } from "../lib/mcp-apps-refresh";
 	import { contentPreviewText } from "../lib/message-grouping";
 	import { getLineColor, getLineName } from "../lib/metro-lines";
 	import { requestedModelForNextTurn } from "../lib/model-hint";
@@ -350,7 +352,14 @@
 	});
 
 	function scanForAppPanels(): void {
-		if (!appHost || messages.length === 0) return;
+		if (messages.length === 0) return;
+		// A result bound to a server the browser has no connection to (installed,
+		// authorized, or recovered after page load) asks discovery to look again;
+		// the new host re-runs this scan through the subscription above (#1118).
+		for (const server of unresolvedAppServers(messages, appHost)) {
+			requestRefreshForUnknownServer(server);
+		}
+		if (!appHost) return;
 		const live = appInstanceMap;
 		for (const inst of reconstructInstancesFromMessages(messages, appHost, threadId)) {
 			if (!(inst.callId in live)) mcpAppInstances.register(inst);

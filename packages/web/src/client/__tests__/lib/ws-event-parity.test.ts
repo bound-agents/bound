@@ -6,6 +6,8 @@ import { Glob } from "bun";
 
 const CLIENT_ROOT = join(import.meta.dir, "../..");
 const SERVER_SOCKET = join(CLIENT_ROOT, "../server/websocket.ts");
+/** Events BoundClient emits itself rather than relaying from the server. */
+const CLIENT_LOCAL_EVENTS = new Set(["connection:state"]);
 
 /** Every `client.on("a:b", ...)` in the web client, by event name. Names without a colon are local. */
 function listenedEvents(): Map<string, string[]> {
@@ -25,7 +27,9 @@ describe("WebSocket event parity (#988)", () => {
 		const server = readFileSync(SERVER_SOCKET, "utf8");
 		const listened = listenedEvents();
 		expect(listened.has("message:created")).toBe(true);
-		const neverSent = [...listened].filter(([name]) => !server.includes(`type: "${name}"`));
+		const neverSent = [...listened].filter(
+			([name]) => !CLIENT_LOCAL_EVENTS.has(name) && !server.includes(`type: "${name}"`),
+		);
 		expect(neverSent).toEqual([]);
 	});
 });

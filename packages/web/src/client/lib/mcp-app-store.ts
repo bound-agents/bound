@@ -296,3 +296,22 @@ export function reconstructInstancesFromMessages(
 	}
 	return instances;
 }
+
+/**
+ * Server names whose `mcp_app` bindings appear in `messages` but that `host`
+ * cannot resolve (no host yet, or the browser never connected to that server).
+ * The view uses these to ask discovery to look again (#1118).
+ */
+export function unresolvedAppServers(
+	messages: PersistedToolMessage[],
+	host: Pick<McpAppHost, "resolveByServerTool"> | null,
+): string[] {
+	const missing = new Set<string>();
+	for (const msg of messages) {
+		if (msg.role !== "tool_result") continue;
+		const binding = readMcpAppBinding(msg.metadata);
+		if (!binding || missing.has(binding.server)) continue;
+		if (!host?.resolveByServerTool(binding.server, binding.tool)) missing.add(binding.server);
+	}
+	return [...missing];
+}

@@ -1,10 +1,12 @@
 <script lang="ts">
 	import type { Component, Snippet } from "svelte";
-	import { onMount } from "svelte";
+	import { onDestroy, onMount } from "svelte";
 	import Btn from "./components/Btn.svelte";
 	import LoadingState from "./components/LoadingState.svelte";
 	import TerminalDrawer from "./components/TerminalDrawer.svelte";
 	import TopBar from "./components/TopBar.svelte";
+	import { client } from "./lib/bound";
+	import { requestMcpAppsRefresh } from "./lib/mcp-apps-refresh";
 	import { isUnderRoute, parseLineRoute, routeSection } from "./lib/route-utils";
 	import SystemMap from "./views/SystemMap.svelte";
 
@@ -102,12 +104,30 @@
 	let terminalOpen = $state(false);
 	let terminalCount = $state(0);
 
+	// MCP App servers change while the page is open (#1118): a socket that
+	// reconnects after a drop or daemon restart, and a resolved OAuth
+	// challenge, both re-run discovery so new or recovered servers render.
+	let sawDisconnect = false;
+	const onConnectionState = (state: string) => {
+		if (state === "disconnected") {
+			sawDisconnect = true;
+		} else if (state === "connected" && sawDisconnect) {
+			sawDisconnect = false;
+			void requestMcpAppsRefresh();
+		}
+	};
+	const onChallengesUpdated = () => {
+		void requestMcpAppsRefresh();
+	};
+
 	onMount(() => {
 		window.addEventListener("hashchange", () => {
 			const nextRoute = currentRoute();
 			if (nextRoute !== route) restoreRetryFocus = false;
 			route = nextRoute;
 		});
+		client.on("connection:state", onConnectionState);
+		client.on("mcp_challenges:updated", onChallengesUpdated);
 		// Connect to MCP App servers so persisted UI-bearing tool results can
 		// render. Loaded dynamically after first paint so the MCP Apps SDK + zod
 		// stay out of the initial System Map bundle and main-thread mount (#257).
@@ -119,6 +139,11 @@
 		} else {
 			setTimeout(bootMcpApps, 0);
 		}
+	});
+
+	onDestroy(() => {
+		client.off("connection:state", onConnectionState);
+		client.off("mcp_challenges:updated", onChallengesUpdated);
 	});
 
 	function screenLabel(r: string): string {

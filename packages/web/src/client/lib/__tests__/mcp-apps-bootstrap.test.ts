@@ -1,6 +1,14 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { Client, Tool } from "@modelcontextprotocol/client";
-import { connectMcpServers, initMcpApps, type McpAppServer } from "../mcp-apps-bootstrap";
+import { get } from "svelte/store";
+import { mcpAppHost } from "../mcp-app-store";
+import {
+	__resetMcpAppsForTests,
+	connectMcpServers,
+	initMcpApps,
+	type McpAppServer,
+	refreshMcpApps,
+} from "../mcp-apps-bootstrap";
 
 function fakeClient(tools: Tool[]): Client {
 	return {
@@ -146,28 +154,23 @@ describe("connectMcpServers", () => {
 	});
 });
 
-// initMcpApps / fetchMcpAppServers drive the one-time bootstrap: load the
-// server list over fetch, connect, and stow the host on the shared store.
-// `started` is module-level and latches true on the first call, so exactly one
-// invocation runs the body per process — that first call exercises the full
-// happy path (fetch → connect → host) and subsequent calls hit the idempotent
-// short-circuit.
+// initMcpApps runs the first refresh at startup and short-circuits after;
+// refreshMcpApps re-runs discovery against the live list (#1118).
 describe("initMcpApps", () => {
 	const realFetch = globalThis.fetch;
 
+	beforeEach(() => __resetMcpAppsForTests());
 	afterEach(() => {
 		globalThis.fetch = realFetch;
+		__resetMcpAppsForTests();
 	});
 
-	it("fetches the server list, connects, and returns a populated host on first call", async () => {
-		// This is the first initMcpApps call in the process: started === false, so
-		// the whole body runs — fetchMcpAppServers over patched fetch, then
-		// connectMcpServers against the real connector (which will fail to reach the
-		// proxy path and skip, leaving an empty host). The point is line coverage of
-		// the fetch + connect + mcpAppHost.set path, not a live MCP connection.
+	it("fetches the server list over the web API and leaves no host when every connect fails", async () => {
+		let listed = 0;
 		globalThis.fetch = (async (input: unknown) => {
 			const url = String(input);
-			if (url.includes("/api/mcp-apps")) {
+			if (url.includes("/api/mcp-apps") && !url.includes("/proxy/")) {
+				listed++;
 				return new Response(
 					JSON.stringify({
 						servers: [{ name: "demo", transport: "http", proxyPath: "/api/mcp-apps/proxy/demo" }],
@@ -175,29 +178,18 @@ describe("initMcpApps", () => {
 					{ status: 200, headers: { "Content-Type": "application/json" } },
 				);
 			}
-			// The in-page MCP connect attempt hits fetch too; fail it so the server is
-			// skipped and the host comes back empty but defined.
+			// The in-page MCP connect attempt hits fetch too; fail it.
 			return new Response("no", { status: 502 });
 		}) as unknown as typeof fetch;
 
 		const host = await initMcpApps();
-		// A host object is returned (non-null) once a non-empty server list loads.
-		expect(host).not.toBeNull();
-		expect(host).not.toBeNull();
+		expect(listed).toBe(1);
+		expect(host).toBeNull();
+		expect(get(mcpAppHost)).toBeNull();
 	});
 
 	it("is idempotent — a later call short-circuits to null without fetching", async () => {
-		let fetched = false;
-		globalThis.fetch = (async () => {
-			fetched = true;
-			return new Response(JSON.stringify({ servers: [] }), { status: 200 });
-		}) as unknown as typeof fetch;
-		const host = await initMcpApps();
-		expect(host).toBeNull();
-		expect(fetched).toBe(false);
-	});
-
-	it("a call with an injected fetcher also short-circuits once started", async () => {
+		await initMcpApps(async () => []);
 		let called = false;
 		const host = await initMcpApps(async () => {
 			called = true;
@@ -205,5 +197,133 @@ describe("initMcpApps", () => {
 		});
 		expect(host).toBeNull();
 		expect(called).toBe(false);
+	});
+});
+
+describe("refreshMcpApps", () => {
+	beforeEach(() => __resetMcpAppsForTests());
+	afterEach(() => __resetMcpAppsForTests());
+
+	const server = (name: string): McpAppServer => ({
+		name,
+		transport: "http",
+		proxyPath: `/api/mcp-apps/proxy/site/${name}`,
+	});
+	const origin = "http://localhost:3001";
+
+	/** Connector that fails for names in `down` and counts connects per name. */
+	function connector(down: Set<string>, closed: string[] = []) {
+		const connects = new Map<string, number>();
+		const connect = async (url: URL) => {
+			const name = url.pathname.split("/").pop() ?? "";
+			connects.set(name, (connects.get(name) ?? 0) + 1);
+			if (down.has(name)) throw new Error("ECONNREFUSED");
+			return {
+				...fakeClient([tool("show", `ui://${name}/app.html`)]),
+				close: async () => {
+					closed.push(name);
+				},
+			} as unknown as Client;
+		};
+		return { connect, connects };
+	}
+
+	it("does not latch a failed initial list fetch; a later refresh connects the server", async () => {
+		const { connect, connects } = connector(new Set());
+		const first = await initMcpApps(async () => {
+			throw new Error("502");
+		}, connect);
+		expect(first).toBeNull();
+		expect(connects.size).toBe(0);
+
+		const host = await refreshMcpApps(async () => [server("draw")], connect, origin);
+		expect(host?.resolveByServerTool("draw", "show")).toBeDefined();
+		expect(get(mcpAppHost)).toBe(host);
+	});
+
+	it("retries a server whose initial connect failed", async () => {
+		const down = new Set(["draw"]);
+		const { connect, connects } = connector(down);
+		const list = async () => [server("draw")];
+		expect(await refreshMcpApps(list, connect, origin)).toBeNull();
+		expect(get(mcpAppHost)).toBeNull();
+
+		down.clear();
+		const host = await refreshMcpApps(list, connect, origin);
+		expect(connects.get("draw")).toBe(2);
+		expect(host?.resolveByServerTool("draw", "show")).toBeDefined();
+	});
+
+	it("connects a server added after bootstrap without reconnecting existing ones", async () => {
+		const { connect, connects } = connector(new Set());
+		const before = await refreshMcpApps(async () => [server("draw")], connect, origin);
+		const drawReg = before?.resolveByServerTool("draw", "show");
+		expect(drawReg).toBeDefined();
+
+		const after = await refreshMcpApps(
+			async () => [server("draw"), server("github")],
+			connect,
+			origin,
+		);
+		expect(connects.get("draw")).toBe(1);
+		expect(connects.get("github")).toBe(1);
+		expect(after?.resolveByServerTool("github", "show")).toBeDefined();
+		// Same live client, one registration (no `_2` duplicate bound name).
+		expect(after?.resolveByServerTool("draw", "show")?.client).toBe(drawReg?.client);
+		expect(after?.resolve("mcp__draw__show")).toBeDefined();
+		expect(after?.resolve("mcp__draw__show_2")).toBeUndefined();
+	});
+
+	it("keeps the published host when nothing changed", async () => {
+		const { connect, connects } = connector(new Set());
+		const list = async () => [server("draw")];
+		const first = await refreshMcpApps(list, connect, origin);
+		const second = await refreshMcpApps(list, connect, origin);
+		expect(second).toBe(first);
+		expect(connects.get("draw")).toBe(1);
+	});
+
+	it("closes and drops a server that was removed or disabled", async () => {
+		const closed: string[] = [];
+		const { connect } = connector(new Set(), closed);
+		await refreshMcpApps(async () => [server("draw"), server("github")], connect, origin);
+
+		const host = await refreshMcpApps(async () => [server("github")], connect, origin);
+		expect(closed).toEqual(["draw"]);
+		expect(host?.resolveByServerTool("draw", "show")).toBeUndefined();
+		expect(host?.resolveByServerTool("github", "show")).toBeDefined();
+
+		await refreshMcpApps(async () => [], connect, origin);
+		expect(closed).toEqual(["draw", "github"]);
+		expect(get(mcpAppHost)).toBeNull();
+	});
+
+	it("keeps the current host when the list fetch fails", async () => {
+		const { connect } = connector(new Set());
+		const host = await refreshMcpApps(async () => [server("draw")], connect, origin);
+		const after = await refreshMcpApps(
+			async () => {
+				throw new Error("offline");
+			},
+			connect,
+			origin,
+		);
+		expect(after).toBe(host);
+		expect(get(mcpAppHost)).toBe(host);
+	});
+
+	it("coalesces calls made during a refresh into one more pass", async () => {
+		const { connect } = connector(new Set());
+		let fetches = 0;
+		const list = async () => {
+			fetches++;
+			return [server("draw")];
+		};
+		await Promise.all([
+			refreshMcpApps(list, connect, origin),
+			refreshMcpApps(list, connect, origin),
+			refreshMcpApps(list, connect, origin),
+		]);
+		expect(fetches).toBe(2);
 	});
 });

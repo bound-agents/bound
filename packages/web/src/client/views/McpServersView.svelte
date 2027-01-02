@@ -7,6 +7,7 @@
 	import SectionHeader from "../components/SectionHeader.svelte";
 	import TicketTab from "../components/TicketTab.svelte";
 	import { client } from "../lib/bound";
+	import { requestMcpAppsRefresh } from "../lib/mcp-apps-refresh";
 	import { fetchCached, peekCache, setCache } from "../lib/swr-cache";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
@@ -171,6 +172,7 @@
 			setCache("mcp:bms", { servers: bmsServers });
 			markRemoved(name);
 			await Promise.all([loadBms(true), loadServers(true)]);
+			void requestMcpAppsRefresh();
 		} catch (e) {
 			actionError = e instanceof Error ? e.message : String(e);
 		}
@@ -343,6 +345,7 @@
 			clearRemoved(name);
 			closeBundle();
 			await Promise.all([loadBms(true), loadServers(true)]);
+			void requestMcpAppsRefresh();
 		} catch (e) {
 			bundleError = errorDetails(e);
 		} finally {
@@ -537,6 +540,7 @@
 			recentlySaved = { ...recentlySaved, [name]: nowMs };
 			closeForm();
 			await Promise.all([loadRemote(true), loadServers(true)]);
+			void requestMcpAppsRefresh();
 		} catch (e) {
 			formError = e instanceof Error ? e.message : String(e);
 		} finally {
@@ -557,6 +561,7 @@
 			setCache("mcp:remote", { servers: remoteServers });
 			markRemoved(name);
 			await Promise.all([loadRemote(true), loadServers(true)]);
+			void requestMcpAppsRefresh();
 		} catch (e) {
 			actionError = e instanceof Error ? e.message : String(e);
 		}
@@ -741,6 +746,7 @@
 			await client.setMcpServerEnabled(server.name, enabled);
 			servers = servers.map((s) => (s.name === server.name ? { ...s, enabled } : s));
 			setCache("mcp:servers", { servers });
+			void requestMcpAppsRefresh();
 		} catch (e) {
 			toggleError = `Could not ${enabled ? "enable" : "disable"} ${server.name}: ${
 				e instanceof Error ? e.message : String(e)
