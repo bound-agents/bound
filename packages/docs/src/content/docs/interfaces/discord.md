@@ -44,7 +44,7 @@ Standalone `platforms.json` and `platforms.js` files are deprecated; run `boundc
 - `token` is the bot token. Use an environment reference so the secret stays out of the file.
 - `allowed_users` lists Discord user IDs. A non-empty list filters DM authors, slash commands routed to the agent, context-menu actions, and restricted built-in commands such as `/model`. An empty list allows all users. Guild channel messages are not filtered by this list: any member of a bound channel can trigger the agent.
 
-For multi-host setups, `leadership` (`auto`, `leader`, `standby`, or `all`) sets this host's role in leader election, and `failover_threshold_ms` (default `300000`, 5 minutes) sets how long a leader may be silent before a standby takes over. Values below `300000` are raised to `300000`, because hosts only report liveness every 2 minutes. Only the leader host runs the Discord gateway connection. See [Multi-host](/bound/operations/multi-host/) and the [`platforms` section reference](/bound/reference/configuration/#platformsjs--platformsjson).
+For multi-host setups, `leadership` (`auto`, `leader`, or `standby`) sets this host's role in leader election: `leader` takes the connection at startup, and `standby` never takes it. `failover_threshold_ms` (default `300000`, 5 minutes) sets how long a leader may be silent before a standby takes over. Values below `300000` are raised to `300000`, because hosts only report liveness every 2 minutes. Only the leader host runs the Discord gateway connection. See [Multi-host](/bound/operations/multi-host/) and the [`platforms` section reference](/bound/reference/configuration/#platformsjs--platformsjson).
 
 ## Map Discord users to Bound users
 

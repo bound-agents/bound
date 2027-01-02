@@ -692,7 +692,16 @@ const connectorConfigSchema = z
 		token: z.string().optional(),
 		signing_secret: z.string().optional(),
 		allowed_users: z.array(z.string()).default([]),
-		leadership: z.enum(["auto", "leader", "standby", "all"]).default("auto"),
+		// `all` (every host connected at once) was removed (#1064): Telegram refuses
+		// concurrent pollers, and replies and intake assume one connected host.
+		leadership: z
+			.enum(["auto", "leader", "standby"], {
+				error: (issue) =>
+					issue.input === "all"
+						? 'leadership "all" is no longer supported: one host runs each connector; use "auto"'
+						: undefined,
+			})
+			.default("auto"),
 		failover_threshold_ms: durationMsSchema().default(DEFAULT_FAILOVER_THRESHOLD_MS),
 	})
 	.strict()

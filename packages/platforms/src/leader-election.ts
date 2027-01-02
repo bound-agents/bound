@@ -116,6 +116,8 @@ export interface PlatformLeaderElectionOptions {
 	 * check, and by {@link PlatformLeaderElection.reconcileCandidacy}. Defaults
 	 * to always: every host is a candidate for the existing services. A
 	 * non-candidate never claims or promotes, and gives up a seat it holds.
+	 * A connector config with `leadership: "standby"` is never a candidate,
+	 * whatever this returns.
 	 */
 	isCandidate?: () => boolean;
 	/**
@@ -157,10 +159,15 @@ export interface ElectedService {
  * On start():
  *   - If no leader exists in cluster_config, this host claims leadership (LWW race).
  *   - If this host is already leader, it reclaims (idempotent).
- *   - If another host is leader, enter standby and poll for staleness.
- *   - If this host is not a candidate (`isCandidate`), it never claims or
- *     polls; a seat it still holds is cleared (tombstoned) so a candidate can
- *     take it at its next check.
+ *   - If another host is leader, enter standby and poll for staleness, except
+ *     with `leadership: "leader"`, which claims the seat over a live leader.
+ *   - If this host is not a candidate (`isCandidate`, or `leadership:
+ *     "standby"`), it never claims or polls; a seat it still holds is cleared
+ *     (tombstoned) so a candidate can take it at its next check.
+ *
+ * `leadership: "leader"` takes the seat only when it joins the election.
+ * Once replaced, it waits for staleness like `auto`, so two preferred
+ * leaders settle on one seat holder instead of trading it.
  *
  * reconcileCandidacy(), called after a configuration reload, applies a
  * change of candidacy: a leader that is no longer a candidate stops
@@ -187,6 +194,7 @@ export interface ElectedService {
 export class PlatformLeaderElection {
 	private isLeaderFlag = false;
 	private readonly isCandidate: () => boolean;
+	private readonly preferred: boolean;
 	private readonly drainTimeoutMs: number;
 	private stalenessTimer: ReturnType<typeof setInterval> | null = null;
 	private ownershipTimer: ReturnType<typeof setInterval> | null = null;
@@ -207,7 +215,10 @@ export class PlatformLeaderElection {
 		private readonly logger?: Pick<Logger, "warn" | "info">,
 		options: PlatformLeaderElectionOptions = {},
 	) {
-		this.isCandidate = options.isCandidate ?? (() => true);
+		const candidate = options.isCandidate ?? (() => true);
+		const standby = config.leadership === "standby";
+		this.isCandidate = () => !standby && candidate();
+		this.preferred = config.leadership === "leader";
 		this.drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
 		const heartbeatMs = options.hostHeartbeatIntervalMs ?? HOST_HEARTBEAT_INTERVAL;
 		this.thresholdMs = effectiveFailoverThresholdMs(config.failover_threshold_ms, heartbeatMs);
@@ -255,7 +266,7 @@ export class PlatformLeaderElection {
 			}
 			return;
 		}
-		if (owner === undefined || owner === this.siteId) {
+		if (owner === undefined || owner === this.siteId || this.preferred) {
 			await this.trackTransition(this.claimLeadership(leaderKey, run));
 		} else {
 			this.startStalenessCheck(leaderKey, run);

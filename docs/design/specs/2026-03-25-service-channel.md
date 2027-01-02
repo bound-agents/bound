@@ -516,7 +516,7 @@ When the connector leader receives a platform event (e.g., a Discord DM):
 
 **Step 1 — Persist with deterministic UUID.** The message ID is `UUID5(namespace, "{platform}:{platform_event_id}")`. `INSERT OR IGNORE` into the messages table. If two hosts both received the event during a failover overlap, they produce the same row — the append-only reducer deduplicates.
 
-**Crucially, persisting a platform message does NOT trigger an agent loop.** The base spec's R-E1 ("when a user sends a message... initiate an agent response loop") applies only to `interface = 'web'` messages, where the receiving host is always the processing host. For platform messages, loop initiation is decoupled from persistence — it happens in step 4 when the `process` signal arrives from the hub. This prevents the race condition in `leadership: "all"` mode where every host would otherwise start its own agent loop on persist, before the hub's intake dedup has a chance to fire.
+**Crucially, persisting a platform message does NOT trigger an agent loop.** The base spec's R-E1 ("when a user sends a message... initiate an agent response loop") applies only to `interface = 'web'` messages, where the receiving host is always the processing host. For platform messages, loop initiation is decoupled from persistence — it happens in step 4 when the `process` signal arrives from the hub. This prevents the race during a failover overlap, when two hosts briefly hold the connection and each would otherwise start its own agent loop on persist, before the hub's intake dedup has a chance to fire.
 
 **Step 2 — Submit intake claim.** Write an `intake` relay message to the hub:
 
@@ -534,7 +534,7 @@ The `idempotency_key` is `"intake:{platform}:{platform_event_id}"`.
 
 **Step 3 — Hub dedup and routing.** The hub checks the idempotency cache. If present (another host already claimed this event during failover overlap), discard. Otherwise, select a processing host per the intake routing algorithm (§5.4). Write a `process` signal to the selected host.
 
-**Step 4 — Processing host runs agent loop.** The processing host receives the `process` message. First, it checks for duplicate processing: if the thread already has an `assistant` message with `created_at` newer than the triggering user message, the `process` signal is stale (another host already processed the message — possible during `leadership: "all"` failover or hub migration). The processing host discards the signal silently.
+**Step 4 — Processing host runs agent loop.** The processing host receives the `process` message. First, it checks for duplicate processing: if the thread already has an `assistant` message with `created_at` newer than the triggering user message, the `process` signal is stale (another host already processed the message — possible during a failover overlap or hub migration). The processing host discards the signal silently.
 
 Otherwise, the user message should already be present locally — the sync protocol's phase ordering guarantees that change_log events (PUSH/PULL) are exchanged BEFORE relay messages (RELAY), so the message row arrives in the same sync cycle as the `process` signal. If somehow absent (e.g., the connector host persisted the message but crashed before syncing), the processing host waits one additional sync cycle. If still absent, it writes an `error` relay response to the connector leader, which re-submits the intake claim on the next stale-thread scan (§3.11 stale thread recovery).
 
@@ -1068,7 +1068,7 @@ The relay is active whenever `sync.json` exists. No new config files.
 ```
 
 - `platform` — Identifier used in routing, `cluster_config` keys, `threads.interface`, and `hosts.platforms`.
-- `leadership` — `"auto"` (default): participate in automatic leader election. `"leader"`: always attempt to be leader. `"standby"`: never become leader. `"all"`: all hosts connect simultaneously, rely on intake dedup for at-most-once (zero-gap failover at cost of multiple Gateway connections).
+- `leadership` — `"auto"` (default): participate in automatic leader election; claim an empty seat, otherwise wait as standby and promote once the leader's heartbeat is stale. `"leader"`: preferred leader; on joining the election, claim the seat even over a live leader, which steps down at its next ownership check. Once replaced, a `"leader"` host waits for staleness like `"auto"`, so two preferred leaders settle on one seat holder instead of trading it. `"standby"`: never become leader; never claim an empty or stale seat, and clear a seat this host still holds from an earlier run. A host on `"standby"` keeps the connector configured for non-leader use.
 - `allowed_users` — Platform-specific user filter. Combined with `config/allowlist.json` — the user must be in BOTH.
 - `failover_threshold_ms` — Default: `3 × sync_interval × 1000`. How long a leader can be unreachable before standby promotes itself.
 - Platform-specific fields (token, webhook paths, signing secrets) vary by connector.

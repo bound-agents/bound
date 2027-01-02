@@ -491,7 +491,7 @@ subscriptions, with failover to standbys.
 | `token` | string | absent | Bot token / credential. Required when `platform` is `telegram`. |
 | `signing_secret` | string | absent | Webhook signing secret. Rejected when `platform` is `telegram`. |
 | `allowed_users` | array&lt;string&gt; | `[]` | Connector-local platform user filter. For Discord, a non-empty list filters DMs, slash commands routed to the agent, context-menu actions, and restricted built-in commands; an empty list allows all users. Guild channel messages are not filtered by this list. For Telegram, entries must be numeric user IDs and combine with `allowlist.json` `platforms.telegram` mappings to gate both private chats and groups. |
-| `leadership` | enum | `auto` | `auto`, `leader`, `standby`, or `all` — this host's role in leader election. |
+| `leadership` | enum | `auto` | This host's role in leader election. `auto`: claim an empty seat, otherwise take over once the leader stops reporting liveness. `leader`: take the seat at startup even from a running leader; once replaced, behave like `auto`. `standby`: never run the connector, even when no other host does. `all` is rejected; use `auto`. |
 | `failover_threshold_ms` | int > 0 | `300000` | How long a leader may be silent before a standby takes over. Values below `300000` are raised to `300000` (2.5 host heartbeats). |
 
 ---

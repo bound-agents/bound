@@ -1461,6 +1461,29 @@ describe("Config schemas", () => {
 			const result = platformsSchema.safeParse(config);
 			expect(result.success).toBe(false);
 		});
+
+		it("accepts auto, leader, and standby leadership", () => {
+			for (const leadership of ["auto", "leader", "standby"]) {
+				const result = platformsSchema.safeParse({
+					connectors: [{ platform: "discord", token: "Bot.MyToken", leadership }],
+				});
+				expect(result.success).toBe(true);
+				if (result.success) expect(result.data.connectors[0].leadership).toBe(leadership);
+			}
+		});
+
+		it("rejects the removed all leadership with a message naming the replacement", () => {
+			const result = platformsSchema.safeParse({
+				connectors: [{ platform: "discord", token: "Bot.MyToken", leadership: "all" }],
+			});
+			expect(result.success).toBe(false);
+			if (!result.success) {
+				expect(result.error.issues[0].path).toEqual(["connectors", 0, "leadership"]);
+				expect(result.error.issues[0].message).toBe(
+					'leadership "all" is no longer supported: one host runs each connector; use "auto"',
+				);
+			}
+		});
 	});
 
 	describe("syncSchema", () => {
