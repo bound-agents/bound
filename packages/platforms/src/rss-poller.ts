@@ -199,11 +199,44 @@ const MAX_POLL_ERROR_CHARS = 1024;
  * element, after any XML declaration, processing instructions, comments, and
  * doctype, is `<rss>`, `<rdf:RDF>`, or `<feed>`. Separates a valid feed with no
  * items from an HTML page or other body that merely parses to zero items.
+ *
+ * Scanned linearly rather than with a single regex so adversarial prologues
+ * (e.g. many `<?...?>` or `<!--...-->` fragments without a feed root) cannot
+ * trigger catastrophic backtracking.
  */
-function isFeedDocument(body: string): boolean {
-	return /^\uFEFF?\s*(?:(?:<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE[^>]*>)\s*)*<(?:rss|feed|rdf:RDF)[\s>/]/i.test(
-		body,
-	);
+export function isFeedDocument(body: string): boolean {
+	const ws = /\s*/y;
+	let i = body.startsWith("\uFEFF") ? 1 : 0;
+
+	while (i < body.length) {
+		ws.lastIndex = i;
+		ws.exec(body);
+		i = ws.lastIndex;
+
+		if (body.startsWith("<?", i)) {
+			const end = body.indexOf("?>", i + 2);
+			if (end === -1) return false;
+			i = end + 2;
+			continue;
+		}
+		if (body.startsWith("<!--", i)) {
+			const end = body.indexOf("-->", i + 4);
+			if (end === -1) return false;
+			i = end + 3;
+			continue;
+		}
+		if (body.slice(i, i + 9).toUpperCase() === "<!DOCTYPE") {
+			const end = body.indexOf(">", i + 9);
+			if (end === -1) return false;
+			i = end + 1;
+			continue;
+		}
+		break;
+	}
+
+	const rootTag = /<(?:rss|feed|rdf:RDF)[\s>/]/iy;
+	rootTag.lastIndex = i;
+	return rootTag.test(body);
 }
 
 /** Logger surface this module needs. */

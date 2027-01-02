@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { applySchema, insertDurableWork, insertRow, updateRow } from "@bound/core";
 import type { TypedEventEmitter } from "@bound/shared";
-import { fetchValidatedUrl, parseFeed, RssPoller } from "../rss-poller.js";
+import { fetchValidatedUrl, isFeedDocument, parseFeed, RssPoller } from "../rss-poller.js";
 
 const RSS_DOC = `<?xml version="1.0"?>
 <rss version="2.0">
@@ -99,6 +99,33 @@ describe("parseFeed", () => {
 	it("returns [] for non-feed input", () => {
 		expect(parseFeed("not xml at all")).toEqual([]);
 		expect(parseFeed("<html><body>hi</body></html>")).toEqual([]);
+	});
+});
+
+describe("isFeedDocument", () => {
+	it("recognises RSS 2.0, Atom, and RDF roots after BOM, XML prologues, comments, and doctypes", () => {
+		expect(isFeedDocument('<rss version="2.0"></rss>')).toBe(true);
+		expect(isFeedDocument('\uFEFF \n<?xml version="1.0"?><!-- c --><feed/>')).toBe(true);
+		expect(isFeedDocument('<!doctype rdf:RDF>\n<rdf:RDF xmlns:rdf="x"></rdf:RDF>')).toBe(true);
+		expect(isFeedDocument("<RSS><channel/></RSS>")).toBe(true);
+	});
+
+	it("rejects HTML, non-feed XML, and unclosed prologues", () => {
+		expect(isFeedDocument("<!DOCTYPE html><html></html>")).toBe(false);
+		expect(isFeedDocument("<rssfeed/>")).toBe(false);
+		expect(isFeedDocument("<?xml version='1.0'<rss/>")).toBe(false);
+		expect(isFeedDocument("<!-- unclosed <rss/>")).toBe(false);
+		expect(isFeedDocument("<!DOCTYPE rss <rss/>")).toBe(false);
+		expect(isFeedDocument("")).toBe(false);
+	});
+
+	it("rejects adversarial PI and comment prologues in linear time", () => {
+		const piAttack = `<?${"?><?".repeat(20_000)}!`;
+		const commentAttack = `<!--${"--><!--".repeat(20_000)}!`;
+		const start = performance.now();
+		expect(isFeedDocument(piAttack)).toBe(false);
+		expect(isFeedDocument(commentAttack)).toBe(false);
+		expect(performance.now() - start).toBeLessThan(250);
 	});
 });
 
