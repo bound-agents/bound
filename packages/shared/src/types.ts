@@ -1045,6 +1045,12 @@ export const RELAY_KIND_REGISTRY = {
 	// `response:<requestId>` awaiter and never forwards the stop again.
 	thread_cancel: { dispatch: "async" },
 
+	// `external_wake_probe` asks the host of an external wake's route, before a peer evicts
+	// the task that sent it, what became of the wake (#1085 R-ET178). The route host voids a
+	// wake that has not started and leaves a running one alone; it answers over the
+	// `response:<requestId>` awaiter. An older host answers `unsupported_relay_kind`.
+	external_wake_probe: { dispatch: "async" },
+
 	// `log_search` asks a peer to search ITS OWN `bound.log*` (current and
 	// rotated) for a pattern within an optional time window (#738). Read-only and
 	// bounded: the owner reads its own log dir (which can be private to a service

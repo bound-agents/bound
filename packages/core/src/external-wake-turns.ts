@@ -19,11 +19,69 @@ import { findMessageById } from "./repositories/messages";
  *
  * States: `claimed` (written in the claim's transaction, before anything else),
  * `open` (set inside openExternalTurn's transaction), `finished` (outcome fixed),
- * `refused` (refusal fixed). `claimed`/`open` move only forward. `claimed` proves no
- * turn was committed (the move to `open` shares the turn record's transaction), so a
- * repeat of a claimed link is handled as a first claim.
+ * `refused` (refusal fixed), `voided` (#1085 R-ET180: a peer about to evict the wake's task
+ * asked before the wake arrived or was claimed; it never starts). `claimed`/`open` move only
+ * forward. `claimed` proves no turn was committed (the move to `open` shares the turn
+ * record's transaction), so a repeat of a claimed link is handled as a first claim.
  */
-type ExternalWakeTurnState = "claimed" | "open" | "finished" | "refused";
+type ExternalWakeTurnState = "claimed" | "open" | "finished" | "refused" | "voided";
+
+const EXTERNAL_WAKE_TURNS_DDL = `CREATE TABLE IF NOT EXISTS external_wake_turns (
+			wake_id TEXT PRIMARY KEY,
+			thread_id TEXT NOT NULL,
+			source_site TEXT,
+			state TEXT NOT NULL CHECK (state IN ('claimed', 'open', 'finished', 'refused', 'voided')),
+			turn_id TEXT,
+			outcome TEXT,
+			claimed_at TEXT NOT NULL,
+			settled_at TEXT,
+			task_id TEXT
+		) STRICT`;
+
+/**
+ * #1085 R-ET180, R-ET214: a links table whose state CHECK predates `voided` is rebuilt in one
+ * transaction, rows kept. The thread-deletion trigger names the table in its body, so it is
+ * dropped first and written again after; the indexes are created by the caller.
+ */
+function migrateExternalWakeTurnsVoided(db: Database): void {
+	// Raw read justification: schema introspection for the table rebuild.
+	const table = db
+		.query<{ sql: string }, []>(
+			"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'external_wake_turns'",
+		)
+		.get();
+	if (!table || !/\bstate\s+IN\s*\(/i.test(table.sql) || table.sql.includes("'voided'")) return;
+	const trigger = db
+		.query<{ n: number }, []>(
+			"SELECT 1 AS n FROM sqlite_master WHERE type = 'trigger' AND name = 'external_wake_turns_thread_deleted'",
+		)
+		.get();
+	// Raw read justification: schema introspection for the table rebuild.
+	const info = db.query("PRAGMA table_info(external_wake_turns)").all() as Array<{ name: string }>;
+	const columns = info.map((c) => c.name);
+	const kept = [
+		"wake_id",
+		"thread_id",
+		"source_site",
+		"state",
+		"turn_id",
+		"outcome",
+		"claimed_at",
+		"settled_at",
+		"task_id",
+	].filter((c) => columns.includes(c));
+	const list = kept.join(", ");
+	db.transaction(() => {
+		db.run("DROP TRIGGER IF EXISTS external_wake_turns_thread_deleted");
+		db.run("ALTER TABLE external_wake_turns RENAME TO external_wake_turns_pre_void");
+		db.run(EXTERNAL_WAKE_TURNS_DDL);
+		db.run(
+			`INSERT INTO external_wake_turns (${list}) SELECT ${list} FROM external_wake_turns_pre_void`,
+		);
+		db.run("DROP TABLE external_wake_turns_pre_void");
+		if (trigger) applyExternalWakeTurnsRetention(db);
+	})();
+}
 
 export interface ExternalWakeTurnRow {
 	wake_id: string;
@@ -35,6 +93,8 @@ export interface ExternalWakeTurnRow {
 	outcome: string | null;
 	claimed_at: string;
 	settled_at: string | null;
+	/** #1085 R-ET176: the task a task wake runs; null for any other wake. */
+	task_id?: string | null;
 }
 
 export interface ExternalWakeOutcomeRecord {
@@ -43,18 +103,8 @@ export interface ExternalWakeOutcomeRecord {
 }
 
 export function applyExternalWakeTurnsSchema(db: Database): void {
-	db.run(`
-		CREATE TABLE IF NOT EXISTS external_wake_turns (
-			wake_id TEXT PRIMARY KEY,
-			thread_id TEXT NOT NULL,
-			source_site TEXT,
-			state TEXT NOT NULL CHECK (state IN ('claimed', 'open', 'finished', 'refused')),
-			turn_id TEXT,
-			outcome TEXT,
-			claimed_at TEXT NOT NULL,
-			settled_at TEXT
-		) STRICT
-	`);
+	migrateExternalWakeTurnsVoided(db);
+	db.run(EXTERNAL_WAKE_TURNS_DDL);
 	db.run(
 		"CREATE INDEX IF NOT EXISTS idx_external_wake_turns_thread ON external_wake_turns(thread_id)",
 	);
@@ -120,15 +170,106 @@ export function recordExternalWakeClaim(
 	db: Database,
 	row: { id: string; kind: string; payload: string; source_site?: string | null },
 	now: string,
-): void {
-	if (row.kind !== "notify_wakeup") return;
+): "claimed" | "seen" | "voided" | null {
+	if (row.kind !== "notify_wakeup") return null;
 	const link = externalWakeLink(row.payload);
-	if (link === null) return;
-	db.run(
+	if (link === null) return null;
+	const inserted = db.run(
 		`INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, claimed_at, task_id)
 		 VALUES (?, ?, ?, 'claimed', ?, ?)
 		 ON CONFLICT(wake_id) DO NOTHING`,
 		[row.id, link.threadId, row.source_site ?? null, now, link.taskId],
+	).changes;
+	if (inserted === 1) return "claimed";
+	// #1085 R-ET180, R-ET192: a voided wake keeps its link; the receiver refuses it from there.
+	return readExternalWakeTurn(db, row.id)?.state === "voided" ? "voided" : "seen";
+}
+
+/** #1085 R-ET180: `reason` on the refusal of a wake voided by an eviction question. */
+export const EXTERNAL_WAKE_VOIDED_REASON = "voided";
+/** #1085 R-ET180: the refusal a voided wake keeps on its link and sends to any copy. */
+export const EXTERNAL_WAKE_VOIDED_ERROR =
+	"external wake refused: voided before it started, its task is being evicted";
+
+/**
+ * #1085 R-ET178 to R-ET181: the route host's answer to a host about to evict the task that
+ * sent this wake. `running`: claimed or open here, left as it is (R-ET191). `ended`: the
+ * turn's ID, status and final message (R-ET181). `refused`: refused at claim or stopped.
+ * `voided`: it had never arrived (or was voided before), and now never starts (R-ET180).
+ */
+export type ExternalWakeProbeOutcome =
+	| { status: "running" }
+	| { status: "voided" }
+	| { status: "refused" }
+	| {
+			status: "ended";
+			turn_id: string | null;
+			turn_status: string | null;
+			final_message_id: string | null;
+	  };
+
+/**
+ * #1085 R-ET180, R-ET192, R-ET214: one immediate transaction, so a claim racing it either
+ * commits first (the probe answers `running`) or after (the claim finds the voided link and
+ * the wake is refused). An unseen wake gets a durable `voided` link keyed by its wake ID,
+ * which binds every later copy from any host. The caller decides whether to answer at all
+ * (R-ET179).
+ */
+export function probeOrVoidExternalWake(
+	db: Database,
+	input: { wakeId: string; taskId?: string | null; threadId?: string | null; now: string },
+): ExternalWakeProbeOutcome {
+	const voidedOutcome = JSON.stringify({
+		kind: "error",
+		body: {
+			error: EXTERNAL_WAKE_VOIDED_ERROR,
+			retriable: false,
+			code: "external_wake_refused",
+			reason: EXTERNAL_WAKE_VOIDED_REASON,
+		},
+	});
+	return withTx(
+		db,
+		(): ExternalWakeProbeOutcome => {
+			const link = readExternalWakeTurn(db, input.wakeId);
+			if (!link) {
+				db.run(
+					`INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, outcome, claimed_at, settled_at, task_id)
+					 VALUES (?, ?, NULL, 'voided', ?, ?, ?, ?)`,
+					[
+						input.wakeId,
+						input.threadId ?? "",
+						voidedOutcome,
+						input.now,
+						input.now,
+						input.taskId ?? null,
+					],
+				);
+				return { status: "voided" };
+			}
+			if (link.state === "voided") return { status: "voided" };
+			if (link.state === "claimed" || link.state === "open") return { status: "running" };
+			// A stop recorded before arrival can still become a first claim when the starting host's
+			// copy arrives (reclaimExternalWakeStoppedByOtherHost), so it is voided for good here.
+			if (link.state === "refused" && unseenStopSenders(link) !== null) {
+				const moved = db.run(
+					"UPDATE external_wake_turns SET state = 'voided', outcome = ?, settled_at = ?, task_id = COALESCE(?, task_id) WHERE wake_id = ? AND state = 'refused'",
+					[voidedOutcome, input.now, input.taskId ?? null, input.wakeId],
+				).changes;
+				if (moved !== 1) throw new Error("external wake link changed inside its transaction");
+				return { status: "voided" };
+			}
+			if (link.state === "refused") return { status: "refused" };
+			const body = (parseExternalWakeOutcome(link)?.body ?? {}) as Record<string, unknown>;
+			const text = (v: unknown) => (typeof v === "string" ? v : null);
+			return {
+				status: "ended",
+				turn_id: text(body.turn_id) ?? link.turn_id,
+				turn_status: text(body.status),
+				final_message_id: text(body.final_message_id),
+			};
+		},
+		{ immediate: true },
 	);
 }
 
@@ -585,6 +726,8 @@ export function stopExternalWake(
 					.get(input.threadId);
 				if (deleted) return { kind: "thread_deleted" };
 			}
+			// #1085 R-ET192: a void binds every copy and every sender; it can never start.
+			if (link?.state === "voided") return confirmed("void");
 			if (!link) {
 				db.run(
 					`INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, outcome, claimed_at, settled_at)

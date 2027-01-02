@@ -241,6 +241,38 @@ export const threadCancelAnswerSchema = z.discriminatedUnion("status", [
 export type ThreadCancelAnswer = z.infer<typeof threadCancelAnswerSchema>;
 
 /**
+ * `external_wake_probe` request payload (#1085 R-ET178): a host about to evict a running task
+ * whose record names an external wake asks the host of the wake's route what became of it.
+ * Not strict: a newer sender may add fields an older receiver can ignore.
+ */
+export const externalWakeProbePayloadSchema = z.object({
+	wake_id: z.string().min(1).max(200),
+	task_id: z.string().min(1).max(200),
+});
+export type ExternalWakeProbePayload = z.infer<typeof externalWakeProbePayloadSchema>;
+
+/**
+ * `external_wake_probe` answer, carried as the JSON `stdout` of a `result` (#1085 R-ET179 to
+ * R-ET181). `running`: the wake is claimed or its turn runs, left alone (R-ET191). `voided`: it
+ * had not started and now never starts (R-ET180). `refused`: refused or stopped before it
+ * started. `ended`: the turn's ID, status and final message (R-ET181). `declined`: the route
+ * host does not answer this asker (R-ET179); the asker treats it as not answered (R-ET200).
+ */
+export const externalWakeProbeAnswerSchema = z.discriminatedUnion("status", [
+	z.object({ status: z.literal("running") }),
+	z.object({ status: z.literal("voided") }),
+	z.object({ status: z.literal("refused") }),
+	z.object({ status: z.literal("declined") }),
+	z.object({
+		status: z.literal("ended"),
+		turn_id: z.string().nullable(),
+		turn_status: z.string().nullable(),
+		final_message_id: z.string().nullable(),
+	}),
+]);
+export type ExternalWakeProbeAnswer = z.infer<typeof externalWakeProbeAnswerSchema>;
+
+/**
  * `oauth_callback_listen` payload (#329). Asks a capture host — the machine the
  * operator's browser runs on — to bind (`start`) or release (`stop`) a temporary
  * `127.0.0.1:1455` ChatGPT OAuth callback listener for one web-UI login session

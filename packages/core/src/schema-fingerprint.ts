@@ -13,7 +13,6 @@ export const SCHEMA_MIGRATION_SOURCES = [
 	"memory-relations.ts",
 	"row-buckets.ts",
 ] as const;
-
 /**
  * SHA-256 over {@link SCHEMA_MIGRATION_SOURCES} (each normalized to LF, joined
  * as `name\0contents\0`). `createAppContext` records it in `host_meta`; `bound
@@ -23,4 +22,4 @@ export const SCHEMA_MIGRATION_SOURCES = [
  * migration change can reuse an old fingerprint.
  */
 export const SCHEMA_MIGRATION_FINGERPRINT =
-	"b9f00388a9c1018ee0f8c2fef99f090947b7a76134faa926676c75f0a8f556c4";
+	"94d9b380a55e48c8b4cf6f596add8b3a783eeb35921b3b56a4fac728cd4e7eaf";

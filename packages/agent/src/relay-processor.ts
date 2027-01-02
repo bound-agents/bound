@@ -54,6 +54,7 @@ import {
 	listProcessingDurableWorkByKinds,
 	parkIntakeAwaitingSync,
 	parseExternalWakeOutcome,
+	probeOrVoidExternalWake,
 	REDACTED_CONTENT,
 	readDurablePartsByStreamId,
 	readExternalWakeTurn,
@@ -125,6 +126,8 @@ import {
 	credentialMutatePayloadSchema,
 	credentialRefreshPayloadSchema,
 	describeRetiredShellTool,
+	type ExternalWakeProbeAnswer,
+	externalWakeProbePayloadSchema,
 	extractTraceContext,
 	formatError,
 	guestLayerReadRequestPayloadSchema,
@@ -301,6 +304,17 @@ const DURABLE_RELAY_MAX_ATTEMPTS = DURABLE_WORK_MAX_ATTEMPTS;
 /** Upper bound on remembered completed multipart request ids. */
 const COMPLETED_INFERENCE_PARTS_CAP = 4096;
 
+/** #1085 R-ET174: the wake ID a task record's `external_wake` mark names, or null. */
+function taskMarkWakeId(mark: unknown): string | null {
+	if (typeof mark !== "string") return null;
+	try {
+		const wakeId = (JSON.parse(mark) as { wakeId?: unknown }).wakeId;
+		return typeof wakeId === "string" ? wakeId : null;
+	} catch {
+		return null;
+	}
+}
+
 /**
  * Cheap control/status kinds served by their own durable lane (#455). The main
  * lane awaits each handler in turn, so a slow synchronous handler (`tool_call`,
@@ -313,6 +327,7 @@ const CONTROL_LANE_KINDS: ReadonlySet<string> = new Set([
 	"route_health",
 	"cancel",
 	"thread_cancel",
+	"external_wake_probe",
 	"oauth_callback_listen",
 	"oauth_provider_request",
 	"credential_refresh",
@@ -688,6 +703,8 @@ export class RelayProcessor {
 	 */
 	private oauthProviderRequestConsumer: OAuthProviderRequestConsumer | null = null;
 	private threadCancelConsumer: ThreadCancelConsumer | null = null;
+	/** #1085 R-ET179: see setExternalWakeEvictionRule. */
+	private externalWakeEvictionRule: ((task: Record<string, unknown>) => boolean) | null = null;
 	/** Answers of forwarded stops already applied, until their deadline (#1077). */
 	private readonly threadCancelAnswers = new Map<
 		string,
@@ -730,6 +747,7 @@ export class RelayProcessor {
 		mcp_app_proxy: (entry) => this.handleMcpAppProxy(entry),
 		route_health: (entry) => this.handleRouteHealth(entry),
 		thread_cancel: (entry) => this.handleThreadCancel(entry),
+		external_wake_probe: (entry) => this.handleExternalWakeProbe(entry),
 		log_search: (entry) => this.handleLogSearch(entry),
 		oauth_callback_listen: (entry) => this.handleOAuthCallbackListen(entry),
 		oauth_callback_deliver: (entry) => this.handleOAuthCallbackDeliver(entry),
@@ -840,6 +858,15 @@ export class RelayProcessor {
 	/** Inject the receiver of forwarded thread stops (#1077). */
 	setThreadCancelConsumer(consumer: ThreadCancelConsumer): void {
 		this.threadCancelConsumer = consumer;
+	}
+
+	/**
+	 * #1085 R-ET179: the eviction rule, applied to this host's own copy of a task record (its
+	 * host records read inside), that decides whether a peer other than the starting host may
+	 * have its external_wake_probe answered. Without one, such a peer is always declined.
+	 */
+	setExternalWakeEvictionRule(rule: ((task: Record<string, unknown>) => boolean) | null): void {
+		this.externalWakeEvictionRule = rule;
 	}
 
 	/** Inject the model provider OAuth login consumer (#448). */
@@ -2404,7 +2431,12 @@ export class RelayProcessor {
 				});
 			}
 			const link = readExternalWakeTurn(this.db, entry.id);
-			if (link && (link.state === "refused" || link.state === "finished")) {
+			// #1085 R-ET180, R-ET192: a voided wake never starts; every copy, from any host, gets
+			// the refusal kept on its link.
+			if (
+				link &&
+				(link.state === "refused" || link.state === "finished" || link.state === "voided")
+			) {
 				const recorded = parseExternalWakeOutcome(link);
 				if (!recorded) {
 					// A settled link is never refused again; an unreadable answer is not resent.
@@ -2676,6 +2708,66 @@ export class RelayProcessor {
 		}
 		this.threadCancelAnswers.set(p.cancel_id, { answer, until: localDeadline });
 		return respond(answer);
+	}
+
+	/**
+	 * #1085 R-ET178 to R-ET181, route host: a host about to evict a task whose record names an
+	 * external wake asks what became of it. The starting host (the wake link's source, or the
+	 * task's lease holder here) is always answered. Any other host is answered only when this
+	 * host's own copy of the task names that wake and the eviction rule, applied to this host's
+	 * copies, permits the eviction (R-ET179); otherwise `declined`, and nothing changes.
+	 * A wake not started here is voided for good; a running one is left alone (R-ET191).
+	 */
+	private async handleExternalWakeProbe(entry: RelayInboxEntry): Promise<null> {
+		const started = Date.now();
+		const parsed = parseJsonSafe(externalWakeProbePayloadSchema, entry.payload, entry.kind);
+		if (!parsed.ok) {
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify({ error: `Invalid payload: ${parsed.error}`, retriable: false }),
+			);
+			throw new PayloadParseError();
+		}
+		const { wake_id: wakeId, task_id: taskId } = parsed.value;
+		const answer = ((): ExternalWakeProbeAnswer => {
+			const sender = entry.source_site_id;
+			const link = readExternalWakeTurn(this.db, wakeId);
+			// Raw read justification: this host's own copy of the task record, as R-ET179 requires.
+			const task = this.db
+				.query<Record<string, unknown>, [string]>(
+					"SELECT * FROM tasks WHERE id = ? AND deleted = 0",
+				)
+				.get(taskId);
+			const starter =
+				!!sender &&
+				(link?.source_site
+					? link.source_site === sender
+					: task?.claimed_by === sender && taskMarkWakeId(task.external_wake) === wakeId);
+			if (!starter) {
+				if (!task || taskMarkWakeId(task.external_wake) !== wakeId) return { status: "declined" };
+				if (!this.externalWakeEvictionRule?.(task)) return { status: "declined" };
+			}
+			return probeOrVoidExternalWake(this.db, {
+				wakeId,
+				taskId,
+				now: new Date(this.now()).toISOString(),
+			});
+		})();
+		if (answer.status === "declined")
+			this.logger.warn("[relay] External wake probe declined", {
+				wakeId,
+				taskId,
+				sender: entry.source_site_id,
+			});
+		const result: ResultPayload = {
+			stdout: JSON.stringify(answer),
+			stderr: "",
+			exit_code: 0,
+			execution_ms: Date.now() - started,
+		};
+		this.writeResponse(entry, "result", JSON.stringify(result));
+		return null;
 	}
 
 	/**
