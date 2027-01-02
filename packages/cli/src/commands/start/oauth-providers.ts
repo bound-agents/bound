@@ -30,6 +30,7 @@ import {
 	oauthProviderRequestResultSchema,
 } from "@bound/shared";
 import {
+	type AntigravityOAuthDeps,
 	type CaptureHostInfo,
 	createOAuthCallbackCaptureHost,
 	type OAuthCallbackCaptureHost,
@@ -52,6 +53,11 @@ export interface OAuthProvidersWiringOptions {
 	/** Cross-host login (#448); see {@link createOAuthCallbackRelayWiring}. */
 	providerRelay?: OAuthProviderRelay;
 	localHost?: CaptureHostInfo;
+	/**
+	 * Antigravity sign-in (R-ET67–R-ET69), keyed by backend id `antigravity`.
+	 * Its `leaderSiteId` names the Antigravity leader every sign-in action runs on.
+	 */
+	antigravity?: AntigravityOAuthDeps;
 }
 
 export interface OAuthProvidersWiring {
@@ -62,6 +68,7 @@ export interface OAuthProvidersWiring {
 	/** Cross-host login against peers' declared backends (#448). */
 	providerRelay?: OAuthProviderRelay;
 	localHost?: CaptureHostInfo;
+	antigravity?: AntigravityOAuthDeps;
 }
 
 /**
@@ -89,6 +96,7 @@ export function createOAuthProvidersWiring(
 		...(opts.callbackRelay && { callbackRelay: opts.callbackRelay }),
 		...(opts.providerRelay && { providerRelay: opts.providerRelay }),
 		...(opts.localHost && { localHost: opts.localHost }),
+		...(opts.antigravity && { antigravity: opts.antigravity }),
 		listBackends: () =>
 			opts.getModelBackends().backends.map((b) => ({
 				id: b.id,
@@ -120,6 +128,24 @@ const CALLBACK_LISTEN_TIMEOUT_MS = 15_000;
  * owner's own `oauth_callback_listen` hop and a device-code request to GitHub.
  */
 const PROVIDER_REQUEST_TIMEOUT_MS = 30_000;
+/**
+ * Bound on a forwarded Antigravity `start` or `complete` (R-ET67). The leader
+ * answers `start` after a guest boot, a memory wait of up to 60 s and a 30 s
+ * URL wait, and `complete` after up to 120 s of `agy login` plus 120 s of
+ * `agy login --status`, so the requester must outwait both.
+ */
+const ANTIGRAVITY_PROVIDER_REQUEST_TIMEOUT_MS = 270_000;
+
+function providerRequestTimeoutMs(payload: OAuthProviderRequestPayload): number {
+	if (payload.action === "list") return PROVIDER_LIST_TIMEOUT_MS;
+	if (
+		payload.backend_id === "antigravity" &&
+		(payload.action === "start" || payload.action === "complete")
+	) {
+		return ANTIGRAVITY_PROVIDER_REQUEST_TIMEOUT_MS;
+	}
+	return PROVIDER_REQUEST_TIMEOUT_MS;
+}
 /** A `list` fans out to every peer on each panel load, so it fails faster. */
 const PROVIDER_LIST_TIMEOUT_MS = 10_000;
 /** Matches the relay router's liveness threshold (spec R-RT8). */
@@ -210,8 +236,7 @@ export function createOAuthCallbackRelayWiring(
 		targetSiteId: string,
 		payload: OAuthProviderRequestPayload,
 	): Promise<OAuthProviderRequestResult> => {
-		const timeoutMs =
-			payload.action === "list" ? PROVIDER_LIST_TIMEOUT_MS : PROVIDER_REQUEST_TIMEOUT_MS;
+		const timeoutMs = providerRequestTimeoutMs(payload);
 		const id = sendRequest(targetSiteId, "oauth_provider_request", payload, timeoutMs);
 		const raw = await awaitResponse({ db: opts.db, siteId: opts.siteId }, id, {
 			deadline: Date.now() + timeoutMs,

@@ -687,6 +687,22 @@ describe("AgyHarnessGuest lifecycle", () => {
 		expect(executor.execs.at(-1)?.command).toBe("rm -rf -- '/run/bound/agy-layers/one-off'");
 	});
 
+	it("stopAll ends every run past a failure and throws the failures together (R-ET69)", async () => {
+		const { executor, guest, start } = setup();
+		for (const id of ["r1", "r2", "r3"]) await start(id, { ephemeral: true });
+		executor.fail = (c) => c === "rm -rf -- '/run/bound/agy-layers/r2'";
+		const err: unknown = await guest.stopAll().then(
+			() => null,
+			(e: unknown) => e,
+		);
+		expect(err).toBeInstanceOf(AggregateError);
+		expect((err as AggregateError).errors).toHaveLength(1);
+		expect(executor.liveHolders()).toEqual([]);
+		expect(executor.deletes().map((d) => d.command)).toContain(
+			"rm -rf -- '/run/bound/agy-layers/r3'",
+		);
+	});
+
 	it("applies the bms_bash policy plus vendor hosts on reload, once (R-ET43)", async () => {
 		const { executor, guest } = setup();
 		await guest.applyNetworkPolicy("deny");

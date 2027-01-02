@@ -48,8 +48,14 @@ import type {
 } from "@bound/shared";
 import { type Context, Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
+import {
+	type AntigravityOAuthDeps,
+	createAntigravityOAuthRoutes,
+	OAUTH_RELAYED_HEADER,
+} from "./oauth-antigravity";
 
-export type OAuthProviderKind = "github-copilot" | "chatgpt-oauth";
+/** Antigravity is not a declared backend; it signs in through its own routes. */
+export type OAuthProviderKind = "github-copilot" | "chatgpt-oauth" | "antigravity";
 
 type PkcePair = ReturnType<typeof generatePkce>;
 
@@ -245,6 +251,11 @@ export interface OAuthProvidersDeps {
 	localHost?: CaptureHostInfo;
 	/** Cross-host login (#448). Absent: only this host's declared backends. */
 	providerRelay?: OAuthProviderRelay;
+	/**
+	 * Antigravity sign-in under backend id `antigravity` (R-ET67–R-ET69).
+	 * Absent: the routes offer no Antigravity sign-in.
+	 */
+	antigravity?: AntigravityOAuthDeps;
 }
 
 /** Where a ChatGPT login's localhost:1455 callback is being caught. */
@@ -558,7 +569,14 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 		if (payload.code) await completePkce(session, payload.code);
 	});
 
-	const local = new Hono()
+	const agy = deps?.antigravity
+		? createAntigravityOAuthRoutes(deps.antigravity, deps.providerRelay)
+		: null;
+	const base = new Hono();
+	// Registered first, so `/antigravity/*` never reaches the declared-backend routes.
+	if (agy) base.route("/", agy.app);
+
+	const local = base
 		.get("/", (c) => {
 			const backends = deps?.listBackends() ?? [];
 			const providers = backends
@@ -601,12 +619,14 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 						session,
 					};
 				});
-			if (!deps) return c.json({ available: false, providers });
+			const agyListing = agy?.listing(deps?.loopback ?? false);
+			const listed = agyListing ? [...providers, agyListing] : providers;
+			if (!deps) return c.json({ available: false, providers: listed });
 			const captureHosts = [
 				{ ...localHost, remote: false },
 				...(relay?.listHosts() ?? []).map((h) => ({ ...h, remote: true })),
 			];
-			return c.json({ available: true, providers, captureHosts });
+			return c.json({ available: true, providers: listed, captureHosts });
 		})
 		.post("/:backendId/start", async (c) => {
 			const resolved = resolveBackend(c.req.param("backendId"));
@@ -887,6 +907,7 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 			const body = (await c.req.json().catch(() => null)) as {
 				sessionId?: unknown;
 				redirectUrl?: unknown;
+				code?: unknown;
 			} | null;
 			if (typeof body?.sessionId !== "string" || !body.sessionId) {
 				return c.json({ error: "sessionId is required" }, 400);
@@ -896,6 +917,7 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 				backend_id: c.req.param("backendId"),
 				session_id: body.sessionId,
 				redirect_url: typeof body.redirectUrl === "string" ? body.redirectUrl : "",
+				...(typeof body.code === "string" && body.code && { code: body.code }),
 			});
 		})
 		.get("/:backendId/status", async (c, next) => {
@@ -923,14 +945,18 @@ export function createOAuthProvidersRoutes(deps: OAuthProvidersDeps | null) {
 		.route("/", local);
 }
 
-/** The local route request that runs one relayed login action. */
-function localRequestFor(payload: OAuthProviderRequestPayload): [string, RequestInit?] {
+/**
+ * The local route request that runs one relayed login action. It carries
+ * {@link OAUTH_RELAYED_HEADER}, so an Antigravity action is never forwarded twice.
+ */
+function localRequestFor(payload: OAuthProviderRequestPayload): [string, RequestInit] {
+	const relayed = { [OAUTH_RELAYED_HEADER]: "1" };
 	const json = (body: unknown): RequestInit => ({
 		method: "POST",
-		headers: { "content-type": "application/json" },
+		headers: { "content-type": "application/json", ...relayed },
 		body: JSON.stringify(body),
 	});
-	if (payload.action === "list") return ["/"];
+	if (payload.action === "list") return ["/", { headers: relayed }];
 	const base = `/${encodeURIComponent(payload.backend_id)}`;
 	switch (payload.action) {
 		case "start":
@@ -941,10 +967,21 @@ function localRequestFor(payload: OAuthProviderRequestPayload): [string, Request
 		case "complete":
 			return [
 				`${base}/complete`,
-				json({ sessionId: payload.session_id, redirectUrl: payload.redirect_url }),
+				json({
+					sessionId: payload.session_id,
+					redirectUrl: payload.redirect_url ?? "",
+					...(payload.code !== undefined && { code: payload.code }),
+				}),
 			];
+		case "confirm":
+			return [`${base}/confirm`, json({ sessionId: payload.session_id, account: payload.account })];
+		case "sign_out":
+			return [`${base}/sign_out`, json({})];
 		case "status":
-			return [`${base}/status?sessionId=${encodeURIComponent(payload.session_id)}`];
+			return [
+				`${base}/status?sessionId=${encodeURIComponent(payload.session_id)}`,
+				{ headers: relayed },
+			];
 		case "cancel":
 			return [`${base}/cancel`, json(payload.session_id ? { sessionId: payload.session_id } : {})];
 	}

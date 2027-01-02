@@ -51,6 +51,33 @@ describe("createOAuthProvidersWiring", () => {
 		]);
 	});
 
+	it("passes the Antigravity sign-in dependency through to the routes", () => {
+		const antigravity = {
+			siteId: "s",
+			leaderSiteId: () => "s",
+			createSignIn: () => {
+				throw new Error("unused");
+			},
+			signOut: async () => {},
+			isSignedIn: () => false,
+			notice: "n",
+		};
+		const wiring = createOAuthProvidersWiring({
+			getModelBackends: () => CONFIG,
+			modelRouter: router({}),
+			configDir: "/cfg",
+			antigravity,
+		});
+		expect(wiring.antigravity).toBe(antigravity);
+		expect(
+			createOAuthProvidersWiring({
+				getModelBackends: () => CONFIG,
+				modelRouter: router({}),
+				configDir: "/cfg",
+			}).antigravity,
+		).toBeUndefined();
+	});
+
 	it("calls refreshAuth once on the first live instance of the backend", async () => {
 		const calls: string[] = [];
 		const wiring = createOAuthProvidersWiring({
@@ -216,6 +243,11 @@ describe("createOAuthCallbackRelayWiring provider relay (#448)", () => {
 			path: "spool",
 			id: "req-1",
 		},
+		awaitResponse: (
+			db: unknown,
+			id: string,
+			o: { deadline: number },
+		) => Promise<unknown> = async () => answer,
 	) {
 		const d = new Database(":memory:");
 		applySchema(d);
@@ -246,7 +278,7 @@ describe("createOAuthCallbackRelayWiring provider relay (#448)", () => {
 				});
 				return routed;
 			}) as never,
-			awaitResponse: (async () => answer) as never,
+			awaitResponse: awaitResponse as never,
 			captureHost: { listen: () => ({ listening: false }), stopAll: () => {} },
 		});
 		return { w, sent };
@@ -288,6 +320,38 @@ describe("createOAuthCallbackRelayWiring provider relay (#448)", () => {
 				},
 			),
 		).rejects.toThrow("no route to laptop");
+	});
+
+	it("gives forwarded Antigravity start and complete longer than the leader's own limits (R-ET67)", async () => {
+		// The leader answers these steps after minutes (guest boot, memory wait,
+		// `agy login` + `--status`); anything under 240 s has already given up.
+		const slow = async (_db: unknown, _id: string, o: { deadline: number }) => {
+			if (o.deadline - Date.now() < 240_000) throw new Error("timed out");
+			return { status: 200, body: { ok: true } };
+		};
+		const { w, sent } = wiring({}, undefined, slow);
+		expect(
+			await w.providerRelay.request("laptop", { action: "start", backend_id: "antigravity" }),
+		).toEqual({ status: 200, body: { ok: true } });
+		expect(
+			await w.providerRelay.request("laptop", {
+				action: "complete",
+				backend_id: "antigravity",
+				session_id: "s",
+				code: "c",
+			}),
+		).toEqual({ status: 200, body: { ok: true } });
+		await expect(
+			w.providerRelay.request("laptop", { action: "start", backend_id: "copilot" }),
+		).rejects.toThrow("timed out");
+		await expect(
+			w.providerRelay.request("laptop", {
+				action: "status",
+				backend_id: "antigravity",
+				session_id: "s",
+			}),
+		).rejects.toThrow("timed out");
+		expect(sent.map((s) => s.timeoutMs)).toEqual([270_000, 270_000, 30_000, 30_000]);
 	});
 
 	it("answers 503 until the web route registers, then runs its handler", async () => {

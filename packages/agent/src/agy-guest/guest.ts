@@ -201,6 +201,19 @@ export class AgyHarnessGuest {
 		return this.namespaces.get(runId)?.nsPid;
 	}
 
+	/** Where a run's layer lives on the guest's data disk. */
+	layerPaths(runId: string): AgyLayerPaths {
+		return agyLayerPaths(this.layerRoot, runId);
+	}
+
+	/** Run a script in the guest's root namespace, outside every thread's namespace. */
+	exec(command: string, options?: { stdin?: string }): Promise<UnkernelExecResult> {
+		return this.executor.exec(
+			command,
+			options?.stdin === undefined ? {} : { stdin: options.stdin },
+		);
+	}
+
 	private async run(script: string, stdin?: string): Promise<void> {
 		const result = await this.executor.exec(script, stdin === undefined ? {} : { stdin });
 		if (result.exitCode !== 0) {
@@ -496,6 +509,27 @@ export class AgyHarnessGuest {
 			this.onHarnessEnded(runId, harness);
 		}
 		if (opts.deleteLayer || ns?.ephemeral) await this.run(agyDeleteLayerScript(paths));
+	}
+
+	/**
+	 * Stop every harness and end every namespace, so no process of any run is
+	 * left (R-ET60, R-ET69). Thread layers stay; ephemeral ones are deleted.
+	 * One run failing does not stop the rest; the failures are thrown together.
+	 */
+	async stopAll(): Promise<void> {
+		const runIds = new Set([...this.harnesses.keys(), ...this.namespaces.keys()]);
+		const errors: unknown[] = [];
+		for (const runId of runIds) {
+			const ns = this.namespaces.get(runId);
+			try {
+				await this.endNamespace(runId, { deleteLayer: ns?.ephemeral ?? false });
+			} catch (error) {
+				errors.push(error);
+			}
+		}
+		if (errors.length > 0) {
+			throw new AggregateError(errors, `ending ${errors.length} harness run(s) failed`);
+		}
 	}
 
 	async dispose(): Promise<void> {

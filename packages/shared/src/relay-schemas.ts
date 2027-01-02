@@ -303,6 +303,11 @@ export type OAuthCallbackDeliverPayload = z.infer<typeof oauthCallbackDeliverPay
  * stay on the owner — the same split MCP OAuth uses (tokens never move). The
  * pasted redirect URL (`complete`) carries a one-time code, never a token.
  *
+ * Antigravity sign-in (2026-12-29-antigravity-external-turns.md R-ET67,
+ * R-ET68, R-ET69) runs on the Antigravity leader: `complete` carries the
+ * operator's `code` (fed to `agy login` on stdin, never logged), `confirm`
+ * names the `account` the operator saw, and `sign_out` tombstones the login.
+ *
  * `capture_host` names where a ChatGPT localhost:1455 callback is caught: the
  * owner's own site id, a peer's site id (normally the requester, where the
  * operator's browser runs), or `none` for the paste-only path.
@@ -318,7 +323,18 @@ export const oauthProviderRequestPayloadSchema = z.discriminatedUnion("action", 
 		action: z.literal("complete"),
 		backend_id: z.string().min(1),
 		session_id: z.string().min(1),
-		redirect_url: z.string(),
+		redirect_url: z.string().optional(),
+		code: z.string().min(1).optional(),
+	}),
+	z.strictObject({
+		action: z.literal("confirm"),
+		backend_id: z.string().min(1),
+		session_id: z.string().min(1),
+		account: z.string().min(1),
+	}),
+	z.strictObject({
+		action: z.literal("sign_out"),
+		backend_id: z.string().min(1),
 	}),
 	z.strictObject({
 		action: z.literal("status"),

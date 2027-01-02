@@ -16,6 +16,7 @@ export type {
 	RefreshModelsDev,
 	SyncReconnectOutcome,
 } from "./server/lib/handler-types";
+export type { AntigravityOAuthDeps, AntigravitySignIn } from "./server/routes/oauth-antigravity";
 export {
 	createOAuthCallbackCaptureHost,
 	type OAuthCallbackCaptureHost,
