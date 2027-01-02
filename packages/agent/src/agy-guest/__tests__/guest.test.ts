@@ -477,7 +477,7 @@ describe("namespace scripts (R-ET44–R-ET46, §4.4)", () => {
 	});
 });
 
-describe("layer files on disk", () => {
+describe.skipIf(process.platform === "win32")("layer files on disk", () => {
 	function layer() {
 		const root = mkdtempSync(join(tmpdir(), "agy-layer-"));
 		const p = agyLayerPaths(root, "o1");
