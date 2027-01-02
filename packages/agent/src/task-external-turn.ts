@@ -15,6 +15,7 @@ import {
 	resumeRunExternalTurn,
 	runExternalTurn,
 } from "./external-turn-runner";
+import { createTaskMarkConfirm, type TaskMark } from "./task-mark-confirm";
 import { computeFiringKey } from "./task-resolution";
 
 type RunLogger = Parameters<typeof runExternalTurn>[0]["logger"];
@@ -26,6 +27,11 @@ type RunLogger = Parameters<typeof runExternalTurn>[0]["logger"];
 export interface TaskExternalTurnDeps {
 	admits(): boolean;
 	pathSupported(routeSiteId: string): boolean;
+	/**
+	 * #1085 R-ET175, R-ET201: whether the hub's stored copy of the task names the wake and
+	 * the lease. Absent: this host's own committed copy counts (the hub, or the only host).
+	 */
+	confirmTaskMark?(mark: TaskMark, signal?: AbortSignal): Promise<boolean>;
 	forRun(signals: { stopSignal?: AbortSignal; releaseSignal?: AbortSignal }): {
 		gate: ExternalWakeGate;
 		requestStop: ExternalWakeRunOptions["requestStop"];
@@ -103,6 +109,8 @@ export function createTaskExternalTurn(options: {
 	 * operator, as its caller fs). Read only when a wake is built; null reads shared files only.
 	 */
 	fileReadScope?: () => ReadScope;
+	/** #1085 R-ET174: the run's lease; the mark is written under it before each send. */
+	leaseId?: string;
 }): TaskExternalTurn {
 	const { deps, db, siteId } = options;
 	const ownerId = taskExternalTurnOwner(options.task, options.triggerMessageId);
@@ -122,6 +130,16 @@ export function createTaskExternalTurn(options: {
 		requestStop: run.requestStop,
 		probe: run.probe,
 		routeWatch: run.routeWatch,
+		...(options.leaseId && {
+			taskMark: {
+				taskId: options.task.id,
+				leaseId: options.leaseId,
+				confirm: (mark: TaskMark, signal?: AbortSignal) =>
+					deps.confirmTaskMark
+						? deps.confirmTaskMark(mark, signal)
+						: createTaskMarkConfirm({ db, siteId, hubSiteId: null })(mark),
+			},
+		}),
 	};
 	let external = false;
 	/** The resume's read found nothing, so a native finish needs no second read. */
@@ -145,14 +163,17 @@ export function createTaskExternalTurn(options: {
 			options.beforeAssemble?.();
 			const outcome = await runExternalTurn({
 				...signals,
-				assemble: () =>
-					input.assemble({
+				assemble: () => ({
+					...input.assemble({
 						triggers: [{ message_id: options.triggerMessageId }],
 						triggerCount: 1,
 						ownerUserId: options.ownerUserId,
 						fileReadScope: wakeReadScope(options.fileReadScope),
 						thinkingLevel: "high",
 					}),
+					// R-ET176: a task run's wake carries the task's ID.
+					taskId: options.task.id,
+				}),
 				redirected: input.redirected,
 				...(input.redirectedFrom !== undefined && { redirectedFrom: input.redirectedFrom }),
 			});

@@ -106,6 +106,7 @@ export function createWebhookBinding(
 			system_prompt_addition: prompt,
 			modified_at: now,
 			deleted: 0,
+			external_wake: null,
 		},
 		siteId,
 	);

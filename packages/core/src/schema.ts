@@ -940,7 +940,8 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 			run_epoch       INTEGER,
 			run_gen         INTEGER,
 			run_gen_key     TEXT,
-			run_modified_at TEXT
+			run_modified_at TEXT,
+			external_wake   TEXT
 		) STRICT
 	`);
 
@@ -2090,6 +2091,9 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 	ensureColumn(db, "tasks", "run_gen", "INTEGER");
 	ensureColumn(db, "tasks", "run_gen_key", "TEXT");
 	ensureColumn(db, "tasks", "run_modified_at", "TEXT");
+	// #1085 R-ET174, §4.2: the wake of the run's current send and its route host, as JSON
+	// `{wakeId, routeSiteId}`. NULL when no task wake is out. No default and no backfill.
+	ensureColumn(db, "tasks", "external_wake", "TEXT");
 
 	// deleted column on cluster_config — brings it under the soft-delete invariant
 	// (invariant #2). Existing rows default to live (0). Writers soft-delete via

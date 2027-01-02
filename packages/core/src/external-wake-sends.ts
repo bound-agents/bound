@@ -647,7 +647,9 @@ export function classifyExternalWake(db: Database, wakeId: string): ExternalWake
  * With `reason: "erased"` the entry settles `erased` from any unsettled state,
  * including after an acknowledgement, and never permits a redirect; with
  * `reason: "stale"` it settles `stale` (assemble again, never redirect the same
- * content). Any other refusal settles `refused` (known not accepted). An entry
+ * content). Any other refusal settles `refused` (known not accepted); with
+ * `reason: "task_wake_live"` (#1085 R-ET177, R-ET193) the entry keeps that reason in
+ * `answer_status`, so the waiter gives the task run up instead of redirecting it. An entry
  * already settled keeps its state (an `erased` one is never turned into a
  * redirectable `refused`). Returns the entry's outcome, or null when it has none.
  * Writes no alert: an erasure that must tell the thread goes through
@@ -662,10 +664,12 @@ export function recordExternalWakeRefusal(
 	if (error.code !== "external_wake_refused") return classifyExternalWake(db, wakeId);
 	const next =
 		error.reason === "erased" ? "erased" : error.reason === "stale" ? "stale" : "refused";
+	const status = next === "refused" && error.reason === "task_wake_live" ? error.reason : null;
 	db.run(
-		`UPDATE external_wake_sends SET state = ?, transfer_token = NULL, modified_at = ?
+		`UPDATE external_wake_sends SET state = ?, transfer_token = NULL, modified_at = ?,
+		 answer_status = COALESCE(?, answer_status)
 		 WHERE wake_id = ? AND state IN (${UNSETTLED_SEND_STATES})`,
-		[next, now, wakeId],
+		[next, now, status, wakeId],
 	);
 	return classifyExternalWake(db, wakeId);
 }

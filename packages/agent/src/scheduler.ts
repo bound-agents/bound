@@ -3205,6 +3205,7 @@ export class Scheduler {
 								taskId: task.id,
 								operatorUserId: this.operatorUserId,
 							}),
+						leaseId,
 						// An external event turn carries its intake: folded (and its claims
 						// acknowledged) before the wake is assembled, so nothing replays it.
 						...(wakeup && {

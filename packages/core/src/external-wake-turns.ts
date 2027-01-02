@@ -65,6 +65,17 @@ export function applyExternalWakeTurnsSchema(db: Database): void {
 	db.run(
 		"CREATE INDEX IF NOT EXISTS idx_external_wake_turns_holding ON external_wake_turns(thread_id) WHERE state IN ('claimed', 'open')",
 	);
+	// #1085 R-ET176, R-ET177: the task a task wake runs, so a second wake of it is refused.
+	// Raw read justification: schema introspection for the column migration.
+	const columns = db.query("PRAGMA table_info(external_wake_turns)").all() as Array<{
+		name: string;
+	}>;
+	if (!columns.some((c) => c.name === "task_id")) {
+		db.run("ALTER TABLE external_wake_turns ADD COLUMN task_id TEXT");
+	}
+	db.run(
+		"CREATE INDEX IF NOT EXISTS idx_external_wake_turns_task ON external_wake_turns(task_id) WHERE task_id IS NOT NULL AND state IN ('claimed', 'open')",
+	);
 }
 
 /**
@@ -83,12 +94,18 @@ export function applyExternalWakeTurnsRetention(db: Database): void {
 	`);
 }
 
-function externalThreadId(payload: string): string | null {
+function externalWakeLink(payload: string): { threadId: string; taskId: string | null } | null {
 	try {
 		const raw = JSON.parse(payload) as unknown;
 		if (!isExternalNotifyWakeup(raw)) return null;
-		const threadId = (raw as { thread_id?: unknown }).thread_id;
-		return typeof threadId === "string" && threadId.length > 0 ? threadId : "";
+		const { thread_id: threadId, task_id: taskId } = raw as {
+			thread_id?: unknown;
+			task_id?: unknown;
+		};
+		return {
+			threadId: typeof threadId === "string" && threadId.length > 0 ? threadId : "",
+			taskId: typeof taskId === "string" && taskId.length > 0 ? taskId : null,
+		};
 	} catch {
 		return null;
 	}
@@ -105,14 +122,30 @@ export function recordExternalWakeClaim(
 	now: string,
 ): void {
 	if (row.kind !== "notify_wakeup") return;
-	const threadId = externalThreadId(row.payload);
-	if (threadId === null) return;
+	const link = externalWakeLink(row.payload);
+	if (link === null) return;
 	db.run(
-		`INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, claimed_at)
-		 VALUES (?, ?, ?, 'claimed', ?)
+		`INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, claimed_at, task_id)
+		 VALUES (?, ?, ?, 'claimed', ?, ?)
 		 ON CONFLICT(wake_id) DO NOTHING`,
-		[row.id, threadId, row.source_site ?? null, now],
+		[row.id, link.threadId, row.source_site ?? null, now, link.taskId],
 	);
+}
+
+/**
+ * #1085 R-ET177, R-ET193: another wake of `taskId` (a wake ID other than `wakeId`, from
+ * any host) that is claimed or has an open turn here, or null. The route host refuses
+ * a task wake while one is found.
+ */
+export function findOtherLiveTaskWake(db: Database, taskId: string, wakeId: string): string | null {
+	const other = db
+		.query<{ wake_id: string }, [string, string]>(
+			`SELECT wake_id FROM external_wake_turns
+			 WHERE task_id = ? AND wake_id <> ? AND state IN ('claimed', 'open')
+			 ORDER BY claimed_at, wake_id LIMIT 1`,
+		)
+		.get(taskId, wakeId);
+	return other?.wake_id ?? null;
 }
 
 export function readExternalWakeTurn(db: Database, wakeId: string): ExternalWakeTurnRow | null {
@@ -360,6 +393,12 @@ export const EXTERNAL_WAKE_ERASED_REASON = "erased";
  * assemble again and never send the same content to another host).
  */
 export const EXTERNAL_WAKE_STALE_REASON = "stale";
+/**
+ * #1085 R-ET177, R-ET193: `reason` for a task wake refused because another wake of the same
+ * task is claimed or has an open turn on the route host. Another run holds the task, so the
+ * starting host gives its run up and never redirects it (a native route would run it twice).
+ */
+export const EXTERNAL_WAKE_TASK_LIVE_REASON = "task_wake_live";
 
 /**
  * Step 4 (D7), route host: an inbox wake that an erasure is about to delete is
@@ -388,9 +427,17 @@ export function refuseErasedExternalWake(
 		if (!settleExternalWakeTurn(db, row.id, "refused", outcome, now)) return false;
 	} else {
 		db.run(
-			`INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, outcome, claimed_at, settled_at)
-			 VALUES (?, ?, ?, 'refused', ?, ?, ?)`,
-			[row.id, externalThreadId(row.payload) ?? "", row.source_site, outcome, now, now],
+			`INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, outcome, claimed_at, settled_at, task_id)
+			 VALUES (?, ?, ?, 'refused', ?, ?, ?, ?)`,
+			[
+				row.id,
+				externalWakeLink(row.payload)?.threadId ?? "",
+				row.source_site,
+				outcome,
+				now,
+				now,
+				externalWakeLink(row.payload)?.taskId ?? null,
+			],
 		);
 	}
 	const reply = writeExternalWakeAnswer(db, row.id, row.source_site, siteId, "error", body, now);

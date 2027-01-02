@@ -106,7 +106,14 @@ const wakes = (db: Database) =>
 		.all();
 
 type Answer =
-	"result" | "result_unsynced" | "refused" | "stale" | "erased" | "failed" | "uncertain";
+	| "result"
+	| "result_unsynced"
+	| "refused"
+	| "stale"
+	| "erased"
+	| "failed"
+	| "uncertain"
+	| "task_wake_live";
 const ANSWERS: Answer[] = [
 	"result",
 	"result_unsynced",
@@ -247,6 +254,22 @@ describe("runExternalTurn (piece 13 step 9 S2)", () => {
 			});
 			expect(second).toMatchObject({ kind: "failed", reason: "refused" });
 			expect(wakes(db)).toHaveLength(2);
+		} finally {
+			s.stop();
+		}
+	});
+
+	// M2 (#1085 R-ET177, R-ET193): another run holds the task, so the refusal never redirects.
+	it("gives a task run up without a redirect when another wake of the task is live", async () => {
+		const db = seed();
+		const s = script(db, ["task_wake_live"]);
+		try {
+			const r = await runExternalTurn(base(db, assembler(db).assemble));
+			expect(r.kind).not.toBe("redirect");
+			expect(r).toMatchObject({ kind: "released", take: null, markUnconfirmed: true });
+			expect(wakes(db)).toHaveLength(1);
+			// Its outcome is taken: a resume of the occurrence never waits on it again.
+			expect(findRunExternalWake(db, "task", "task-owner")).toBeNull();
 		} finally {
 			s.stop();
 		}

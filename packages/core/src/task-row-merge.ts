@@ -70,6 +70,8 @@ export const TASK_RUN_COLUMNS = [
 	"result",
 	"error",
 	"deleted",
+	// #1085 R-ET174, R-ET188: the mark of the run's external wake moves with the lease.
+	"external_wake",
 ] as const;
 
 export const TASK_SETTINGS_KEY_COLUMNS = ["settings_modified_at"] as const;

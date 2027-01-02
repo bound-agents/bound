@@ -796,6 +796,8 @@ type IncomingRowPull = {
 	 * sends it once the socket drains, within the no-progress deadline.
 	 */
 	unsentFrame?: Uint8Array;
+	/** Sees each page's requested rows as the hub sent them, before they are applied. */
+	onRows?: (table: string, rows: Array<Record<string, unknown>>) => void;
 };
 
 /** A consistency stream parked on a refused send, waiting for the socket to drain. */
@@ -6174,6 +6176,8 @@ export class WsTransport {
 		tables: Array<{ table: string; pks: string[] }>,
 		onFrame?: () => void,
 		noOp?: { peer: string; candidates: ReadonlyMap<string, NoOpCandidate> },
+		/** Sees each page's requested rows as the hub sent them, before they are applied. */
+		onRows?: (table: string, rows: Array<Record<string, unknown>>) => void,
 	): Promise<RowPullResult> {
 		const hubPeer = this.peerConnections.values().next().value as PeerConnection | undefined;
 		if (!hubPeer) return Promise.reject(new Error("Not connected to hub"));
@@ -6188,7 +6192,7 @@ export class WsTransport {
 				keys: rowPullKeyCount(tables),
 			});
 		}
-		return this.runRowPull(hubPeer, parts, budget, onFrame, noOp);
+		return this.runRowPull(hubPeer, parts, budget, onFrame, noOp, onRows);
 	}
 
 	/**
@@ -6268,6 +6272,7 @@ export class WsTransport {
 		budget: number,
 		onFrame?: () => void,
 		noOp?: { peer: string; candidates: ReadonlyMap<string, NoOpCandidate> },
+		onRows?: (table: string, rows: Array<Record<string, unknown>>) => void,
 	): Promise<RowPullResult> {
 		const split: RowPullSplit = { queue: [...parts] };
 		return new Promise((resolve, reject) => {
@@ -6298,7 +6303,7 @@ export class WsTransport {
 				if (!request) return;
 				started++;
 				const next = split.queue.length > 0 ? send : undefined;
-				this.startRowPullRequest(hubPeer, request, onFrame, noOp, split, next).then(
+				this.startRowPullRequest(hubPeer, request, onFrame, noOp, split, next, onRows).then(
 					(result) => {
 						total.applied += result.applied;
 						total.skipped += result.skipped;
@@ -6332,6 +6337,7 @@ export class WsTransport {
 		noOp?: { peer: string; candidates: ReadonlyMap<string, NoOpCandidate> },
 		split?: RowPullSplit,
 		onFinished?: () => void,
+		onRows?: (table: string, rows: Array<Record<string, unknown>>) => void,
 	): Promise<RowPullResult> {
 		const { requestId, frame, tables } = request;
 		const tableStates = new Map<string, IncomingRowPullTable>();
@@ -6378,6 +6384,7 @@ export class WsTransport {
 				applyReport: false,
 				recording: Promise.resolve(),
 				...(onFinished && { onFinished }),
+				...(onRows && { onRows }),
 				...(split && { split }),
 			});
 			if (!this.sendTracked(hubPeer, frame, "consistency")) {
@@ -6502,6 +6509,7 @@ export class WsTransport {
 			if (requestedRows.length > 0) {
 				clearTimeout(req.timer);
 				req.timer = req.rearm();
+				req.onRows?.(table, requestedRows);
 			}
 			if (ROW_PULL_UNIQUE_NAME_TABLES.has(table)) {
 				const tombstones = requestedRows.filter((row) => row.deleted === 1);

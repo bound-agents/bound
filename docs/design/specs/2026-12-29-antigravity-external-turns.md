@@ -607,7 +607,7 @@ The list of R-ET106 is a file beside the session on the host that holds it. It i
 
 Leadership uses the existing election record with the key `platform_leader:antigravity`. The login is one row in the credential store. Each advertised route gains `turn_mode`; a route without it is `native`.
 
-The synchronized `tasks` table gains one column. `external_wake` is nullable and holds the wake ID and the route host of R-ET174. It is rewritten in the transaction that queues each send, and cleared when the run ends or under R-ET182 and R-ET197.
+The synchronized `tasks` table gains one column. `external_wake` is nullable and holds the wake ID and the route host of R-ET174. It is written before each send, which waits until the hub's stored copy carries it (R-ET175), and cleared when the run ends or under R-ET182 and R-ET197.
 
 The order in which a host keeps one of two copies of a task record is not fixed by this design. It shall meet R-ET188, R-ET204, R-ET205, and R-ET206 (#1112).
 

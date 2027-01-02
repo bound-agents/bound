@@ -552,6 +552,8 @@ export const externalNotifyWakeupPayloadSchema = z
 			varying: z.union([z.string(), z.array(z.unknown())]),
 		}),
 		idempotency_key: z.string().min(1).optional(),
+		/** #1085 R-ET176: the task a task run's wake runs; other wakes carry none. */
+		task_id: z.string().min(1).optional(),
 		/** Only an erased stub kept for its fence carries this; a wake never does. */
 		erased: z.never().optional(),
 	})
@@ -769,7 +771,9 @@ export const errorPayloadSchema = z.object({
 	// `stale` when its context no longer matches the route host's rows (assemble again,
 	// never resend as is). Both forbid sending the same content to another host.
 	// Older hosts strip the key and read a plain refusal; an unknown value decodes as absent.
-	reason: z.enum(["erased", "stale"]).optional().catch(undefined),
+	// `task_wake_live` (#1085 R-ET177, R-ET193): another wake of the task is live on the route
+	// host; the starting host gives its run up and never redirects it.
+	reason: z.enum(["erased", "stale", "task_wake_live"]).optional().catch(undefined),
 	// True when the hub or originator can attest that the target tool DEFINITELY
 	// did not execute (e.g. hub fast-fail because target spoke was offline). The
 	// agent loop uses this to retry safely regardless of tool idempotency.

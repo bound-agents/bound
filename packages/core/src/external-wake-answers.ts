@@ -62,6 +62,8 @@ export type ExternalWakeWaitOutcome =
 			message: ExternalWakeFinalMessage;
 	  }
 	| { outcome: "failed" | "refused" | "stale" | "erased" | "not_accepted" | "stopped" }
+	/** #1085 R-ET177, R-ET193: refused because another wake of the task is live there. */
+	| { outcome: "task_wake_live" }
 	| { outcome: "interrupted" }
 	| { outcome: "aborted" };
 
@@ -402,6 +404,9 @@ export async function awaitExternalWakeOutcome(
 				if (entry.answer_status !== "ok") return { outcome: "interrupted" };
 				return awaitFinalMessage(db, entry, messageWaitMs, pollMs, options.signal);
 			case "refused":
+				return entry.answer_status === "task_wake_live"
+					? { outcome: "task_wake_live" }
+					: { outcome: "refused" };
 			case "stale":
 			case "erased":
 			case "stopped":

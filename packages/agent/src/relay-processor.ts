@@ -18,6 +18,7 @@ import {
 	EXTERNAL_WAKE_ANSWER_TTL_MS,
 	EXTERNAL_WAKE_ERASED_REASON,
 	EXTERNAL_WAKE_STALE_REASON,
+	EXTERNAL_WAKE_TASK_LIVE_REASON,
 	type ExecutorRunPolicy,
 	type ExecutorRunResult,
 	ExternalWakeMessageSweep,
@@ -35,6 +36,7 @@ import {
 	findHostNameAndVersionById,
 	findLiveThreadById,
 	findMessageById,
+	findOtherLiveTaskWake,
 	findThreadIdById,
 	getClientToolCallStatus,
 	getDurableWork,
@@ -2403,8 +2405,19 @@ export class RelayProcessor {
 			// Step 4 (D7): a wake whose erasure arrived before it is refused as erased.
 			const erased = externalWakeSourcesErased(this.db, entry.payload);
 			// Step 5: agent, thread and history checks, before the unsupported refusal.
-			const check =
-				!erased && classified.form === "external"
+			// #1085 R-ET177, R-ET193: another wake of the same task, from any host, is claimed or
+			// has an open turn here. Refused as `task_wake_live`: the starting host gives its run
+			// up and never redirects it.
+			const otherTaskWake =
+				!erased && classified.form === "external" && classified.value.task_id
+					? findOtherLiveTaskWake(this.db, classified.value.task_id, entry.id)
+					: null;
+			const check = otherTaskWake
+				? {
+						error: "external wake refused: another wake of this task is live here",
+						reason: EXTERNAL_WAKE_TASK_LIVE_REASON,
+					}
+				: !erased && classified.form === "external"
 					? checkExternalWake(this.db, classified.value, this.logger)
 					: null;
 			const error = erased

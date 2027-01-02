@@ -49,6 +49,8 @@ export interface ExternalWakeBuildInput {
 	nowMs: number;
 	/** Defaults to `getConfirmedSyncWatermark(db, routeHostSiteId)`. */
 	confirmedWatermark?: string;
+	/** #1085 R-ET176: the task of a task run's wake. */
+	taskId?: string;
 }
 
 export type ExternalWakeBuildResult =
@@ -153,6 +155,7 @@ export function buildExternalWake(
 			agent: input.agent,
 			tools: input.tools,
 			file_read_scope: input.fileReadScope,
+			...(input.taskId && { task_id: input.taskId }),
 			context: {
 				identity: parts.identity,
 				stable: parts.stable,

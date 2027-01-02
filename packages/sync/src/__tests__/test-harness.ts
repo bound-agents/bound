@@ -109,7 +109,8 @@ export function createSyncTestSchema(
 			run_epoch INTEGER,
 			run_gen INTEGER,
 			run_gen_key TEXT,
-			run_modified_at TEXT
+			run_modified_at TEXT,
+			external_wake TEXT
 		) STRICT
 	`);
 
@@ -231,7 +232,8 @@ const FULL_SCHEMA = `
 		run_epoch INTEGER,
 		run_gen INTEGER,
 		run_gen_key TEXT,
-		run_modified_at TEXT
+		run_modified_at TEXT,
+		external_wake TEXT
 	);
 
 	CREATE TABLE files (

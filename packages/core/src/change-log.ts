@@ -559,6 +559,20 @@ export function insertRow<T extends SyncedTableName>(
 	emitWrittenChangeLogEvent(db, table, siteId, hlc);
 }
 
+/**
+ * #1085 R-ET174, §4.2: a task write that moves the run out of `running`, or soft-deletes
+ * the task, ends the run, so it clears the mark of the run's external wake unless it names
+ * a new one. A refresh that keeps `running`, or one that names no status, keeps the mark.
+ */
+function withTaskMarkCleared<T extends Record<string, unknown>>(table: string, updates: T): T {
+	if (table !== "tasks") return updates;
+	if (Object.hasOwn(updates, "external_wake")) return updates;
+	const deleted = updates.deleted === 1 || updates.deleted === true;
+	const status = updates.status;
+	if (!deleted && (typeof status !== "string" || status === "running")) return updates;
+	return { ...updates, external_wake: null };
+}
+
 /** `now`, or one millisecond past `stored` when that is later, so last-writer-wins peers accept the write. */
 function timestampAfter(stored: unknown): string {
 	const now = Date.now();
@@ -589,7 +603,7 @@ export function updateRow<T extends SyncedTableName>(
 			now = timestampAfter(stored?.modified_at);
 		}
 		const updatesWithModified = {
-			...keepStoredRedaction(db, table, id, updates),
+			...keepStoredRedaction(db, table, id, withTaskMarkCleared(table, updates)),
 			modified_at: now,
 		};
 
@@ -669,7 +683,7 @@ export function updateRowIf<T extends SyncedTableName>(
 			}
 		}
 		const updatesWithModified = {
-			...keepStoredRedaction(db, table, id, updates),
+			...keepStoredRedaction(db, table, id, withTaskMarkCleared(table, updates)),
 			modified_at: now,
 		};
 

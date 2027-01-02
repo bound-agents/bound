@@ -179,6 +179,7 @@ export const BOUND_TABLE_COLUMNS = {
 	external_wake_turns: {
 		wake_id: "text",
 		thread_id: "text",
+		task_id: "text?",
 		source_site: "text?",
 		state: "text",
 		turn_id: "text?",
@@ -516,6 +517,7 @@ export const BOUND_TABLE_COLUMNS = {
 		run_gen: "integer?",
 		run_gen_key: "text?",
 		run_modified_at: "text?",
+		external_wake: "text?",
 	},
 	threads: {
 		id: "text",

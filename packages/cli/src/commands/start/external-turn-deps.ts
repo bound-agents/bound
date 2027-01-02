@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { createTaskMarkConfirm, type TaskMark, type TaskRowPullResult } from "@bound/agent";
 import {
 	createExternalWakeStopRequest,
 	createExternalWakeUnstartedProbe,
@@ -45,6 +46,10 @@ export interface ExternalTurnDeps {
 	readonly unstartedProbe: ExternalWakeUnstartedProbe | null;
 	admits(): boolean;
 	pathSupported(routeSiteId: string): boolean;
+	/** #1085 R-ET175, R-ET201, R-ET207: the hub's stored copy names the task's mark. */
+	confirmTaskMark(mark: TaskMark, signal?: AbortSignal): Promise<boolean>;
+	/** Once the sync transport exists on a spoke: how the hub's copy of a task row is pulled. */
+	attachTaskRowPull(pull: (taskId: string) => Promise<TaskRowPullResult>): void;
 	/** Once per process; a second call throws. Returns the sweep's probe. */
 	attachForwarder(forward: ExternalTurnForward): ExternalWakeUnstartedProbe;
 	forRun(signals: { stopSignal?: AbortSignal; releaseSignal?: AbortSignal }): ExternalTurnRunDeps;
@@ -65,6 +70,13 @@ export function createExternalTurnDeps(options: {
 	hubSiteId: string | undefined;
 	/** Tests only: overrides the shipped minimum. */
 	minVersion?: string | null;
+	/**
+	 * #1085 R-ET175: pulls the hub's stored copy of one task row and applies it here. Absent
+	 * on a spoke, no task mark is ever confirmed there and no task wake is sent (R-ET207).
+	 */
+	pullTaskRow?: (taskId: string) => Promise<TaskRowPullResult>;
+	/** Tests only: how long a task mark waits for the hub. */
+	taskMarkTimeoutMs?: number;
 }): ExternalTurnDeps {
 	const { db, siteId } = options;
 	const minimum = options.minVersion === undefined ? EXTERNAL_WAKE_MIN_VERSION : options.minVersion;
@@ -72,6 +84,17 @@ export function createExternalTurnDeps(options: {
 		options.hubSiteId === undefined || options.hubSiteId === siteId ? null : options.hubSiteId;
 	const gate: ExternalWakeGate =
 		options.minVersion === undefined ? { hubSiteId } : { hubSiteId, minVersion: minimum };
+	let pullTaskRow = options.pullTaskRow ?? null;
+	const confirmTaskMark = createTaskMarkConfirm({
+		db,
+		siteId,
+		hubSiteId,
+		pullTaskRow: async (taskId) => {
+			if (!pullTaskRow) throw new Error("no task row pull attached");
+			return pullTaskRow(taskId);
+		},
+		...(options.taskMarkTimeoutMs !== undefined && { timeoutMs: options.taskMarkTimeoutMs }),
+	});
 	const shutdown = new AbortController();
 	const draining = new AbortController();
 	let sweepProbe: ExternalWakeUnstartedProbe | null = null;
@@ -86,6 +109,10 @@ export function createExternalTurnDeps(options: {
 
 	return {
 		gate,
+		confirmTaskMark,
+		attachTaskRowPull(pull) {
+			pullTaskRow = pull;
+		},
 		get unstartedProbe() {
 			return sweepProbe;
 		},

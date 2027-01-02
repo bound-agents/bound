@@ -104,6 +104,7 @@ function task(overrides: Row = {}): Row {
 		run_gen: 1,
 		run_gen_key: "gen-a",
 		run_modified_at: T0,
+		external_wake: null,
 		...overrides,
 	};
 }

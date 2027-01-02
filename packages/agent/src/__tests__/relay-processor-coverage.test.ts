@@ -821,6 +821,25 @@ describe("RelayProcessor - handleNotifyWakeup", () => {
 		expectRefused(id, emitted, /unsupported/);
 	});
 
+	// #1085 R-ET177, R-ET193: another wake of the same task is live here.
+	it("refuses a task wake while another wake of the task is claimed or open here", async () => {
+		db.run(
+			"INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, turn_id, claimed_at, task_id) VALUES ('w-other', 'thread-x', 'elsewhere', 'open', 't-o', 'x', 'task-1')",
+		);
+		const { id, emitted } = await runWake({ ...externalWake(), task_id: "task-1" });
+		expectRefused(id, emitted, /another wake of this task/);
+		const body = JSON.parse(readResponse(db, id, "error")?.payload ?? "{}");
+		expect(body.reason).toBe("task_wake_live");
+	});
+
+	it("does not refuse a task wake for another wake of a different task", async () => {
+		db.run(
+			"INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, turn_id, claimed_at, task_id) VALUES ('w-other', 'thread-x', 'elsewhere', 'open', 't-o', 'x', 'task-2')",
+		);
+		const { id, emitted } = await runWake({ ...externalWake(), task_id: "task-1" });
+		expectRefused(id, emitted, /unsupported/);
+	});
+
 	// Piece 13 step 3: the refusal is recorded on the wake's link and sent again,
 	// unchanged, when the same wake arrives after its inbox row was pruned.
 	it("answers a repeated external wake with the recorded refusal", async () => {

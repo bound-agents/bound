@@ -181,6 +181,8 @@ export interface Task extends SoftDeletable {
 	run_gen?: number | null;
 	run_gen_key?: string | null;
 	run_modified_at?: string | null;
+	/** #1085 R-ET174: JSON `{wakeId, routeSiteId}` of the run's current external wake; NULL when none. */
+	external_wake?: string | null;
 	system_prompt_addition: string | null;
 	heartbeat_at: string | null;
 	result: string | null;

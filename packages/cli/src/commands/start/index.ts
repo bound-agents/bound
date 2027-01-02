@@ -1096,6 +1096,24 @@ async function bootNode(
 	if (wsTransport && serverResult.wsTransportHolder) {
 		wireWsTransportHolder(serverResult.wsTransportHolder, wsTransport);
 	}
+	// #1085 R-ET175: a spoke confirms a task's mark against the hub's stored copy, as the hub
+	// sent it (before the merge here).
+	if (wsTransport && "externalTurnDeps" in serverResult) {
+		const transport = wsTransport;
+		serverResult.externalTurnDeps?.attachTaskRowPull(async (taskId: string) => {
+			let hubRow: Record<string, unknown> | null = null;
+			const result = await transport.requestRowPull(
+				[{ table: "tasks", pks: [taskId] }],
+				undefined,
+				undefined,
+				(table, rows) => {
+					if (table !== "tasks") return;
+					for (const row of rows) if (row.id === taskId) hubRow = { ...row };
+				},
+			);
+			return { failed: result.failed, hubRow };
+		});
+	}
 	summaryRelayUp = true;
 
 	// Phase 9: Host heartbeat, cron seeding, scheduler

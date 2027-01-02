@@ -9,7 +9,9 @@ import {
 	type ExternalWakeRunOptions,
 	type ExternalWakeUnstartedProbe,
 	findRunExternalWake,
+	markExternalWakeOutcomeTaken,
 	readExternalWakeSend,
+	updateRowIf,
 } from "@bound/core";
 import { buildAndQueueExternalWake, type ExternalWakeBuildInput } from "./external-wake-builder";
 import type { ModelResolution } from "./model-resolution";
@@ -82,7 +84,14 @@ export type ExternalTurnRunResult = (
 	 */
 	| { kind: "timed_out" | "stopped"; wakeId: string | null }
 	/** `releaseSignal` fired: the turn is still running, the record untouched. */
-	| { kind: "released"; wakeId: string | null }
+	/**
+	 * `releaseSignal` fired: the turn is still running, the record untouched. Also a task
+	 * run that gave up before a send because its mark was not confirmed (R-ET207,
+	 * `markUnconfirmed`), or whose wake the route host refused because another wake of the
+	 * task is live there (R-ET177, R-ET193; that wake's outcome is taken here, so no resume
+	 * waits on it): another host holds the run, so this one writes nothing.
+	 */
+	| { kind: "released"; wakeId: string | null; markUnconfirmed?: true }
 ) & { take: string | null };
 
 export interface ExternalTurnRunInput {
@@ -127,6 +136,52 @@ export interface ExternalTurnRunInput {
 	messageWaitMs?: number;
 	/** Defaults to the message sweep's rule at its shipped threshold. */
 	routeWatch?: ExternalWakeRouteWatch;
+	/**
+	 * #1085 R-ET174, R-ET175, R-ET207: a task run's mark. Before each send the runner writes
+	 * `external_wake` onto the task row under `leaseId`, then waits on `confirm` (the hub's
+	 * stored copy names the wake and the lease). A lost lease or an unconfirmed mark sends
+	 * nothing and gives the run up.
+	 */
+	taskMark?: TaskMarkInput;
+}
+
+export interface TaskMarkInput {
+	taskId: string;
+	leaseId: string;
+	/** `signal` is the run's release: a wait for the hub ends as soon as it fires. */
+	confirm: (
+		mark: { taskId: string; wakeId: string; leaseId: string },
+		signal?: AbortSignal,
+	) => Promise<boolean>;
+}
+
+/** The JSON a task's `external_wake` holds (R-ET174, §4.2). */
+function taskMarkValue(wakeId: string, routeSiteId: string): string {
+	return JSON.stringify({ wakeId, routeSiteId });
+}
+
+/**
+ * Writes the mark under the run's lease (R-ET174) and waits for its confirmation
+ * (R-ET175). False: no send may follow (R-ET207).
+ */
+async function markTaskSend(
+	db: Database,
+	siteId: string,
+	mark: TaskMarkInput,
+	wakeId: string,
+	routeSiteId: string,
+	releaseSignal: AbortSignal | undefined,
+): Promise<boolean> {
+	const written = updateRowIf(
+		db,
+		"tasks",
+		mark.taskId,
+		{ status: "running", lease_id: mark.leaseId, deleted: 0 },
+		{ external_wake: taskMarkValue(wakeId, routeSiteId) },
+		siteId,
+	);
+	if (!written) return false;
+	return mark.confirm({ taskId: mark.taskId, wakeId, leaseId: mark.leaseId }, releaseSignal);
 }
 /**
  * Piece 13 step 9 (S2, S5a), starting host: build and queue one external wake, wait
@@ -230,6 +285,31 @@ export async function runExternalTurn(input: ExternalTurnRunInput): Promise<Exte
 			if (after)
 				return { kind: after, wakeId: lastSent, take: after === "released" ? null : lastSent };
 			const wakeId = randomUUID();
+			if (runKind === "task" && input.taskMark) {
+				const held = await markTaskSend(
+					db,
+					siteId,
+					input.taskMark,
+					wakeId,
+					build.routeHostSiteId,
+					input.releaseSignal,
+				);
+				if (!held) {
+					logger.warn("external task wake not sent: mark not confirmed (R-ET207)", {
+						taskId: input.taskMark.taskId,
+						wakeId,
+					});
+					return { kind: "released", wakeId: lastSent, take: null, markUnconfirmed: true };
+				}
+				// The confirmation takes time: a signal may have fired meanwhile.
+				const confirmed = signalled();
+				if (confirmed)
+					return {
+						kind: confirmed,
+						wakeId: lastSent,
+						take: confirmed === "released" ? null : lastSent,
+					};
+			}
 			const queued = buildAndQueueExternalWake(
 				db,
 				build,
@@ -280,6 +360,16 @@ export async function runExternalTurn(input: ExternalTurnRunInput): Promise<Exte
 				};
 			case "refused":
 				return notAccepted(wakeId, routeId, "refused", wakeId);
+			case "task_wake_live":
+				// R-ET177, R-ET193: another wake of this task is live on the route host, so
+				// another run holds the task. Never redirected (a native route would run it a
+				// second time); the run is given up, and this wake's outcome is taken so no
+				// resume of the occurrence waits on it again.
+				markExternalWakeOutcomeTaken(db, wakeId);
+				logger.warn("external task wake refused: another wake of the task is live (R-ET177)", {
+					wakeId,
+				});
+				return { kind: "released", wakeId, take: null, markUnconfirmed: true };
 			case "not_accepted":
 				return notAccepted(wakeId, routeId, "dead_lettered", wakeId);
 			case "stale":

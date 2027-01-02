@@ -417,6 +417,7 @@ describe("createWebhookBinding", () => {
 			run_gen: 0,
 			run_gen_key: expect.any(String),
 			run_modified_at: thread.created_at,
+			external_wake: null,
 		});
 		expect(webhook).toEqual({
 			id: binding.webhookId,

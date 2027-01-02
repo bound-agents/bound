@@ -203,6 +203,12 @@ export { seedBundledSkills } from "./seed-skills";
 export { extractSummaryAndMemories } from "./summary-extraction";
 export { createSummaryFailoverBackend } from "./summary-failover";
 export { type CancelOutcome, cancelRefusal, cancelTask } from "./task-cancel";
+export {
+	createTaskMarkConfirm,
+	type TaskMark,
+	type TaskRowPullResult,
+	taskCopyCarriesMark,
+} from "./task-mark-confirm";
 export { callerActingIdentities, hostOperatorUserId, resolveReadScope } from "./task-ownership";
 export { recoverInterruptedTasks } from "./task-recovery";
 export { seedConsolidation, seedHeartbeat } from "./task-resolution";
