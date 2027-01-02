@@ -7,7 +7,7 @@
 		modified_at?: string | null;
 	}
 
-	type Health = "healthy" | "degraded" | "unreachable" | "unknown";
+	type Health = "healthy" | "degraded" | "paused" | "unreachable" | "unknown";
 
 	interface Props {
 		hosts: Host[];
@@ -44,6 +44,7 @@
 			case "healthy":
 				return "var(--ok)";
 			case "degraded":
+			case "paused":
 				return "var(--warn)";
 			case "unreachable":
 				return "var(--err)";
@@ -70,6 +71,10 @@
 			<span class="leg-item">
 				<span class="leg-sq" style="background: var(--warn)"></span>
 				Degraded
+			</span>
+			<span class="leg-item">
+				<span class="leg-sq leg-paused"></span>
+				Replication paused
 			</span>
 			<span class="leg-item">
 				<span class="leg-sq" style="background: var(--err)"></span>
@@ -127,7 +132,7 @@
 					stroke={col}
 					stroke-width="3"
 					stroke-linecap="round"
-					stroke-dasharray={health === "unreachable" ? "6 6" : "0"}
+					stroke-dasharray={health === "unreachable" ? "6 6" : health === "paused" ? "2 5" : "0"}
 				/>
 				{#if health === "healthy" && isOnline(host)}
 					<circle r="3" fill={col}>
@@ -239,6 +244,11 @@
 	.leg-sq {
 		width: 9px;
 		height: 9px;
+	}
+
+	.leg-paused {
+		background: repeating-linear-gradient(90deg, var(--warn) 0 2px, transparent 2px 4px);
+		border: 1px solid var(--warn);
 	}
 
 	.topology-svg {

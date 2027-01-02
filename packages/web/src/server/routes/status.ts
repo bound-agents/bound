@@ -12,13 +12,18 @@ import {
 	listHostsOrderedByName,
 	listLiveClientSessionConnections,
 	listRemoteHostModelLiveness,
+	listSyncRecoveryConflictLines,
+	listSyncRecoveryObligations,
+	listSyncRecoveryVerificationFailures,
 	listSyncState,
 	parseSyncCryptoStatus,
+	syncRecoveryConflictHeading,
 } from "@bound/core";
 import {
 	createLogger,
 	type HostModelEntry,
 	hostModelsSchema,
+	parseHlc,
 	parseJsonSafe,
 	type TypedEventEmitter,
 } from "@bound/shared";
@@ -71,6 +76,52 @@ interface ClusterModelInfo {
 export interface ModelsConfig {
 	models: ModelInfo[];
 	default: string;
+}
+
+/**
+ * Host-local sync recovery state for one peer (#1125), the same sources
+ * `boundctl sync-status` reports. `replay_paused` means outbound replay to the
+ * peer is held until recovery completes.
+ */
+interface SyncRecoveryPeerStatus {
+	peer_site_id: string;
+	replay_paused: boolean;
+	/** Wall-clock time of the first write the peer missed; null when not paused. */
+	first_missed_at: string | null;
+	/** Fixed reason recovery verification is blocked, e.g. `deadline-exceeded`. */
+	verification_blocked: string | null;
+	/** Heading for held recovery merges, e.g. `recovery merge blocked`. */
+	merge_blocked: string | null;
+}
+
+function listSyncRecoveryPeerStatus(db: Database): SyncRecoveryPeerStatus[] {
+	const byPeer = new Map<string, SyncRecoveryPeerStatus>();
+	const entry = (peer: string) => {
+		let status = byPeer.get(peer);
+		if (!status) {
+			status = {
+				peer_site_id: peer,
+				replay_paused: false,
+				first_missed_at: null,
+				verification_blocked: null,
+				merge_blocked: null,
+			};
+			byPeer.set(peer, status);
+		}
+		return status;
+	};
+	for (const gap of listSyncRecoveryObligations(db)) {
+		const status = entry(gap.peer_site_id);
+		status.replay_paused = true;
+		status.first_missed_at = parseHlc(gap.first_missed_hlc)[0] ?? null;
+	}
+	for (const [peer, diagnostics] of listSyncRecoveryConflictLines(db)) {
+		entry(peer).merge_blocked = syncRecoveryConflictHeading(diagnostics);
+	}
+	for (const { peer_site_id, reason } of listSyncRecoveryVerificationFailures(db)) {
+		entry(peer_site_id).verification_blocked = reason;
+	}
+	return [...byPeer.values()].sort((a, b) => a.peer_site_id.localeCompare(b.peer_site_id));
 }
 
 export function createStatusRoutes(
@@ -147,11 +198,12 @@ export function createStatusRoutes(
 					}),
 				);
 
-				const { syncState, clientSessions } = traceApiStep(
+				const { syncState, clientSessions, syncRecovery } = traceApiStep(
 					"web.api.status.network.sync_state",
 					() => ({
 						syncState: listSyncState(db),
 						clientSessions: listLiveClientSessionConnections(db),
+						syncRecovery: listSyncRecoveryPeerStatus(db),
 					}),
 				);
 				const localSiteId = getSiteId(db);
@@ -169,6 +221,7 @@ export function createStatusRoutes(
 					hosts,
 					hub,
 					syncState,
+					syncRecovery,
 					localSiteId,
 					clientSessions,
 				});

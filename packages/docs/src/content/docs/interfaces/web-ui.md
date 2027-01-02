@@ -104,7 +104,9 @@ cluster's sandbox network policy.
 
 Shows the cluster topology schematic, per-host cards, and the Sync Mesh table. Each host card
 displays the host's status, sync crypto suite, peers that hold a pre-shared key, and advertised
-models and MCP servers. The Sync Mesh table shows peer sync timestamps, errors, and whether each
+models and MCP servers. A peer whose outbound sync replay is paused for recovery shows as
+**connected, replication paused** with the reason recovery is blocked; `boundctl sync-status`
+reports the same state. The Sync Mesh table shows peer sync timestamps, errors, and whether each
 session uses a pre-shared key. Key material is never shown.
 
 ### Model routing

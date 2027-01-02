@@ -319,6 +319,58 @@ describe("NetworkStatus", () => {
 		});
 	});
 
+	describe("sync recovery (#1125)", () => {
+		function hubCard(target: HTMLElement) {
+			return Array.from(target.querySelectorAll(".host-card")).find((el) =>
+				el.textContent?.includes("hub-node"),
+			);
+		}
+
+		it("a connected hub with no paused replay stays HEALTHY with no recovery row", async () => {
+			const payload = {
+				...sampleNetwork(),
+				syncRecovery: [
+					{
+						peer_site_id: HUB_SITE,
+						replay_paused: false,
+						first_missed_at: null,
+						verification_blocked: null,
+						merge_blocked: null,
+					},
+				],
+			};
+			const { target } = await mountNetwork(payload);
+			const card = hubCard(target);
+			expect(card?.querySelector(".sync-health")?.textContent?.trim()).toBe("HEALTHY");
+			expect(card?.querySelector(".sync-recovery")).toBeNull();
+		});
+
+		it("a connected hub with paused outbound replay shows the paused state and its reason", async () => {
+			const payload = {
+				...sampleNetwork(),
+				syncRecovery: [
+					{
+						peer_site_id: HUB_SITE,
+						replay_paused: true,
+						first_missed_at: "2026-12-30T10:00:00.000Z",
+						verification_blocked: "deadline-exceeded",
+						merge_blocked: null,
+					},
+				],
+			};
+			const { target } = await mountNetwork(payload);
+			const card = hubCard(target);
+			expect(card?.querySelector(".sync-health")?.textContent?.trim()).toBe(
+				"CONNECTED, REPLICATION PAUSED",
+			);
+			expect(card?.querySelector(".sync-recovery")?.textContent?.trim()).toBe(
+				"recovery verification blocked: deadline-exceeded",
+			);
+			expect(card?.querySelector(".band")?.getAttribute("style")).toContain("var(--warn)");
+			expect(target.querySelector(".topology")?.textContent).toContain("Replication paused");
+		});
+	});
+
 	it("renders status words and relative times in body type, identifiers in mono (#462)", async () => {
 		const { target } = await mountNetwork(sampleNetwork());
 		const card = target.querySelector(".host-card");

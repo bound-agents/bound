@@ -182,6 +182,49 @@ describe("status routes", () => {
 			expect(remote?.psk_peers).toBeNull();
 		});
 
+		it("reports no sync recovery when no peer is paused (#1125)", async () => {
+			const res = await makeApp(db, bus).request("/network");
+			expect(res.status).toBe(200);
+			expect((await res.json()).syncRecovery).toEqual([]);
+		});
+
+		it("reports a peer's paused outbound replay and why recovery is blocked (#1125)", async () => {
+			db.run(
+				"INSERT INTO sync_recovery_obligations (peer_site_id, first_missed_hlc, pruned_through_hlc) VALUES (?, ?, ?)",
+				[
+					"peer-b",
+					"2026-12-30T10:00:00.000Z_0000_local-site",
+					"2026-12-30T11:00:00.000Z_0000_local-site",
+				],
+			);
+			db.run(
+				"INSERT INTO sync_recovery_verification_failures (peer_site_id, reason) VALUES (?, ?)",
+				["peer-b", "deadline-exceeded"],
+			);
+			db.run(
+				"INSERT INTO sync_recovery_verification_failures (peer_site_id, reason) VALUES (?, ?)",
+				["peer-a", "read-failed"],
+			);
+			const res = await makeApp(db, bus).request("/network");
+			expect(res.status).toBe(200);
+			expect((await res.json()).syncRecovery).toEqual([
+				{
+					peer_site_id: "peer-a",
+					replay_paused: false,
+					first_missed_at: null,
+					verification_blocked: "read-failed",
+					merge_blocked: null,
+				},
+				{
+					peer_site_id: "peer-b",
+					replay_paused: true,
+					first_missed_at: "2026-12-30T10:00:00.000Z",
+					verification_blocked: "deadline-exceeded",
+					merge_blocked: null,
+				},
+			]);
+		});
+
 		it("returns 500 when the hosts query throws", async () => {
 			const app = makeApp(db, bus);
 			db.close();

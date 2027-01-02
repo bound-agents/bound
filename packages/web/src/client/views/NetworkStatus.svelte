@@ -10,6 +10,7 @@
 	import { buildModelLabels, compareLabels, parseRouteId } from "../lib/model-labels";
 	import { groupByProvider, startsExpanded } from "../lib/network-capabilities";
 	import { fetchCached, peekCache } from "../lib/swr-cache";
+	import { pausedRecovery, recoveryReason, type SyncRecoveryInfo } from "../lib/sync-recovery";
 
 	/** Mounted inside a tab shell: render a compact panel toolbar, not page chrome. */
 	let { embedded = false }: { embedded?: boolean } = $props();
@@ -41,6 +42,8 @@
 		hosts: HostInfo[];
 		hub: { siteId: string; hostName: string } | null;
 		syncState: SyncStateInfo[];
+		/** #1125: host-local recovery state; absent on older servers. */
+		syncRecovery?: SyncRecoveryInfo[];
 		localSiteId: string;
 	}
 
@@ -102,7 +105,8 @@
 		return networkData.syncState.find((s) => s.peer_site_id === peerSiteId) ?? null;
 	}
 
-	type SyncHealth = "healthy" | "degraded" | "unreachable" | "unknown";
+	/** `paused`: connected, but outbound replay is held for sync recovery (#1125). */
+	type SyncHealth = "healthy" | "degraded" | "paused" | "unreachable" | "unknown";
 
 	const SYNC_DEGRADED_MS = 5 * 60 * 1000;
 	const SYNC_UNREACHABLE_MS = 10 * 60 * 1000;
@@ -135,10 +139,17 @@
 		unknown: 0,
 		healthy: 1,
 		degraded: 2,
-		unreachable: 3,
+		paused: 3,
+		unreachable: 4,
 	};
 
 	function computeSyncHealth(s: SyncStateInfo | null, host?: HostInfo): SyncHealth {
+		const health = linkHealth(s, host);
+		if (!host || health === "unreachable") return health;
+		return pausedRecovery(networkData?.syncRecovery, host.site_id) ? "paused" : health;
+	}
+
+	function linkHealth(s: SyncStateInfo | null, host?: HostInfo): SyncHealth {
 		if (s?.last_sync_at) {
 			const lastSyncMs = Date.now() - new Date(s.last_sync_at).getTime();
 			let health: SyncHealth;
@@ -211,7 +222,7 @@
 	}
 
 	const syncHealthMap = $derived.by(() => {
-		const map = new Map<string, "healthy" | "degraded" | "unreachable" | "unknown">();
+		const map = new Map<string, SyncHealth>();
 		if (!networkData) return map;
 		for (const host of networkData.hosts) {
 			if (isLocal(host)) {
@@ -293,6 +304,9 @@
 					{@const isHub = networkData.hub?.siteId === host.site_id}
 					{@const syncState = getSyncForPeer(host.site_id)}
 					{@const health = isLocal(host) ? "healthy" : computeSyncHealth(syncState, host)}
+					{@const recovery = isLocal(host)
+						? null
+						: pausedRecovery(networkData.syncRecovery, host.site_id)}
 					{@const models = parseModels(host.models)}
 					{@const mcpTools = parseMcpTools(host.mcp_tools)}
 					{@const pskNames = pskPeerNames(host)}
@@ -300,7 +314,7 @@
 						? "var(--err)"
 						: health === "healthy"
 							? "var(--ok)"
-							: health === "degraded"
+							: health === "degraded" || health === "paused"
 								? "var(--warn)"
 								: health === "unreachable"
 									? "var(--err)"
@@ -336,9 +350,17 @@
 								<div class="row">
 									<span class="kicker">Sync</span>
 									<span class="val sync-health" style="color: {stateColor}">
-										{health.toUpperCase()}
+										{health === "paused" ? "CONNECTED, REPLICATION PAUSED" : health.toUpperCase()}
 									</span>
 								</div>
+								{#if recovery}
+									<div class="row">
+										<span class="kicker">Recovery</span>
+										<span class="val sync-recovery" style="color: var(--warn)">
+											{recoveryReason(recovery)}
+										</span>
+									</div>
+								{/if}
 								<div class="row">
 									<span class="kicker">Errors (24h)</span>
 									<span

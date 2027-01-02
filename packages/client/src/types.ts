@@ -205,10 +205,22 @@ interface NetworkClientSession {
 	site_id: string;
 }
 
+/** One peer's host-local sync recovery state, as `boundctl sync-status` reports it. */
+interface NetworkSyncRecovery {
+	peer_site_id: string;
+	/** Outbound replay to the peer is held until recovery completes. */
+	replay_paused: boolean;
+	first_missed_at: string | null;
+	verification_blocked: string | null;
+	merge_blocked: string | null;
+}
+
 export interface NetworkStatus {
 	hosts: NetworkHost[];
 	hub: { siteId: string; hostName: string } | null;
 	syncState: Record<string, unknown>[];
+	/** Host-local sync recovery state per peer (#1125). Absent on older servers. */
+	syncRecovery?: NetworkSyncRecovery[];
 	localSiteId: string;
 	/** Distinct live boundless/client connections across the cluster. Absent on older servers. */
 	clientSessions?: NetworkClientSession[];
