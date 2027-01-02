@@ -129,14 +129,21 @@ export class AgySessionStore {
 
 	/**
 	 * Deletes the session (R-ET112): its ledger first, so a deletion that fails
-	 * part way still leaves nothing to resume, then the session's database and
-	 * its `-wal` and `-shm` files in the layer's upper copy. No directory on the
-	 * way may be a symbolic link; a missing one means there is nothing to delete.
+	 * part way still leaves nothing to resume, then every per-session file the
+	 * harness derives in the layer's upper copy of `/root/.gemini/antigravity-cli`
+	 * (agy 1.6.5): the database `conversations/<id>.db` with its `-wal`, `-shm`,
+	 * and `-journal` files, `annotations/<id>.pbtxt`, and the directory
+	 * `brain/<id>` with its transcripts. The layer's shared
+	 * `conversation_summaries.db` and its `-wal`, `-shm`, and `-journal` files
+	 * go too, since their rows hold the session's turn text; the harness makes a
+	 * new one on its next start. No directory on the way may be a symbolic link,
+	 * nor may `brain/<id>`; a missing one means there is nothing to delete there.
+	 * `rm` removes a linked summaries file as the link, never what it points to.
 	 */
 	async deleteSession(sessionId: string): Promise<void> {
 		const file = this.ledgerFile(sessionId);
 		const dir = this.ledgerDir();
-		const steps = ["root", ".gemini", "antigravity-cli", "conversations"];
+		const steps = ["root", ".gemini", "antigravity-cli"];
 		const guards: string[] = [`[ ! -L '${this.paths.upper}' ] || exit 1`];
 		let at = this.paths.upper;
 		guards.push(`[ -d '${at}' ] || exit 0`);
@@ -144,7 +151,11 @@ export class AgySessionStore {
 			at = `${at}/${step}`;
 			guards.push(`[ ! -L '${at}' ] || exit 1`, `[ -d '${at}' ] || exit 0`);
 		}
-		const db = `${at}/${sessionId}.db`;
+		const conversations = `${at}/conversations`;
+		const annotations = `${at}/annotations`;
+		const brain = `${at}/brain`;
+		const db = `${conversations}/${sessionId}.db`;
+		const summaries = `${at}/conversation_summaries.db`;
 		await this.run(
 			`deleting session ${sessionId}`,
 			[
@@ -153,7 +164,13 @@ export class AgySessionStore {
 				`[ ! -L '${dir}' ] || exit 1`,
 				`rm -f -- '${file}'`,
 				...guards,
-				`rm -f -- '${db}' '${db}-wal' '${db}-shm' '${db}-journal'`,
+				...[conversations, annotations, brain].map((d) => `[ ! -L '${d}' ] || exit 1`),
+				`[ -L '${brain}/${sessionId}' ] && exit 1`,
+				`if [ -d '${conversations}' ]; then rm -f -- '${db}' '${db}-wal' '${db}-shm' '${db}-journal'; fi`,
+				`if [ -d '${annotations}' ]; then rm -f -- '${annotations}/${sessionId}.pbtxt'; fi`,
+				`if [ -d '${brain}' ]; then rm -rf -- '${brain}/${sessionId}'; fi`,
+				`rm -f -- '${summaries}' '${summaries}-wal' '${summaries}-shm' '${summaries}-journal'`,
+				"exit 0",
 			].join("\n"),
 		);
 	}

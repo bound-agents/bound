@@ -260,6 +260,8 @@ describe("startAgyTurnHarness", () => {
 			AGY_BINARY_PATH,
 			"acp",
 			"--disable-telemetry",
+			"--log-file",
+			"/dev/null",
 			"--settings",
 			AGY_SETTINGS_PATH,
 		]);

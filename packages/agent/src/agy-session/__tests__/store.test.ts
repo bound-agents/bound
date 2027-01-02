@@ -245,15 +245,82 @@ describe.skipIf(process.platform === "win32")("AgySessionStore deletion (R-ET112
 
 	it("deletes the session's ledger and its database files, and no other session's", async () => {
 		const { paths, store, conv } = await twoSessions();
+		const cli = `${paths.upper}/root/.gemini/antigravity-cli`;
+		for (const id of ["sess-1", "sess-2"]) {
+			mkdirSync(`${cli}/annotations`, { recursive: true });
+			writeFileSync(`${cli}/annotations/${id}.pbtxt`, "note");
+			mkdirSync(`${cli}/brain/${id}/.system_generated/logs`, { recursive: true });
+			writeFileSync(`${cli}/brain/${id}/.system_generated/logs/transcript.jsonl`, "turn text");
+		}
 		await store.deleteSession("sess-1");
 		for (const f of ["sess-1.db", "sess-1.db-wal", "sess-1.db-shm"]) {
 			expect(existsSync(`${conv}/${f}`)).toBe(false);
 		}
+		expect(existsSync(`${cli}/annotations/sess-1.pbtxt`)).toBe(false);
+		expect(existsSync(`${cli}/brain/sess-1`)).toBe(false);
 		expect(existsSync(`${paths.dir}/ledgers/sess-1.json`)).toBe(false);
 		for (const f of ["sess-2.db", "sess-2.db-wal", "sess-2.db-shm"]) {
 			expect(existsSync(`${conv}/${f}`)).toBe(true);
 		}
+		expect(existsSync(`${cli}/annotations/sess-2.pbtxt`)).toBe(true);
+		expect(existsSync(`${cli}/brain/sess-2/.system_generated/logs/transcript.jsonl`)).toBe(true);
 		expect(await store.readLedger("sess-2")).not.toBeNull();
+	});
+
+	it("deletes the database when the harness wrote no annotations or brain directory", async () => {
+		const { store, conv } = await twoSessions();
+		await store.deleteSession("sess-1");
+		expect(existsSync(`${conv}/sess-1.db`)).toBe(false);
+		expect(existsSync(`${conv}/sess-2.db`)).toBe(true);
+	});
+
+	it("deletes the shared conversation summaries, which hold the session's turn text", async () => {
+		const { paths, store } = await twoSessions();
+		const cli = `${paths.upper}/root/.gemini/antigravity-cli`;
+		const names = ["", "-wal", "-shm", "-journal"].map((s) => `conversation_summaries.db${s}`);
+		for (const n of names) writeFileSync(`${cli}/${n}`, "turn text");
+		await store.deleteSession("sess-1");
+		for (const n of names) expect(existsSync(`${cli}/${n}`)).toBe(false);
+		// Absent summaries are nothing to delete.
+		await store.deleteSession("sess-2");
+	});
+
+	it("removes a linked summaries file as the link, never what it points to", async () => {
+		const { root, paths, store } = await twoSessions();
+		const cli = `${paths.upper}/root/.gemini/antigravity-cli`;
+		const target = join(root, "keep.db");
+		writeFileSync(target, "keep");
+		symlinkSync(target, `${cli}/conversation_summaries.db`);
+		await store.deleteSession("sess-1");
+		expect(existsSync(`${cli}/conversation_summaries.db`)).toBe(false);
+		expect(readFileSync(target, "utf8")).toBe("keep");
+	});
+
+	it.each(["annotations", "brain"])(
+		"refuses to delete through a linked %s directory",
+		async (name) => {
+			const { root, paths, store } = await twoSessions();
+			const elsewhere = join(root, "elsewhere");
+			mkdirSync(join(elsewhere, "sess-1"), { recursive: true });
+			writeFileSync(join(elsewhere, "sess-1.pbtxt"), "keep");
+			symlinkSync(elsewhere, `${paths.upper}/root/.gemini/antigravity-cli/${name}`);
+			await expect(store.deleteSession("sess-1")).rejects.toThrow("deleting session sess-1 failed");
+			expect(existsSync(join(elsewhere, "sess-1"))).toBe(true);
+			expect(existsSync(join(elsewhere, "sess-1.pbtxt"))).toBe(true);
+			expect(await store.readLedger("sess-1")).toBeNull();
+		},
+	);
+
+	it("refuses to delete a session's brain directory that is a link", async () => {
+		const { root, paths, store } = await twoSessions();
+		const elsewhere = join(root, "elsewhere");
+		mkdirSync(elsewhere);
+		writeFileSync(join(elsewhere, "keep.txt"), "keep");
+		const brain = `${paths.upper}/root/.gemini/antigravity-cli/brain`;
+		mkdirSync(brain, { recursive: true });
+		symlinkSync(elsewhere, `${brain}/sess-1`);
+		await expect(store.deleteSession("sess-1")).rejects.toThrow("deleting session sess-1 failed");
+		expect(existsSync(join(elsewhere, "keep.txt"))).toBe(true);
 	});
 
 	it("deleting a session that has no files succeeds", async () => {

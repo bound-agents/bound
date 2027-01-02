@@ -96,12 +96,21 @@ export type AgyMode = keyof typeof MODE_ARGS;
  */
 const TELEMETRY_FLAG_MODES: ReadonlySet<AgyMode> = new Set<AgyMode>(["acp"]);
 
+/**
+ * `acp` otherwise writes every session's traffic, turn text included, to
+ * `log/acp-server-*.log` beside the sessions, where no deletion reaches it
+ * (R-ET112). agy 1.6.5 opens the path given here instead, and `/dev/null`
+ * keeps nothing.
+ */
+const ACP_LOG_ARGS = ["--log-file", "/dev/null"] as const;
+
 /** argv of an `agy` process: telemetry off wherever the command line can say so (R-ET23). */
 export function agyArgv(mode: AgyMode, extra: readonly string[]): string[] {
 	return [
 		AGY_BINARY_PATH,
 		...MODE_ARGS[mode],
 		...(TELEMETRY_FLAG_MODES.has(mode) ? ["--disable-telemetry"] : []),
+		...(mode === "acp" ? ACP_LOG_ARGS : []),
 		...extra,
 	];
 }
