@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
+import { recordTurn, recordTurnRelayMetrics } from "@bound/core";
 import type {
 	DecisionContent,
 	DecisionQuestion,
@@ -8,6 +9,7 @@ import type {
 	RouteRequest,
 	StreamChunk,
 } from "@bound/llm";
+import { LLMRefusalError } from "@bound/llm";
 import { isRouteFailure } from "@bound/loop";
 import type { YardExecutionEvent, YardExecutionNode } from "@bound/shared";
 import {
@@ -19,10 +21,13 @@ import {
 	YardSnapshotCollector,
 } from "@bound/shared/yard-execution-snapshot";
 import { context as otelContext, trace } from "@opentelemetry/api";
+import { firstValueFrom } from "rxjs";
 import { z } from "zod";
 import { runDecision } from "../decision-inference";
+import { isRelayRequest, type RelayToolCallRequest } from "../mcp-bridge";
 import {
 	MAX_MODEL_RECONNECT_WAIT_MS,
+	type ModelResolution,
 	openRouteRequest,
 	resolveModel,
 	waitForModelResolution,
@@ -36,6 +41,9 @@ import {
 	recordRemoteRouteOutcomes,
 	servedRelayRouteKey,
 } from "../relay-stream$";
+import { createRelayWait$, type RelayWaitResult } from "../relay-wait$";
+import { fromAbortSignal } from "../rx-utils";
+import { priceTurn } from "../turn-pricing";
 import type { RegisteredTool, ToolContext, ToolResultWithMetadata } from "../types";
 import {
 	type JsonValue,
@@ -665,6 +673,132 @@ function fatalDispatchReason(raw: unknown): { reason: string; key: AuxFatalKey }
 	};
 }
 
+/**
+ * Wait for a remote MCP command relayed out of a Yard `bms_bash` call (#1126)
+ * on the same relay wait a direct call uses, and hand its real output to the
+ * guest. A remote error, timeout, cancel, or nonzero exit throws.
+ */
+async function awaitRelayedCommand(
+	ctx: ToolContext,
+	scope: YardRunScope,
+	request: RelayToolCallRequest,
+	toolInput: Record<string, unknown>,
+): Promise<string> {
+	const cancelled: RelayWaitResult = {
+		content: "Cancelled: relay request was cancelled",
+		retriable: false,
+	};
+	const waited = await firstValueFrom(
+		createRelayWait$(
+			{
+				db: ctx.db,
+				eventBus: ctx.eventBus,
+				siteId: ctx.siteId,
+				logger: ctx.logger,
+				...(ctx.topologyRole !== undefined && { topologyRole: ctx.topologyRole }),
+			},
+			{
+				outboxEntryId: request.outboxEntryId,
+				toolName: request.toolName,
+				toolInput,
+				eligibleHosts: request.eligibleHosts,
+				currentHostIndex: request.currentHostIndex,
+				currentTurnId: null,
+				threadId: ctx.threadId ?? scope.runId ?? scope.traceId,
+			},
+			fromAbortSignal(scope.abort.signal),
+		),
+		{ defaultValue: cancelled },
+	);
+	// Only a `result` response carries an exit code; an error, timeout, or
+	// cancel has none and fails the effect.
+	if (waited.exit_code !== 0) throw new Error(waited.content);
+	return waited.content;
+}
+
+/**
+ * Record one `infer()` model call in `turns` (#1126), priced the way `decide()`
+ * prices its calls, so spend checks and cost queries see Yard inference. A
+ * relayed call records the executing host's cost and the host that served it.
+ */
+function recordInferTurn(
+	ctx: ToolContext,
+	resolution: Extract<ModelResolution, { kind: "local" | "remote" }>,
+	relayRef: RelayMetadataRef,
+	createdAt: string,
+	done: Extract<StreamChunk, { type: "done" }> | undefined,
+	status: "ok" | "error" | "aborted",
+): void {
+	const modelRouter = ctx.modelRouter as ModelRouter;
+	const routeId =
+		resolution.kind === "local"
+			? modelRouter.getRouteId(resolution.modelId)
+			: (relayRef.routeId ?? resolution.hosts[0]?.routeId ?? null);
+	let cost: number | null = null;
+	let breakdown: ReturnType<typeof priceTurn>["breakdown"] = null;
+	if (done) {
+		const catalogPricing = modelRouter.getResolvedPricing(resolution.modelId);
+		const priced = priceTurn({
+			modelId: resolution.modelId,
+			usage: {
+				inputTokens: done.usage.input_tokens,
+				outputTokens: done.usage.output_tokens,
+				cacheReadTokens: done.usage.cache_read_tokens,
+				cacheWriteTokens: done.usage.cache_write_tokens,
+				cacheWrite1hTokens: done.usage.cache_write_1h_tokens ?? null,
+			},
+			backends: [],
+			providerCostUsd: done.cost_usd,
+			providerBreakdown: done.cost_breakdown ?? null,
+			catalogPricing: catalogPricing?.pricing,
+			catalogPricingSource: catalogPricing?.source,
+			...(resolution.kind === "remote" && {
+				relayed: {
+					costUsd: done.cost_usd,
+					breakdown: done.cost_breakdown,
+					source: done.pricing_source,
+				},
+			}),
+		});
+		cost = priced.cost;
+		breakdown = priced.breakdown;
+	}
+	try {
+		const turnId = recordTurn(
+			ctx.db,
+			{
+				...(ctx.threadId !== undefined && { thread_id: ctx.threadId }),
+				...(ctx.taskId !== undefined && { task_id: ctx.taskId }),
+				model_id: resolution.modelId,
+				tokens_in: done?.usage.input_tokens ?? 0,
+				tokens_out: done?.usage.output_tokens ?? 0,
+				tokens_cache_write: done?.usage.cache_write_tokens ?? null,
+				tokens_cache_read: done?.usage.cache_read_tokens ?? null,
+				cost_usd: cost,
+				cost_breakdown: breakdown,
+				route_id: routeId,
+				created_at: createdAt,
+				status,
+			},
+			ctx.siteId,
+		);
+		if (resolution.kind === "remote" && relayRef.hostName !== undefined) {
+			recordTurnRelayMetrics(
+				ctx.db,
+				turnId,
+				relayRef.hostName,
+				relayRef.firstChunkLatencyMs ?? Date.now() - Date.parse(createdAt),
+				ctx.siteId,
+			);
+		}
+	} catch (error) {
+		ctx.logger.warn("[yard] failed to record infer() turn", {
+			model: resolution.modelId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
 /** Build the YardHost that dispatches effects through Bound's dispatch paths. */
 function createYardHost(
 	ctx: ToolContext,
@@ -753,6 +887,11 @@ function createYardHost(
 								typeof record.timeout === "number" ? record.timeout : undefined,
 								typeof record.cwd === "string" ? record.cwd : undefined,
 							);
+							// A remote MCP server's command returns the relay request, not its
+							// output (#1126): wait for the relayed result as a direct call does.
+							if (isRelayRequest(result)) {
+								return awaitRelayedCommand(ctx, scope, result, record);
+							}
 							const parts = [result.stdout, result.stderr].filter(
 								(part): part is string => typeof part === "string" && part.length > 0,
 							);
@@ -923,35 +1062,66 @@ function createYardHost(
 						semaphoreHeld = true;
 						const consume = async (content: string): Promise<string> => {
 							const chunks: string[] = [];
+							let done: Extract<StreamChunk, { type: "done" }> | undefined;
+							const createdAt = new Date().toISOString();
 							routeRequest.markSent();
-							const rawStream = backend.chat({
-								threadId: ctx.threadId ?? scope.runId ?? scope.traceId,
-								messages: [{ role: "user", content }],
-								max_tokens: maxTokens,
-								...(inferEffort !== undefined && { effort: inferEffort }),
-								// R-ET12: an object schema also rides as a field; the check below is unchanged.
-								...(typeof request.schema === "object" &&
-									request.schema !== null &&
-									!Array.isArray(request.schema) && {
-										outputSchema: request.schema as Record<string, unknown>,
-									}),
-								signal: scope.abort.signal,
-							});
-							// The first local stream settles the trial; a schema retry no longer holds it.
-							const { signal } = scope.abort;
-							const stream =
-								resolution.kind === "remote"
-									? withRelaySettlement(rawStream, routeRequest, resolution, relayRef, signal)
-									: routeRequest.holdsTrial()
-										? withRouteTrialSettlement(rawStream, routeRequest, resolution.modelId, {
-												signal,
-											})
-										: rawStream;
-							for await (const chunk of stream) {
-								if (chunk.type === "text") chunks.push(chunk.content);
-								if (chunk.type === "done") {
-									counters.inferenceTokens += chunk.usage.input_tokens + chunk.usage.output_tokens;
+							try {
+								const rawStream = backend.chat({
+									threadId: ctx.threadId ?? scope.runId ?? scope.traceId,
+									messages: [{ role: "user", content }],
+									max_tokens: maxTokens,
+									...(inferEffort !== undefined && { effort: inferEffort }),
+									// R-ET12: an object schema also rides as a field; the check below is unchanged.
+									...(typeof request.schema === "object" &&
+										request.schema !== null &&
+										!Array.isArray(request.schema) && {
+											outputSchema: request.schema as Record<string, unknown>,
+										}),
+									signal: scope.abort.signal,
+								});
+								// The first local stream settles the trial; a schema retry no longer holds it.
+								const { signal } = scope.abort;
+								const stream =
+									resolution.kind === "remote"
+										? withRelaySettlement(rawStream, routeRequest, resolution, relayRef, signal)
+										: routeRequest.holdsTrial()
+											? withRouteTrialSettlement(rawStream, routeRequest, resolution.modelId, {
+													signal,
+												})
+											: rawStream;
+								for await (const chunk of stream) {
+									if (chunk.type === "text") chunks.push(chunk.content);
+									if (chunk.type === "done") {
+										done = chunk;
+										counters.inferenceTokens +=
+											chunk.usage.input_tokens + chunk.usage.output_tokens;
+									}
 								}
+							} catch (err) {
+								const aborted =
+									scope.abort.signal.aborted || (err instanceof Error && err.name === "AbortError");
+								recordInferTurn(
+									ctx,
+									resolution,
+									relayRef,
+									createdAt,
+									done,
+									aborted ? "aborted" : "error",
+								);
+								throw err;
+							}
+							// Every model call is spend, a refusal included (#1126).
+							recordInferTurn(ctx, resolution, relayRef, createdAt, done, "ok");
+							if (done?.declined) {
+								const { declined } = done;
+								const detail = [declined.category, declined.explanation ?? declined.raw_reason]
+									.filter((part): part is string => typeof part === "string" && part.length > 0)
+									.join(": ");
+								throw new LLMRefusalError(
+									`model "${model}" declined the inference request${detail ? ` (${detail})` : ""}`,
+									declined.vendor,
+									declined,
+								);
 							}
 							return chunks.join("").trim();
 						};

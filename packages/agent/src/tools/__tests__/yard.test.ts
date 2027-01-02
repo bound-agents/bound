@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
-import { applySchema, ExecutorTimeoutError, ThreadExecutor } from "@bound/core";
+import { applyMetricsSchema, applySchema, ExecutorTimeoutError, ThreadExecutor } from "@bound/core";
 import type { BackendCapabilities, ChatParams, LLMBackend, StreamChunk } from "@bound/llm";
 import { LLMError, ModelRouter } from "@bound/llm";
+import { TypedEventEmitter } from "@bound/shared";
 import type { RegisteredTool, ToolContext } from "../../types.js";
 import { createYardTool } from "../yard.js";
 
@@ -1123,6 +1124,268 @@ describe("createYardTool", () => {
 		const raw = await invoke({ program: "function* main() { throw new Error('boom'); }" });
 		expect(raw).toMatch(/^Error:/);
 		expect(raw).toContain("boom");
+	});
+
+	describe("remote MCP bms_bash and infer() accounting (#1126)", () => {
+		function insertRelayResponse(refId: string, kind: string, payload: unknown): void {
+			const now = new Date().toISOString();
+			db.prepare(
+				`INSERT INTO durable_work
+				(id, target_site_id, kind, payload, idempotency_key, claim_state, attempt_count, created_at, ref_id, source_site)
+				VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)`,
+			).run(
+				`resp-${refId}`,
+				"test-site",
+				kind,
+				JSON.stringify(payload),
+				`response:${refId}`,
+				now,
+				refId,
+				"remote-site",
+			);
+		}
+
+		function wireRemoteMcp(respond: (refId: string) => void): void {
+			ctx.eventBus = new TypedEventEmitter();
+			ctx.executeSandboxTool = async () => {
+				const refId = `req-${Math.random().toString(36).slice(2)}`;
+				respond(refId);
+				return {
+					outboxEntryId: refId,
+					targetSiteId: "remote-site",
+					targetHostName: "remote",
+					toolName: "github",
+					eligibleHosts: [
+						{ site_id: "remote-site", host_name: "remote", models: [], mcp_tools: ["github"] },
+					],
+					currentHostIndex: 0,
+					annotations: {},
+					stdout: "",
+					stderr: "",
+					exitCode: 0,
+				} as unknown as { stdout: string; stderr: string; exitCode: number };
+			};
+			registry.set("bms_bash", {
+				kind: "sandbox",
+				toolDefinition: {
+					type: "function",
+					function: { name: "bms_bash", description: "x", parameters: {} },
+				},
+			});
+		}
+
+		it("awaits a relayed remote MCP result and returns its real output", async () => {
+			wireRemoteMcp((refId) =>
+				insertRelayResponse(refId, "result", {
+					stdout: '{"issues":[1,2,3]}',
+					stderr: "",
+					exit_code: 0,
+					execution_ms: 5,
+				}),
+			);
+			const raw = await invoke({
+				program: `function* main() {
+					const out = yield tool("bms_bash", { command: "github list_issues" });
+					return out;
+				}`,
+			});
+			const result = JSON.parse(raw).result;
+			expect(result).not.toBe("Command completed successfully");
+			expect(result).toEqual({ issues: [1, 2, 3] });
+		});
+
+		it("throws a relayed remote MCP error into the guest", async () => {
+			wireRemoteMcp((refId) =>
+				insertRelayResponse(refId, "error", { error: "server exploded", retriable: false }),
+			);
+			const raw = await invoke({
+				program: `function* main() {
+					try { yield tool("bms_bash", { command: "github list_issues" }); return "unreachable"; }
+					catch (e) { return "caught: " + e.message; }
+				}`,
+			});
+			expect(JSON.parse(raw).result).toBe("caught: Remote error: server exploded");
+		});
+
+		it("throws a nonzero remote exit code into the guest", async () => {
+			wireRemoteMcp((refId) =>
+				insertRelayResponse(refId, "result", {
+					stdout: "",
+					stderr: "unknown subcommand",
+					exit_code: 2,
+					execution_ms: 1,
+				}),
+			);
+			const raw = await invoke({
+				program: `function* main() {
+					try { yield tool("bms_bash", { command: "github nope" }); return "unreachable"; }
+					catch (e) { return "caught: " + e.message; }
+				}`,
+			});
+			expect(JSON.parse(raw).result).toBe("caught: unknown subcommand");
+		});
+
+		function turnRows() {
+			return db
+				.query(
+					"SELECT thread_id, task_id, model_id, tokens_in, tokens_out, cost_usd, cost_breakdown, route_id, status, host_origin FROM turns ORDER BY created_at",
+				)
+				.all() as Array<Record<string, unknown>>;
+		}
+
+		function pricedBackend(reply: string, declined?: boolean): LLMBackend {
+			return {
+				...textBackend(reply),
+				async *chat(): AsyncIterable<StreamChunk> {
+					yield { type: "text", content: reply };
+					yield {
+						type: "done",
+						usage: {
+							input_tokens: 100,
+							output_tokens: 20,
+							cache_write_tokens: 7,
+							cache_read_tokens: 3,
+							estimated: false,
+						},
+						cost_usd: 0.25,
+						cost_breakdown: { input: 0.1, output: 0.1, cacheRead: 0.02, cacheWrite: 0.03 },
+						...(declined && {
+							finish_reason: "content-filter" as const,
+							declined: {
+								kind: "model-declined" as const,
+								vendor: "anthropic" as const,
+								category: "cyber",
+								raw_reason: "refusal",
+								substitutable: true,
+							},
+						}),
+					};
+				},
+			};
+		}
+
+		it("records a turns row per infer() call with tokens and cost visible to spend queries", async () => {
+			applyMetricsSchema(db);
+			ctx.threadId = "yard-thread";
+			ctx.taskId = "yard-task";
+			ctx.modelRouter = makeRouter({ "test-model": pricedBackend("classified") }, "test-model");
+			const raw = await invoke({
+				program: `function* main() {
+					const a = yield infer("test-model", { prompt: "one" });
+					const b = yield infer("test-model", { prompt: "two" });
+					return [a, b];
+				}`,
+			});
+			expect(JSON.parse(raw).result).toEqual(["classified", "classified"]);
+			const rows = turnRows();
+			expect(rows).toHaveLength(2);
+			for (const row of rows) {
+				expect(row).toMatchObject({
+					thread_id: "yard-thread",
+					task_id: "yard-task",
+					model_id: "test-model",
+					tokens_in: 100,
+					tokens_out: 20,
+					cost_usd: 0.25,
+					status: "ok",
+					host_origin: "test-site",
+				});
+				expect(JSON.parse(row.cost_breakdown as string)).toMatchObject({
+					input: 0.1,
+					output: 0.1,
+				});
+			}
+			const cache = db.query("SELECT tokens_cache_write, tokens_cache_read FROM turns").get();
+			expect(cache).toEqual({ tokens_cache_write: 7, tokens_cache_read: 3 });
+			// The scheduler's daily-budget query sums turns.cost_usd.
+			const spend = db
+				.query("SELECT SUM(cost_usd) as total FROM turns WHERE created_at >= ? AND created_at < ?")
+				.get("2000-01-01", "9999-01-01") as { total: number };
+			expect(spend.total).toBeCloseTo(0.5);
+			// The outbox carried each turn so the spend replicates.
+			const logged = db
+				.query("SELECT COUNT(*) AS n FROM change_log WHERE table_name = 'turns'")
+				.get() as { n: number };
+			expect(logged.n).toBe(2);
+		});
+
+		it("records every schema-repair attempt as its own turn", async () => {
+			applyMetricsSchema(db);
+			ctx.modelRouter = makeRouter({ "test-model": pricedBackend("not json") }, "test-model");
+			await invoke({
+				program: `function* main() {
+					try { yield infer("test-model", { prompt: "p", schema: { type: "object" } }); }
+					catch (e) { return e.message; }
+				}`,
+			});
+			expect(turnRows()).toHaveLength(2);
+		});
+
+		it("records a failed infer() stream as an error turn", async () => {
+			applyMetricsSchema(db);
+			ctx.modelRouter = makeRouter(
+				{
+					"test-model": {
+						...textBackend("unused"),
+						// biome-ignore lint/correctness/useYield: fails before the first yield
+						async *chat(): AsyncIterable<StreamChunk> {
+							throw new LLMError("upstream 500", "openai-compatible", 500);
+						},
+					},
+				},
+				"test-model",
+			);
+			await invoke({
+				program: `function* main() { return yield infer("test-model", { prompt: "p" }); }`,
+			});
+			expect(turnRows()).toEqual([
+				expect.objectContaining({ tokens_in: 0, tokens_out: 0, cost_usd: null, status: "error" }),
+			]);
+		});
+
+		it("rejects a declined plain infer() with a catchable refusal, not empty success", async () => {
+			applyMetricsSchema(db);
+			ctx.modelRouter = makeRouter({ "test-model": pricedBackend("", true) }, "test-model");
+			const raw = await invoke({
+				program: `function* main() {
+					try { const t = yield infer("test-model", { prompt: "p" }); return "got: " + t; }
+					catch (e) { return "caught: " + e.message; }
+				}`,
+			});
+			expect(JSON.parse(raw).result).toMatch(/^caught: model "test-model" declined.*cyber/);
+			// The refused call was still billed.
+			expect(turnRows()).toEqual([expect.objectContaining({ cost_usd: 0.25, status: "ok" })]);
+		});
+
+		it("rejects a declined schema infer() without a schema retry", async () => {
+			applyMetricsSchema(db);
+			let calls = 0;
+			const declining = pricedBackend('{"label":"x"}', true);
+			ctx.modelRouter = makeRouter(
+				{
+					"test-model": {
+						...declining,
+						chat(params: ChatParams) {
+							calls++;
+							return declining.chat(params);
+						},
+					},
+				},
+				"test-model",
+			);
+			const raw = await invoke({
+				program: `function* main() {
+					try {
+						yield infer("test-model", { prompt: "p", schema: { type: "object" }, schema_retries: 2 });
+						return "unreachable";
+					} catch (e) { return "caught: " + e.message; }
+				}`,
+			});
+			const result = JSON.parse(raw).result as string;
+			expect(result).toMatch(/^caught: model "test-model" declined/);
+			expect(result).not.toMatch(/schema/);
+			expect(calls).toBe(1);
+		});
 	});
 });
 

@@ -65,6 +65,8 @@ export interface RelayWaitResult {
 	content: string;
 	retriable: boolean;
 	definitely_not_executed?: boolean;
+	/** The remote command's exit code, when the response was a `result`. */
+	exit_code?: number;
 }
 
 function formatResponseText(response: { kind: string; payload: string }): RelayWaitResult {
@@ -87,6 +89,7 @@ function formatResponseText(response: { kind: string; payload: string }): RelayW
 		return {
 			content: buildCommandOutput(result.value.stdout, result.value.stderr, result.value.exit_code),
 			retriable: false,
+			exit_code: result.value.exit_code,
 		};
 	}
 	return { content: `Unknown response kind: ${response.kind}`, retriable: false };
