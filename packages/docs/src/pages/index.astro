@@ -22,6 +22,7 @@ const pageDescription =
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<title>{pageTitle}</title>
 		<meta name="description" content={pageDescription} />
+		<link rel="icon" type="image/svg+xml" href="/bound/favicon.svg" />
 		<link rel="preconnect" href="https://fonts.googleapis.com" />
 		<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 		<link
@@ -33,7 +34,10 @@ const pageDescription =
 		<header class="top-nav">
 			<div class="shell nav-inner">
 				<a class="brand" href="/bound/">
-					<span class="brand-mark" aria-hidden="true"></span>
+					<svg class="brand-mark" width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+						<circle cx="9" cy="9" r="7.5" fill="none" stroke="currentColor" stroke-width="1.5" />
+						<circle cx="9" cy="9" r="2.4" fill="var(--bound-accent)" />
+					</svg>
 					Bound
 				</a>
 				<nav class="nav-links" aria-label="Primary">
@@ -471,11 +475,10 @@ const pageDescription =
 	}
 
 	.brand-mark {
-		width: 10px;
-		height: 10px;
-		background: var(--bound-accent);
-		border-radius: 999px;
-		display: inline-block;
+		width: 18px;
+		height: 18px;
+		flex-shrink: 0;
+		display: block;
 	}
 
 	.nav-links {
