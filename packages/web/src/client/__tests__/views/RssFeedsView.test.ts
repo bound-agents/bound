@@ -110,6 +110,31 @@ describe("RssFeedsView — list", () => {
 		unmount();
 	});
 
+	it("distinguishes a failing feed from a quiet healthy one (#1120)", async () => {
+		const polledIso = new Date(Date.now() - 2 * 60_000).toISOString();
+		baseRoutes([
+			makeFeed({
+				id: "f-broken",
+				name: "broken-feed",
+				last_polled_at: polledIso,
+				last_error: "HTTP 404 Not Found",
+			}),
+			makeFeed({ id: "f-quiet", name: "quiet-feed", last_polled_at: polledIso, last_error: null }),
+			makeFeed({ id: "f-new", name: "new-feed" }),
+		]);
+		const { target, unmount } = await dom.mount(RssFeedsView);
+		await dom.settle();
+
+		const rows = [...target.querySelectorAll(".data-row")];
+		expect(rows).toHaveLength(3);
+		expect(rows[0]?.textContent).toContain("error · 2m ago");
+		expect(rows[0]?.classList.contains("accented")).toBe(true);
+		expect(rows[1]?.textContent).toContain("ok · 2m ago");
+		expect(rows[1]?.classList.contains("accented")).toBe(false);
+		expect(rows[2]?.textContent).toContain("not yet polled");
+		unmount();
+	});
+
 	it("formats a sub-minute interval in seconds", async () => {
 		baseRoutes([makeFeed({ poll_interval_seconds: 90 })]);
 		const { target, unmount } = await dom.mount(RssFeedsView);
@@ -271,6 +296,27 @@ describe("RssFeedsView — detail", () => {
 		expect(target.textContent).toContain("Feed ID");
 		expect(q<HTMLInputElement>(target, "#edit-url").value).toBe("https://news.ycombinator.com/rss");
 		expect(q<HTMLInputElement>(target, "#edit-description").value).toBe("front page feed");
+		unmount();
+	});
+
+	it("shows the latest poll error inline in detail", async () => {
+		const { target, unmount } = await openDetail({
+			last_polled_at: new Date(Date.now() - 60_000).toISOString(),
+			last_error: "Response is not an RSS or Atom feed (text/html): <!DOCTYPE html>",
+		});
+		const alert = q(target, ".poll-error");
+		expect(alert.textContent).toContain("Poll failed");
+		expect(alert.textContent).toContain("not an RSS or Atom feed (text/html)");
+		unmount();
+	});
+
+	it("shows a healthy last poll without an error box", async () => {
+		const { target, unmount } = await openDetail({
+			last_polled_at: "2026-01-04T00:00:00.000Z",
+			last_error: null,
+		});
+		expect(target.querySelector(".poll-error")).toBeNull();
+		expect(q(target, ".poll-status").textContent).toContain("OK");
 		unmount();
 	});
 

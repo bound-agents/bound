@@ -233,6 +233,14 @@ export interface RssFeed extends SoftDeletable {
 	 * whole feed.
 	 */
 	seen_guids: string | null;
+	/** When the poller last attempted this feed (ISO 8601), or null before the first poll. */
+	last_polled_at: string | null;
+	/**
+	 * Why the latest poll failed (HTTP status, network error, or a body that is
+	 * not an RSS/Atom document); null after a healthy poll, including a valid
+	 * feed with no items.
+	 */
+	last_error: string | null;
 	task_id: string;
 	thread_id: string;
 	created_at: string;

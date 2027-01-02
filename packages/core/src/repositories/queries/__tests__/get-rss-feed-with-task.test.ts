@@ -59,6 +59,8 @@ function seedFeed(db: Database, overrides: Partial<RssFeed> & { id: string; name
 		description: null,
 		poll_interval_seconds: 300,
 		seen_guids: null,
+		last_polled_at: null,
+		last_error: null,
 		task_id: "task-default",
 		thread_id: "thread-default",
 		created_at: TS,
@@ -99,6 +101,8 @@ describe("get-rss-feed-with-task finders", () => {
 				thread_id: "thread-1",
 				created_at: "2026-02-02T00:00:00.000Z",
 				modified_at: "2026-02-02T00:00:00.000Z",
+				last_polled_at: "2026-02-03T00:00:00.000Z",
+				last_error: "HTTP 404 Not Found",
 			});
 
 			const row = getRssFeedWithTaskById(db, "feed-1");
@@ -112,6 +116,8 @@ describe("get-rss-feed-with-task finders", () => {
 				thread_id: "thread-1",
 				created_at: "2026-02-02T00:00:00.000Z",
 				modified_at: "2026-02-02T00:00:00.000Z",
+				last_polled_at: "2026-02-03T00:00:00.000Z",
+				last_error: "HTTP 404 Not Found",
 				prompt: "be terse",
 				model_hint: "opus",
 				no_history: 1,

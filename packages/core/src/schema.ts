@@ -1179,7 +1179,9 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 	// leader-gated poller in @bound/platforms rather than pushed over HTTP.
 	// `seen_guids` is the durable dedup cursor (JSON array, newest last, capped)
 	// — relay_inbox idempotency keys are pruned with the inbox, so seen-state
-	// must live on the synced row to survive leader failover.
+	// must live on the synced row to survive leader failover. `last_polled_at`
+	// and `last_error` record the outcome of the latest poll (#1120) so a broken
+	// feed is distinguishable from a quiet one.
 	db.run(`
 		CREATE TABLE IF NOT EXISTS rss_feeds (
 			id                    TEXT PRIMARY KEY,
@@ -1192,9 +1194,16 @@ export function applySchema(db: Database, options: ApplySchemaOptions = {}): str
 			thread_id             TEXT NOT NULL,
 			created_at            TEXT NOT NULL,
 			deleted               INTEGER NOT NULL DEFAULT 0,
-			modified_at           TEXT NOT NULL
+			modified_at           TEXT NOT NULL,
+			last_polled_at        TEXT,
+			last_error            TEXT
 		) STRICT
 	`);
+
+	// #1120: existing installs gain the poll-status columns; peers on an older
+	// schema drop the unknown columns on apply (reducers keep only known columns).
+	ensureColumn(db, "rss_feeds", "last_polled_at");
+	ensureColumn(db, "rss_feeds", "last_error");
 
 	db.run(`
 		CREATE UNIQUE INDEX IF NOT EXISTS idx_rss_feeds_name

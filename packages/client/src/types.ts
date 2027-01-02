@@ -833,6 +833,10 @@ export interface RssFeedListEntry {
 	no_history: boolean;
 	/** ISO 8601 timestamp of the linked event task's last run, or null if never fired. */
 	last_run_at?: string | null;
+	/** ISO 8601 timestamp of the poller's latest attempt, or null before the first poll. */
+	last_polled_at?: string | null;
+	/** Why the latest poll failed; null after a healthy poll (including a valid empty feed). */
+	last_error?: string | null;
 }
 
 export interface CreateRssFeedOptions {

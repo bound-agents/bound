@@ -139,6 +139,10 @@ Bound deduplicates deliveries that include `X-GitHub-Delivery`, `Stripe-Idempote
 `https`), optional `description`, `prompt`, `model_hint`, `no_history`, and
 `poll_interval_seconds` (minimum `60`, default `900`).
 
+Feed responses include `last_polled_at` (the latest poll attempt, or `null` before the first) and
+`last_error` (why that poll failed, or `null` after a healthy poll, including a valid feed with no
+items).
+
 ### Feed URL restrictions
 
 The poller rejects any URL or redirect target whose resolved IPv4 or IPv6 address is not publicly

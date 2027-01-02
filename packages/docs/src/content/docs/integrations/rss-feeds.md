@@ -29,9 +29,13 @@ must resolve to publicly routable addresses; see
 The first poll initializes the feed cursor without delivering existing items.
 
 1. Wait for the first poll to complete.
-2. Publish or wait for a new feed item.
-3. Open **Timetable**.
-4. Confirm that the linked event task runs for the new item.
+2. In **Timetable > RSS feeds**, confirm that **Last poll** shows `ok`. An `error` entry means
+   the latest poll failed; open the feed to read the reason, such as an HTTP status, a network
+   error, or a response that is not an RSS or Atom document. A feed with no new items still
+   shows `ok`.
+3. Publish or wait for a new feed item.
+4. Open **Timetable**.
+5. Confirm that the linked event task runs for the new item.
 
 ## Optional: Customize the linked event task
 

@@ -348,6 +348,8 @@ export const BOUND_TABLE_COLUMNS = {
 		created_at: "text",
 		deleted: "integer",
 		modified_at: "text",
+		last_polled_at: "text?",
+		last_error: "text?",
 	},
 	checks: {
 		id: "text",

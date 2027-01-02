@@ -191,6 +191,21 @@ export function parseFeed(xml: string): RssItem[] {
 	return items;
 }
 
+/** Cap on the persisted `rss_feeds.last_error` text. */
+const MAX_POLL_ERROR_CHARS = 1024;
+
+/**
+ * Whether `body` is an RSS 2.0, RSS 1.0 (RDF), or Atom document: its root
+ * element, after any XML declaration, processing instructions, comments, and
+ * doctype, is `<rss>`, `<rdf:RDF>`, or `<feed>`. Separates a valid feed with no
+ * items from an HTML page or other body that merely parses to zero items.
+ */
+function isFeedDocument(body: string): boolean {
+	return /^\uFEFF?\s*(?:(?:<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<!DOCTYPE[^>]*>)\s*)*<(?:rss|feed|rdf:RDF)[\s>/]/i.test(
+		body,
+	);
+}
+
 /** Logger surface this module needs. */
 interface PollerLogger {
 	info: (msg: string, meta?: Record<string, unknown>) => void;
@@ -327,6 +342,7 @@ export class RssPoller {
 			let body: string;
 			let nextEtag: string | null;
 			let nextLastModified: string | null;
+			let contentType: string | undefined;
 			try {
 				const headers: Record<string, string> = {
 					accept: "application/rss+xml, application/atom+xml, application/xml, text/xml",
@@ -350,6 +366,8 @@ export class RssPoller {
 				});
 
 				if (resp.status === 304) {
+					if (generation !== this.generation) return;
+					this.recordPollStatus(feed, nowMs, null);
 					outcome = "not_modified";
 					span.setStatus({ code: SpanStatusCode.OK });
 					return;
@@ -361,6 +379,10 @@ export class RssPoller {
 						status: resp.status,
 					});
 					this.scheduleRetry(state, nowMs, intervalMs);
+					if (generation === this.generation) {
+						const reason = resp.statusText ? ` ${resp.statusText}` : "";
+						this.recordPollStatus(feed, nowMs, `HTTP ${resp.status}${reason}`);
+					}
 					outcome = "http_error";
 					span.setStatus({ code: SpanStatusCode.ERROR });
 					return;
@@ -371,29 +393,34 @@ export class RssPoller {
 				// Do not publish validators before the body and cursor commit succeed.
 				nextEtag = resp.headers.get("etag");
 				nextLastModified = resp.headers.get("last-modified");
+				contentType = resp.headers.get("content-type")?.split(";")[0]?.trim() || undefined;
 			} catch (error) {
 				// Transient network failure — retry sooner than a long cadence (see
 				// scheduleRetry). Observed in production: a 4h-cadence feed's first
 				// fetch hiccuped once and the feed sat dark for the full 4h.
+				const message = error instanceof Error ? error.message : String(error);
 				this.deps.logger?.warn("[rss-poller] Feed fetch threw", {
 					feed: feed.name,
 					url: feed.url,
-					error: error instanceof Error ? error.message : String(error),
+					error: message,
 				});
 				this.scheduleRetry(state, nowMs, intervalMs);
+				if (generation === this.generation) {
+					this.recordPollStatus(feed, nowMs, `Fetch failed: ${message}`);
+				}
 				outcome = "network_error";
 				throw error;
 			}
 
 			const items = parseFeed(body);
-			if (items.length === 0) {
-				// A 2xx body that parses to zero items is usually a wrong URL or a
-				// challenge/HTML page, not a legitimately empty feed — and this path
-				// used to return in total silence (production: it ate the first 4h of
-				// the first real feed with nothing in the logs). Warn with enough of
-				// the body to diagnose, and while the feed has never seeded (null
+			if (items.length === 0 && !isFeedDocument(body)) {
+				// A 2xx body that is not an RSS/Atom document is a wrong URL or a
+				// challenge/HTML page — and this path used to return in total silence
+				// (production: it ate the first 4h of the first real feed with nothing
+				// in the logs). Warn with enough of the body to diagnose, record the
+				// failure on the row, and while the feed has never seeded (null
 				// cursor) retry soon; an established feed stays on its cadence.
-				this.deps.logger?.warn("[rss-poller] Feed body parsed to zero items", {
+				this.deps.logger?.warn("[rss-poller] Feed body is not an RSS or Atom document", {
 					feed: feed.name,
 					url: feed.url,
 					bytes: body.length,
@@ -402,6 +429,22 @@ export class RssPoller {
 				if (feed.seen_guids === null) {
 					this.scheduleRetry(state, nowMs, intervalMs);
 				}
+				const head = body.trimStart().slice(0, 80).replace(/\s+/g, " ");
+				this.recordPollStatus(
+					feed,
+					nowMs,
+					`Response is not an RSS or Atom feed${contentType ? ` (${contentType})` : ""}: ${head || "empty body"}`,
+				);
+				outcome = "parse_error";
+				span.setStatus({ code: SpanStatusCode.ERROR });
+				return;
+			}
+			// A valid feed document with no items is a healthy, quiet feed. The cursor
+			// stays as it was (an unseeded feed keeps retrying soon so its seeding
+			// poll sees real items), but the status records a healthy poll.
+			if (items.length === 0) {
+				if (feed.seen_guids === null) this.scheduleRetry(state, nowMs, intervalMs);
+				this.recordPollStatus(feed, nowMs, null);
 				outcome = "empty";
 				span.setStatus({ code: SpanStatusCode.OK });
 				return;
@@ -487,18 +530,18 @@ export class RssPoller {
 					}
 				}
 
+				// One synced write carries the poll status (#1120) and, when it moved,
+				// the advanced cursor (newest last, capped). Synced deliberately: the
+				// cursor must survive leader failover, and every host's UI reads the status.
+				const update: Partial<RssFeed> = {
+					last_polled_at: new Date(nowMs).toISOString(),
+					last_error: null,
+				};
 				if (fresh.length > 0 || isFirstPoll) {
-					// Persist the advanced cursor (newest last, capped). Synced write —
-					// deliberately so, since the cursor must survive leader failover.
 					const advanced = [...seen, ...fresh.map((i) => i.guid)].slice(-RSS_SEEN_GUIDS_CAP);
-					updateRow(
-						this.deps.db,
-						"rss_feeds",
-						feed.id,
-						{ seen_guids: JSON.stringify(advanced) },
-						this.deps.siteId,
-					);
+					update.seen_guids = JSON.stringify(advanced);
 				}
+				updateRow(this.deps.db, "rss_feeds", feed.id, update, this.deps.siteId);
 			});
 			if (generation !== this.generation) return;
 			persistTransaction();
@@ -559,5 +602,22 @@ export class RssPoller {
 	 */
 	private scheduleRetry(state: FeedRuntimeState, nowMs: number, intervalMs: number): void {
 		state.lastPolledMs = nowMs - Math.max(0, intervalMs - FAILURE_RETRY_MS);
+	}
+
+	/**
+	 * Persist the latest poll's outcome on the synced row (#1120) so the web UI
+	 * can tell a broken feed from a quiet one. `error` null marks a healthy poll.
+	 */
+	private recordPollStatus(feed: RssFeed, nowMs: number, error: string | null): void {
+		updateRow(
+			this.deps.db,
+			"rss_feeds",
+			feed.id,
+			{
+				last_polled_at: new Date(nowMs).toISOString(),
+				last_error: error === null ? null : error.slice(0, MAX_POLL_ERROR_CHARS),
+			},
+			this.deps.siteId,
+		);
 	}
 }

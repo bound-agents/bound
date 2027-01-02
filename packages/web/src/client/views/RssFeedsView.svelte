@@ -54,6 +54,7 @@
 		{ key: "name", label: "Name", width: "1.8fr", mono: true },
 		{ key: "url", label: "Feed URL", width: "2.6fr", mono: true },
 		{ key: "interval", label: "Poll every", width: "1fr" },
+		{ key: "last_poll", label: "Last poll", width: "1.5fr", mono: true },
 		{ key: "last_fired", label: "Last fired", width: "1.3fr", mono: true },
 		{ key: "created_at", label: "Created", width: "1.6fr" },
 	];
@@ -220,6 +221,13 @@
 		if (seconds % 60 === 0) return `${seconds / 60}m`;
 		return `${seconds}s`;
 	}
+
+	/** List-cell summary of the latest poll: a failing feed must not read as a quiet one. */
+	function formatLastPoll(feed: RssFeedListEntry): string {
+		if (!feed.last_polled_at) return "not yet polled";
+		const when = formatRelativeTime(feed.last_polled_at);
+		return feed.last_error ? `error · ${when}` : `ok · ${when}`;
+	}
 </script>
 
 <Page {embedded}>
@@ -256,11 +264,14 @@
 						rows={feeds.map((f) => ({
 							...f,
 							interval: formatInterval(f.poll_interval_seconds),
+							last_poll: formatLastPoll(f),
+							_failing: Boolean(f.last_error),
 							last_fired: f.last_run_at ? formatRelativeTime(f.last_run_at) : "never",
 							_recent: isRecentSignal(f.last_run_at),
 							created_at: formatDate(f.created_at),
 						}))}
-						rowAccent={(row) => (row._recent ? "var(--accent)" : null)}
+						rowAccent={(row) =>
+							row._failing ? "var(--err)" : row._recent ? "var(--accent)" : null}
 						onRowClick={(row) => {
 							const feed = feeds.find((f) => f.id === row.id);
 							if (feed) handleSelectFeed(feed);
@@ -428,6 +439,22 @@
 							<TaskCard taskId={selectedFeed.task_id} />
 						</div>
 					{/if}
+
+					<div class="detail-section">
+						<div class="section-label">Last Poll</div>
+						{#if !selectedFeed.last_polled_at}
+							<p class="poll-status">Not yet polled</p>
+						{:else if selectedFeed.last_error}
+							<div class="error-box poll-error" role="alert">
+								<p>
+									<strong>Poll failed</strong>
+									{formatRelativeTime(selectedFeed.last_polled_at)}: {selectedFeed.last_error}
+								</p>
+							</div>
+						{:else}
+							<p class="poll-status">OK, {formatDate(selectedFeed.last_polled_at)}</p>
+						{/if}
+					</div>
 
 					<div class="detail-section">
 						<div class="section-label">Created</div>
@@ -598,6 +625,15 @@
 		color: var(--err);
 		margin-bottom: 16px;
 		font-size: 13px;
+	}
+
+	.error-box.poll-error {
+		margin-bottom: 0;
+		word-break: break-word;
+	}
+
+	.detail-section .poll-error p {
+		color: var(--err);
 	}
 
 	.list-view {

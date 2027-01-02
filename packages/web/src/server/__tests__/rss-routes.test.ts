@@ -132,6 +132,20 @@ describe("rss-feeds routes", () => {
 			expect(list.length).toBe(1);
 			expect(list[0].prompt).toBe("Summarize new items");
 			expect(list[0].no_history).toBe(true);
+			// Poll status (#1120): null until the poller runs, then surfaced as-is.
+			expect(list[0].last_polled_at).toBeNull();
+			expect(list[0].last_error).toBeNull();
+
+			db.run("UPDATE rss_feeds SET last_polled_at = ?, last_error = ? WHERE id = ?", [
+				"2026-03-01T00:00:00.000Z",
+				"HTTP 500 Internal Server Error",
+				list[0].id as string,
+			]);
+			const detail = (await (
+				await app.fetch(new Request(`http://localhost/${list[0].id}`))
+			).json()) as Record<string, unknown>;
+			expect(detail.last_polled_at).toBe("2026-03-01T00:00:00.000Z");
+			expect(detail.last_error).toBe("HTTP 500 Internal Server Error");
 		});
 
 		it("404s for a missing feed", async () => {

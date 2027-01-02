@@ -507,7 +507,7 @@ describe("RssPoller", () => {
 		});
 
 		await poller.tick();
-		expect(warns.some((w) => w.includes("parsed to zero items"))).toBe(true);
+		expect(warns.some((w) => w.includes("not an RSS or Atom document"))).toBe(true);
 		// Cursor untouched — the HTML poll must not count as the seeding poll.
 		let row = db.query("SELECT seen_guids FROM rss_feeds WHERE id = ?").get(feed.id) as {
 			seen_guids: string | null;
@@ -522,6 +522,126 @@ describe("RssPoller", () => {
 		};
 		expect(row.seen_guids).not.toBeNull();
 		expect(inboxRows().length).toBe(0); // seeding still delivers nothing
+	});
+
+	describe("poll status (#1120)", () => {
+		function status(id: string): { last_polled_at: string | null; last_error: string | null } {
+			return db.query("SELECT last_polled_at, last_error FROM rss_feeds WHERE id = ?").get(id) as {
+				last_polled_at: string | null;
+				last_error: string | null;
+			};
+		}
+
+		it("records a fetch error, then clears it on the next healthy poll", async () => {
+			const feed = seedFeed({ seen_guids: JSON.stringify([]) });
+			let fail = true;
+			let t = 1_000_000_000_000;
+			const poller = new RssPoller({
+				...pollerDeps,
+				db,
+				siteId,
+				eventBus,
+				now: () => t,
+				fetchImpl: (async () => {
+					if (fail) throw new Error("connection refused");
+					return new Response(RSS_DOC, { status: 200 });
+				}) as unknown as typeof fetch,
+			});
+
+			expect(status(feed.id)).toEqual({ last_polled_at: null, last_error: null });
+			await poller.tick();
+			let row = status(feed.id);
+			expect(row.last_polled_at).toBe(new Date(t).toISOString());
+			expect(row.last_error).toContain("connection refused");
+			const changes = db
+				.query("SELECT COUNT(*) AS n FROM change_log WHERE table_name = 'rss_feeds' AND row_id = ?")
+				.get(feed.id) as { n: number };
+			expect(changes.n).toBeGreaterThan(1); // insert + synced status write
+
+			fail = false;
+			t += 10 * 60_000;
+			await poller.tick();
+			row = status(feed.id);
+			expect(row.last_polled_at).toBe(new Date(t).toISOString());
+			expect(row.last_error).toBeNull();
+			expect(inboxRows().length).toBe(2);
+		});
+
+		it("records an HTTP error status", async () => {
+			const feed = seedFeed({ seen_guids: JSON.stringify([]) });
+			const poller = new RssPoller({
+				...pollerDeps,
+				db,
+				siteId,
+				eventBus,
+				fetchImpl: (async () =>
+					new Response("gone", {
+						status: 404,
+						statusText: "Not Found",
+					})) as unknown as typeof fetch,
+			});
+			await poller.tick();
+			expect(status(feed.id).last_error).toBe("HTTP 404 Not Found");
+		});
+
+		it("records an HTML body as a parse error without seeding the cursor", async () => {
+			const feed = seedFeed();
+			const poller = new RssPoller({
+				...pollerDeps,
+				db,
+				siteId,
+				eventBus,
+				fetchImpl: (async () =>
+					new Response("<!DOCTYPE html><html><body>challenge</body></html>", {
+						status: 200,
+						headers: { "content-type": "text/html; charset=utf-8" },
+					})) as unknown as typeof fetch,
+			});
+			await poller.tick();
+			const row = status(feed.id);
+			expect(row.last_polled_at).not.toBeNull();
+			expect(row.last_error).toContain("not an RSS or Atom feed (text/html)");
+			expect(row.last_error).toContain("<!DOCTYPE html>");
+			const cursor = db.query("SELECT seen_guids FROM rss_feeds WHERE id = ?").get(feed.id) as {
+				seen_guids: string | null;
+			};
+			expect(cursor.seen_guids).toBeNull();
+		});
+
+		it("treats a valid feed with no items as healthy without seeding the cursor", async () => {
+			const feed = seedFeed({ last_error: "HTTP 500", last_polled_at: "2026-01-01T00:00:00.000Z" });
+			const poller = new RssPoller({
+				...pollerDeps,
+				db,
+				siteId,
+				eventBus,
+				fetchImpl: fetchReturning(
+					'<?xml version="1.0"?>\n<!-- empty -->\n<rss version="2.0"><channel><title>Quiet</title></channel></rss>',
+				),
+			});
+			await poller.tick();
+			const row = status(feed.id);
+			expect(row.last_error).toBeNull();
+			expect(row.last_polled_at).not.toBe("2026-01-01T00:00:00.000Z");
+			const cursor = db.query("SELECT seen_guids FROM rss_feeds WHERE id = ?").get(feed.id) as {
+				seen_guids: string | null;
+			};
+			expect(cursor.seen_guids).toBeNull();
+		});
+
+		it("a 304 counts as a healthy poll", async () => {
+			const feed = seedFeed({ seen_guids: JSON.stringify([]), last_error: "HTTP 503" });
+			const poller = new RssPoller({
+				...pollerDeps,
+				db,
+				siteId,
+				eventBus,
+				fetchImpl: fetchReturning("", 304),
+			});
+			await poller.tick();
+			expect(status(feed.id).last_error).toBeNull();
+			expect(status(feed.id).last_polled_at).not.toBeNull();
+		});
 	});
 
 	it("preserves accepted deliveries when a later cursor write throws", async () => {

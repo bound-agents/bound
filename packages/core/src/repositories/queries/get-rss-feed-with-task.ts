@@ -23,6 +23,10 @@ export interface RssFeedWithTaskRow {
 	thread_id: string | null;
 	created_at: string;
 	modified_at: string;
+	/** Poller's latest attempt (ISO 8601), or null before the first poll. */
+	last_polled_at: string | null;
+	/** Why the latest poll failed; null after a healthy poll. */
+	last_error: string | null;
 	/** task.system_prompt_addition (null when no task or unset). */
 	prompt: string | null;
 	/** task.model_hint (null when no task or unset). */
@@ -53,6 +57,8 @@ function selectRssFeedWithTask() {
 			"r.thread_id",
 			"r.created_at",
 			"r.modified_at",
+			"r.last_polled_at",
+			"r.last_error",
 			"t.system_prompt_addition as prompt",
 			"t.model_hint as model_hint",
 			eb.case().when("t.no_history", "=", 1).then(1).else(0).end().as("no_history"),

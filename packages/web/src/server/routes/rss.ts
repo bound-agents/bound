@@ -234,6 +234,9 @@ export function createRssFeedsRoutes(db: Database) {
 					// Fresh cursor: null means "first poll seeds without delivering",
 					// so creating a feed doesn't dump its entire backlog as events.
 					seen_guids: null,
+					// No poll has run against this binding yet.
+					last_polled_at: null,
+					last_error: null,
 					task_id: taskId,
 					thread_id: threadId,
 					created_at: now,
@@ -329,6 +332,9 @@ export function createRssFeedsRoutes(db: Database) {
 					// poll seeds from the new feed's current contents (deliver-nothing
 					// first poll) instead of treating every item as fresh.
 					updateData.seen_guids = null;
+					// The old URL's poll status says nothing about the new one.
+					updateData.last_polled_at = null;
+					updateData.last_error = null;
 				}
 				if (pollInterval !== undefined) updateData.poll_interval_seconds = pollInterval;
 				if (Object.keys(updateData).length > 0) {
