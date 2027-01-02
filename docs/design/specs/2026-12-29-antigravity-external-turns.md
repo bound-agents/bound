@@ -233,7 +233,7 @@ An **external turn** is one turn whose agent loop is run by a separate agent har
 
 **R-ET43.** The harness guest shall have the network policy that applies to `bms_bash` on that host, and shall also reach the vendor hosts that the harness needs for sign-in and model requests. Each Bound release shall declare those hosts by exact name.
 
-**R-ET44.** Each thread's harness shall run in a user and mount namespace of that thread, so that a command run for one thread cannot use another thread's tools.
+**R-ET44.** Each thread's harness shall run in mount, PID, IPC, and UTS namespaces of that thread, so that a command run for one thread cannot use another thread's tools. The harness guest shall permit no user namespaces. Each thread's namespace shall keep only the capabilities of R-ET45, and shall have a private `/dev` with no block device, read-only `/proc/sys` and `/sys`, and private `/run`, `/home`, `/mnt`, and `/media` that hold only the paths of §4.4.
 
 **R-ET45.** The harness and every command it starts shall run without the privileges to mount filesystems, create namespaces, or inspect other processes. They shall keep the privileges that installing packages and writing to the workspace need.
 
@@ -627,9 +627,11 @@ The existing inference request gains an optional `output_schema`. The prompt sti
 
 | Path | Contents | Visible to |
 |---|---|---|
-| `/run/bound/external/<run_id>/AGENTS.md` | Persona and operating instructions; its directory is the session's working directory and holds nothing else. `<run_id>` is the thread ID, or an ID of its own for a run without history | That thread's harness |
+| `/run/bound/external/<run_id>/AGENTS.md` | Persona and operating instructions; its directory is the session's working directory and holds nothing else. `<run_id>` is the thread ID, or an ID of its own for a run without history. Read-only | That thread's harness |
 | `/root/.gemini` | Sessions, rendered or continued; the login; and the configuration that Bound writes: permissions, skills, further rules files, and the bridge with its token | That thread's harness |
+| `/run/bound/bin` | The guest baseline tools. Read-only | Every guest |
 | `/home/user`, `/tmp` | Shared directories | Every guest |
+| `/data` | The harness guest's data disk, holding every thread's layer | No harness |
 
 ### 4.5 Backend interface
 
