@@ -3,6 +3,7 @@ import {
 	COMPLETED_AUX_INVOKE_TTL_MS,
 	extractAuxInvokeRefs,
 	prunePersistedAuxInvokes,
+	reconcileActiveAuxInvokes,
 	reducePendingAuxInvokes,
 } from "../aux-invoke-cards";
 
@@ -362,5 +363,53 @@ describe("prunePersistedAuxInvokes", () => {
 	it("returns the same array when nothing is persisted", () => {
 		const pending = [running];
 		expect(prunePersistedAuxInvokes(pending, new Set(["other"]))).toBe(pending);
+	});
+});
+
+describe("reconcileActiveAuxInvokes (#1063)", () => {
+	const running = {
+		callId: "c1",
+		threadId: THREAD,
+		agentName: "scout",
+		status: "running" as const,
+	};
+	const completed = {
+		callId: "c2",
+		threadId: THREAD2,
+		agentName: "auditor",
+		status: "completed" as const,
+		completedAt: 1000,
+	};
+
+	it("drops a running card an empty snapshot does not name (restarted daemon)", () => {
+		expect(reconcileActiveAuxInvokes([running], [])).toEqual([]);
+	});
+
+	it("drops a running card whose aux:completed was missed, keeping completed cards", () => {
+		const other = { thread_id: THREAD2, call_id: "c9", agent_name: "other" };
+		expect(reconcileActiveAuxInvokes([running, completed], [other])).toEqual([
+			completed,
+			{ callId: "c9", threadId: THREAD2, agentName: "other", status: "running" },
+		]);
+	});
+
+	it("keeps a still-active card without duplicating it", () => {
+		const pending = [running];
+		const next = reconcileActiveAuxInvokes(pending, [
+			{ thread_id: THREAD, call_id: "c1", agent_name: "scout" },
+		]);
+		expect(next).toBe(pending);
+	});
+
+	it("adds an active run with no card yet and ignores runs without call_id", () => {
+		expect(
+			reconcileActiveAuxInvokes(
+				[],
+				[
+					{ thread_id: THREAD, call_id: "c1", agent_name: "scout" },
+					{ thread_id: THREAD2, agent_name: "legacy" },
+				],
+			),
+		).toEqual([running]);
 	});
 });

@@ -706,6 +706,68 @@ describe("LineView — live WS events and polling", () => {
 		expect(target.querySelector("[data-aux-call-id]")).toBeNull();
 	});
 
+	describe("aux:active subscribe snapshot (#1063)", () => {
+		const PARENT = "thread-abc-1234567890";
+		const run = {
+			thread_id: "aux-thread-1",
+			parent_thread_id: PARENT,
+			agent_name: "implementer",
+			call_id: "call-aux-1",
+		};
+
+		async function startRunningCard(): Promise<HTMLElement> {
+			const { target } = await mountView({ thread: thread(), messages: [] });
+			receive(requireDom(), { type: "aux:started", data: run });
+			await dom?.settle();
+			expect(target.querySelectorAll('[data-aux-call-id="call-aux-1"]')).toHaveLength(1);
+			return target;
+		}
+
+		it("clears a running card on reconnect to a restarted server", async () => {
+			const target = await startRunningCard();
+			// A restarted daemon has no runs in memory: it replays nothing but the empty set.
+			receive(requireDom(), {
+				type: "thread:status",
+				...status({ active: false }),
+			});
+			receive(requireDom(), { type: "aux:active", thread_id: PARENT, runs: [] });
+			await dom?.settle();
+			expect(target.querySelector('[data-aux-call-id="call-aux-1"]')).toBeNull();
+		});
+
+		it("clears a running card whose aux:completed was missed across a reconnect", async () => {
+			const target = await startRunningCard();
+			// The run finished while the socket was down; the snapshot names only a newer run.
+			const other = {
+				...run,
+				thread_id: "aux-thread-2",
+				call_id: "call-aux-2",
+				agent_name: "scout",
+			};
+			receive(requireDom(), { type: "aux:started", data: other });
+			receive(requireDom(), { type: "aux:active", thread_id: PARENT, runs: [other] });
+			await dom?.settle();
+			expect(target.querySelector('[data-aux-call-id="call-aux-1"]')).toBeNull();
+			expect(target.querySelectorAll('[data-aux-call-id="call-aux-2"]')).toHaveLength(1);
+		});
+
+		it("keeps a still-active card without a duplicate on reconnect", async () => {
+			const target = await startRunningCard();
+			// Reconnect replay: aux:started again, then the snapshot naming it.
+			receive(requireDom(), { type: "aux:started", data: run });
+			receive(requireDom(), { type: "aux:active", thread_id: PARENT, runs: [run] });
+			await dom?.settle();
+			expect(target.querySelectorAll('[data-aux-call-id="call-aux-1"]')).toHaveLength(1);
+		});
+
+		it("ignores a snapshot for a different thread", async () => {
+			const target = await startRunningCard();
+			receive(requireDom(), { type: "aux:active", thread_id: "other-parent", runs: [] });
+			await dom?.settle();
+			expect(target.querySelectorAll('[data-aux-call-id="call-aux-1"]')).toHaveLength(1);
+		});
+	});
+
 	it("renders streaming text in the thinking row while the agent is active", async () => {
 		// streamingText is shown by MessageList only inside the `waiting ||
 		// isAgentActive` thinking row; drive the agent active via status first.

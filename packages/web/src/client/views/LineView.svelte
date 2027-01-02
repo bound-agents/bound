@@ -28,6 +28,7 @@
 	import {
 		type PendingAuxInvoke,
 		prunePersistedAuxInvokes,
+		reconcileActiveAuxInvokes,
 		reducePendingAuxInvokes,
 	} from "../lib/aux-invoke-cards";
 	import { client, connectWebSocket, subscribeToThread, wsEvents } from "../lib/bound";
@@ -370,6 +371,18 @@
 	const unsubscribeWs = wsEvents.subscribe((events) => {
 		if (events.length === 0) return;
 		const last = events[events.length - 1];
+		if (last?.type === "aux:active" && typeof last.data === "object" && last.data !== null) {
+			// Subscribe snapshot (#1063): running cards it does not name lost their
+			// `aux:completed` to a reconnect gap or a daemon restart.
+			const snapshot = last.data as {
+				thread_id?: string;
+				runs?: Array<{ thread_id: string; call_id?: string; agent_name?: string }>;
+			};
+			if (snapshot.thread_id === threadId && Array.isArray(snapshot.runs)) {
+				pendingAuxInvokes = reconcileActiveAuxInvokes(pendingAuxInvokes, snapshot.runs);
+			}
+			return;
+		}
 		if (
 			(last?.type === "aux:started" || last?.type === "aux:completed") &&
 			typeof last.data === "object" &&

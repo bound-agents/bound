@@ -35,6 +35,7 @@ client.on("context:debug", bridgeEvent("context:debug"));
 client.on("yard:execution", bridgeEvent("yard:execution"));
 client.on("aux:started", bridgeEvent("aux:started"));
 client.on("aux:completed", bridgeEvent("aux:completed"));
+client.on("aux:active", bridgeEvent("aux:active"));
 
 /** Connect the WebSocket. Safe to call multiple times. */
 export function connectWebSocket(): void {

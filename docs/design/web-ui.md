@@ -63,7 +63,7 @@
 `BoundClient` unwraps `{ type, data }` server frames (passing flat frames such as `thread:status` and `background:count` through directly). Views consume live frames through two paths:
 
 - **Direct `client.on(event, handler)` listeners** — used for high-frequency or typed per-thread frames in `LineView`, `SystemMap`, `McpServersView`, `McpChallengeCard`, and `McpElicitationCard`: `stream:chunk`, `thread:status`, `yard:execution`, `llm:refusal`, `llm:fallback`, `llm:rate_limit_parked`, `llm:rate_limit_park_cleared`, `mcp_challenges:updated`, `mcp_elicitations:updated`, and server `error` frames.
-- **`wsEvents` Svelte store (`lib/bound.ts`)** — bridges `message:created`, `file:updated`, `context:debug`, `yard:execution`, `aux:started`, and `aux:completed` into a reactive `WebSocketMessage[]` ring buffer capped at `WS_EVENT_BUFFER_CAP = 100` so long-lived tabs on active threads do not copy unbounded arrays on each push.
+- **`wsEvents` Svelte store (`lib/bound.ts`)** — bridges `message:created`, `file:updated`, `context:debug`, `yard:execution`, `aux:started`, `aux:completed`, and `aux:active` into a reactive `WebSocketMessage[]` ring buffer capped at `WS_EVENT_BUFFER_CAP = 100` so long-lived tabs on active threads do not copy unbounded arrays on each push. `LineView` applies each subscribe-time `aux:active` snapshot with `reconcileActiveAuxInvokes` (`lib/aux-invoke-cards.ts`), dropping running aux cards the snapshot does not name so a reconnect or daemon restart never leaves a stale Running card.
 
 ### SWR Client Cache, Polling, and Race Guards
 

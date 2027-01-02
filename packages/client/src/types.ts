@@ -1039,6 +1039,22 @@ export interface BoundClientEvents {
 		parent_thread_id: string;
 		call_id?: string;
 	}) => void;
+	/**
+	 * The aux runs still executing under a thread, sent on every subscribe
+	 * (empty included) so a reconnecting client drops cards whose
+	 * `aux:completed` it missed (#1063).
+	 */
+	"aux:active": (data: {
+		type: "aux:active";
+		thread_id: string;
+		runs: Array<{
+			thread_id: string;
+			parent_thread_id: string;
+			agent_name: string;
+			call_id?: string;
+			background?: boolean;
+		}>;
+	}) => void;
 	"yard:execution": (data: YardExecutionEvent) => void;
 	/** A classified model refusal on a thread (#391), broadcast live to its subscribers. */
 	"llm:refusal": (data: LlmRefusalEvent) => void;

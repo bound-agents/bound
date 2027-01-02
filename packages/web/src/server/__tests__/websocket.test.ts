@@ -2597,4 +2597,27 @@ describe("subscribe replays live thread state (#694)", () => {
 		expect(frames(second, "aux:started")).toHaveLength(0);
 		handler.cleanup();
 	});
+
+	it("sends the full active aux set on subscribe, empty included (#1063)", () => {
+		const { eventBus, handler, open, subscribe, frames } = setup();
+		const idle = open();
+		subscribe(idle, "t-1");
+		expect(frames(idle, "aux:active")).toEqual([
+			{ type: "aux:active", thread_id: "t-1", runs: [] },
+		]);
+
+		const started = {
+			thread_id: "child-1",
+			parent_thread_id: "t-1",
+			agent_name: "scout",
+			call_id: "call-1",
+		};
+		eventBus.emit("aux:started", started);
+		const busy = open();
+		subscribe(busy, "t-1");
+		expect(frames(busy, "aux:active")).toEqual([
+			{ type: "aux:active", thread_id: "t-1", runs: [started] },
+		]);
+		handler.cleanup();
+	});
 });

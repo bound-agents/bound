@@ -28,12 +28,13 @@ async function waitForNoWebSocketMessages(
 ): Promise<void> {
 	await Bun.sleep(quietMs);
 	// The per-connection capability frame sent on open is not thread traffic,
-	// nor is the subscribed thread's own status seed (#694).
+	// nor are the subscribed thread's own status (#694) and active-aux (#1063) seeds.
 	const threadMessages = messages.filter(
 		(m) =>
 			m.type !== "session:capabilities" &&
 			m.type !== "session:welcome" &&
-			m.type !== "thread:status",
+			m.type !== "thread:status" &&
+			m.type !== "aux:active",
 	);
 	if (threadMessages.length > 0) {
 		throw new Error(`Expected no ${description}; received: ${JSON.stringify(threadMessages)}`);

@@ -1124,9 +1124,14 @@ export function createWebSocketHandler(config: WebSocketHandlerConfig): WebSocke
 			for (const event of activeYardExecutions.forThread(msg.thread_id)) {
 				conn.ws.send(JSON.stringify({ type: "yard:execution", ...event }));
 			}
-			for (const data of activeAux.get(msg.thread_id)?.values() ?? []) {
+			const auxRuns = [...(activeAux.get(msg.thread_id)?.values() ?? [])];
+			for (const data of auxRuns) {
 				conn.ws.send(JSON.stringify({ type: "aux:started", data }));
 			}
+			// The full active set, empty included (#1063): a client that missed
+			// `aux:completed` (or reconnected to a restarted daemon) drops any
+			// running card this snapshot does not name.
+			conn.ws.send(JSON.stringify({ type: "aux:active", thread_id: msg.thread_id, runs: auxRuns }));
 		}
 
 		// Seed the background-tool count for the newly subscribed thread. Always send

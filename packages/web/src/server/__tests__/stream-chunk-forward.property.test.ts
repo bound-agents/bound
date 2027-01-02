@@ -32,8 +32,10 @@ class MockWebSocket {
 		// The per-connection capability frame sent on open is not a stream chunk.
 		if ((parsed as { type?: unknown }).type === "session:capabilities") return;
 		if ((parsed as { type?: unknown }).type === "session:welcome") return;
-		// Subscribe seeds the thread's current status (#694); not a stream chunk.
-		if ((parsed as { type?: unknown }).type === "thread:status") return;
+		// Subscribe seeds the thread's current status (#694) and active aux set
+		// (#1063); neither is a stream chunk.
+		const type = (parsed as { type?: unknown }).type;
+		if (type === "thread:status" || type === "aux:active") return;
 		this.messages.push(parsed);
 	}
 }

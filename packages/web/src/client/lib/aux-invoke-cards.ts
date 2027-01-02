@@ -173,6 +173,36 @@ export function reducePendingAuxInvokes(
 }
 
 /**
+ * Applies the server's active-run snapshot for a parent thread (`aux:active`,
+ * sent on every subscribe). A `running` entry the snapshot does not name lost
+ * its `aux:completed` to a reconnect gap or a daemon restart, so it is dropped
+ * (#1063); named runs are kept in place or added once. `completed` entries are
+ * untouched: they are already waiting on their persisted row.
+ */
+export function reconcileActiveAuxInvokes(
+	pending: PendingAuxInvoke[],
+	runs: ReadonlyArray<{ thread_id: string; call_id?: string; agent_name?: string }>,
+): PendingAuxInvoke[] {
+	const active = runs.filter(
+		(r): r is { thread_id: string; call_id: string; agent_name: string } =>
+			typeof r.call_id === "string" && typeof r.agent_name === "string",
+	);
+	const activeIds = new Set(active.map((r) => r.call_id));
+	const kept = pending.filter((p) => p.status !== "running" || activeIds.has(p.callId));
+	const known = new Set(kept.map((p) => p.callId));
+	const added = active
+		.filter((r) => !known.has(r.call_id))
+		.map((r): PendingAuxInvoke => ({
+			callId: r.call_id,
+			threadId: r.thread_id,
+			agentName: r.agent_name,
+			status: "running",
+		}));
+	if (added.length === 0 && kept.length === pending.length) return pending;
+	return [...kept, ...added];
+}
+
+/**
  * Drops pending invokes whose `tool_use` has been persisted (the persisted row
  * renders its own card, so the same call never shows twice) and completed
  * invokes held longer than `ttlMs`.
