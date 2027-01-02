@@ -181,6 +181,46 @@ describe("probeOrVoidExternalWake", () => {
 	});
 });
 
+describe("void rows follow their task's soft deletion (R-ET215)", () => {
+	function task(id: string): void {
+		db.run(
+			"INSERT INTO tasks (id, type, status, trigger_spec, created_at, modified_at, allow_fallback) VALUES (?, 'deferred', 'pending', '{}', ?, ?, 0)",
+			[id, T0, T0],
+		);
+	}
+	function taskLink(wakeId: string, state: string, taskId: string): void {
+		db.run(
+			"INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, claimed_at, task_id) VALUES (?, 'th', ?, ?, ?, ?)",
+			[wakeId, STARTER, state, T0, taskId],
+		);
+	}
+
+	it("deletes only the voided rows of the soft-deleted task", () => {
+		task("task-1");
+		task("task-2");
+		probeOrVoidExternalWake(db, { wakeId: "v1", taskId: "task-1", now: T0 });
+		probeOrVoidExternalWake(db, { wakeId: "v2", taskId: "task-2", now: T0 });
+		for (const state of ["claimed", "open", "finished", "refused"]) {
+			taskLink(`k-${state}`, state, "task-1");
+		}
+		db.run("UPDATE tasks SET status = 'cancelled' WHERE id = 'task-1'");
+		expect(readExternalWakeTurn(db, "v1")?.state).toBe("voided");
+		db.run("UPDATE tasks SET deleted = 1 WHERE id = 'task-1'");
+		expect(readExternalWakeTurn(db, "v1")).toBeNull();
+		expect(readExternalWakeTurn(db, "v2")?.state).toBe("voided");
+		for (const state of ["claimed", "open", "finished", "refused"]) {
+			expect(readExternalWakeTurn(db, `k-${state}`)?.state).toBe(state);
+		}
+	});
+
+	it("keeps void rows through a hard delete of the task row", () => {
+		task("task-1");
+		probeOrVoidExternalWake(db, { wakeId: "v1", taskId: "task-1", now: T0 });
+		db.run("DELETE FROM tasks WHERE id = 'task-1'");
+		expect(readExternalWakeTurn(db, "v1")?.state).toBe("voided");
+	});
+});
+
 describe("external_wake_turns migration to the voided state", () => {
 	it("rebuilds an older table whose CHECK lacks 'voided', keeping rows and the retention trigger", () => {
 		const old = new Database(":memory:");

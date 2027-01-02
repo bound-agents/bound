@@ -18,6 +18,7 @@ import {
 	EXTERNAL_WAKE_ANSWER_TTL_MS,
 	EXTERNAL_WAKE_ERASED_REASON,
 	EXTERNAL_WAKE_STALE_REASON,
+	EXTERNAL_WAKE_TASK_DELETED_REASON,
 	EXTERNAL_WAKE_TASK_LIVE_REASON,
 	type ExecutorRunPolicy,
 	type ExecutorRunResult,
@@ -46,6 +47,7 @@ import {
 	INTAKE_AWAITING_SYNC_LAST_ERROR,
 	INTAKE_MAX_AGE_MS,
 	interruptExternalWakeTurn,
+	isExternalWakeTaskDeleted,
 	isHostFresh,
 	isMcpToolDisabled,
 	LOCAL_WORK_TARGET,
@@ -2474,14 +2476,27 @@ export class RelayProcessor {
 				!erased && classified.form === "external" && classified.value.task_id
 					? findOtherLiveTaskWake(this.db, classified.value.task_id, entry.id)
 					: null;
-			const check = otherTaskWake
+			// #1085 R-ET215: a wake of a task soft-deleted here is refused, so removing the task's
+			// void rows with it can never let a later copy of a voided wake start (R-ET192).
+			const taskDeleted =
+				!erased &&
+				classified.form === "external" &&
+				classified.value.task_id !== undefined &&
+				classified.value.task_id !== null &&
+				isExternalWakeTaskDeleted(this.db, classified.value.task_id);
+			const check = taskDeleted
 				? {
-						error: "external wake refused: another wake of this task is live here",
-						reason: EXTERNAL_WAKE_TASK_LIVE_REASON,
+						error: "external wake refused: its task was deleted on this host",
+						reason: EXTERNAL_WAKE_TASK_DELETED_REASON,
 					}
-				: !erased && classified.form === "external"
-					? checkExternalWake(this.db, classified.value, this.logger)
-					: null;
+				: otherTaskWake
+					? {
+							error: "external wake refused: another wake of this task is live here",
+							reason: EXTERNAL_WAKE_TASK_LIVE_REASON,
+						}
+					: !erased && classified.form === "external"
+						? checkExternalWake(this.db, classified.value, this.logger)
+						: null;
 			// #1085 piece 14f: a wake that passed every check goes to this host's provider, with
 			// the claim that lets openExternalTurn acknowledge it. No answer is written here.
 			const provider = this.externalTurnProvider;

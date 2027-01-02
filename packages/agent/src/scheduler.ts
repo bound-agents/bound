@@ -59,6 +59,12 @@ import { createAdvisory, hasAdvisoryWithTitle } from "./advisories";
 import type { MainAgentLoop } from "./agent-loop";
 import { buildConsolidationContext } from "./consolidation-context";
 import { foldEventWakeup } from "./event-payload";
+import {
+	type ExternalWakeEvictionDecision,
+	type ExternalWakeEvictionProbe,
+	parseTaskExternalWakeMark,
+	type TaskExternalWakeMark,
+} from "./external-wake-eviction";
 import { reportFriction } from "./friction";
 import { buildHeartbeatContext, runHeartbeatValidations } from "./heartbeat-context";
 import {
@@ -233,6 +239,33 @@ export const EVICTION_SELECTOR_SQL = `SELECT t.*
 		   OR COALESCE(h.modified_at, h.online_at) < ?
 		   OR t.heartbeat_at < ?
 	   )`;
+
+/** The selector's bind values for a pass at `nowMs`. */
+function evictionThresholds(nowMs: number): [string, string, string] {
+	return [
+		new Date(nowMs - EVICTION_TIMEOUT).toISOString(),
+		new Date(nowMs - HOST_OFFLINE_TIMEOUT).toISOString(),
+		new Date(nowMs - ORPHAN_HEARTBEAT_TIMEOUT).toISOString(),
+	];
+}
+
+/**
+ * #1085 R-ET179: the eviction rule for one task, the same statement and thresholds as
+ * {@link EVICTION_SELECTOR_SQL}, read from this host's own copies of the task and host rows.
+ */
+export function isTaskEvictable(
+	db: AppContext["db"],
+	taskId: string,
+	nowMs: number = Date.now(),
+): boolean {
+	return (
+		db
+			.query<{ id: string }, [string, string, string, string]>(
+				`${EVICTION_SELECTOR_SQL} AND t.id = ?`,
+			)
+			.get(...evictionThresholds(nowMs), taskId) !== null
+	);
+}
 const CRON_THREAD_ROTATION_THRESHOLD = 200;
 /** How long a due usage-limit resume waits for its thread row before a notice (#974). */
 export const RESUME_WAIT_NOTICE_MS = 24 * 60 * 60 * 1000;
@@ -1178,6 +1211,11 @@ export interface SchedulerConfig {
 	 * occurrence. Absent: task loops get no hook and run exactly as before.
 	 */
 	externalTurnDeps?: TaskExternalTurnDeps;
+	/**
+	 * #1085 R-ET178: asks the route host what became of the external wake a running task's
+	 * mark names before that task is evicted. Absent: a marked task is evicted as before.
+	 */
+	externalWakeEvictionProbe?: ExternalWakeEvictionProbe;
 }
 
 /** Client-tool surface of a workspace session, as resolved for one thread (#697). */
@@ -1229,6 +1267,10 @@ export class Scheduler {
 	private startupDeliveriesListed = false;
 	/** Usage-limit resumes this host must neither run nor write (#974). */
 	private heldResumes = new Set<string>();
+	/** #1085 R-ET203: eviction questions in flight, by task id. */
+	private externalWakeProbes = new Map<string, Promise<void>>();
+	/** #1085 R-ET185: tasks held under R-ET184 whose hold was already reported. */
+	private externalWakeHeld = new Set<string>();
 	/** Time waited per held resume, and when its thread row was first seen. */
 	private resumeWaits = new Map<string, number>();
 	private resumeThreadSeenAt = new Map<string, number>();
@@ -1677,145 +1719,37 @@ export class Scheduler {
 			);
 		}
 
-		// (b) Evict crashed running tasks
-		const evictionTime = new Date(now.getTime() - EVICTION_TIMEOUT).toISOString();
-		const hostOfflineThreshold = new Date(now.getTime() - HOST_OFFLINE_TIMEOUT).toISOString();
-		const orphanThreshold = new Date(now.getTime() - ORPHAN_HEARTBEAT_TIMEOUT).toISOString();
+		// (b) Evict crashed running tasks. #1085 R-ET178: a task whose record carries an
+		// external wake mark is asked about first; none of its runs starts while the question is
+		// in flight (R-ET203), since it stays `running` until the answer is applied.
 		const tasksToEvict = (
 			this.ctx.db
 				.query<Task, [string, string, string]>(EVICTION_SELECTOR_SQL)
-				.all(evictionTime, hostOfflineThreshold, orphanThreshold) as Task[]
-		).filter((task) => !this.heldResumes.has(task.id));
+				.all(...evictionThresholds(now.getTime())) as Task[]
+		).filter((task) => !this.heldResumes.has(task.id) && !this.externalWakeProbes.has(task.id));
+		const probe = this.config.externalWakeEvictionProbe;
+		const unmarked: Task[] = [];
+		for (const task of tasksToEvict) {
+			const mark = probe ? parseTaskExternalWakeMark(task.external_wake) : null;
+			if (probe && mark && typeof task.external_wake === "string") {
+				this.askBeforeEviction(probe, task, mark, task.external_wake);
+			} else {
+				unmarked.push(task);
+			}
+		}
 
-		if (tasksToEvict.length > 0) {
+		if (unmarked.length > 0) {
 			this.ctx.logger.warn("[scheduler] Evicting crashed tasks", {
-				count: tasksToEvict.length,
-				tasks: tasksToEvict.map((t) => ({
+				count: unmarked.length,
+				tasks: unmarked.map((t) => ({
 					id: t.id,
 					triggerSpec: t.trigger_spec,
 					type: t.type,
 					consecutiveFailures: (t.consecutive_failures ?? 0) + 1,
 				})),
 			});
-
 			const nowMs = Date.now();
-
-			for (const task of tasksToEvict) {
-				try {
-					const newConsecutiveFailures = (task.consecutive_failures ?? 0) + 1;
-					let nextRunAtIso: string | null = null;
-
-					const committed = withTx(
-						this.ctx.db,
-						() => {
-							// Per-type next_run_at computation (reads and computation happen here; they're inside the tx).
-							switch (task.type) {
-								case "cron": {
-									if (task.trigger_spec) {
-										try {
-											const cronExpr = extractCronExpression(task.trigger_spec);
-											nextRunAtIso = computeNextRunAt(cronExpr, new Date()).toISOString();
-										} catch (e) {
-											this.ctx.logger.error(
-												"[scheduler] Failed to compute next cron time during eviction",
-												{
-													error: formatError(e),
-													taskId: task.id,
-												},
-											);
-											nextRunAtIso = null;
-										}
-									}
-									break;
-								}
-
-								case "heartbeat":
-								case "consolidation": {
-									nextRunAtIso = computeHeartbeatNextRunAt(task, this.lastUserInteractionAt);
-									break;
-								}
-
-								case "event": {
-									// The durable spool is the sole intake store, drained by
-									// buildEventWakeupContent's claim/ack, so a failed event task does
-									// not self-rearm on a backlog count.
-									nextRunAtIso = null;
-									break;
-								}
-
-								case "deferred": {
-									// R-LR3 deferred-task parity with retryDeferredTask's linear backoff.
-									// RFC formula: now + DEFERRED_RETRY_BACKOFF_MS_DEFAULT * (consecutive_failures + 1).
-									// The (consecutive_failures + 1) here is `newConsecutiveFailures` — the value
-									// we are about to write. Capped at DEFERRED_MAX_RETRIES so deferred tasks that
-									// continue to fail eventually park at status='failed' permanently.
-									if (newConsecutiveFailures > DEFERRED_MAX_RETRIES) {
-										// Don't reschedule — leave as failed permanently; recovery clears claim only.
-										nextRunAtIso = null;
-									} else {
-										nextRunAtIso = new Date(
-											nowMs + DEFERRED_RETRY_BACKOFF_MS_DEFAULT * newConsecutiveFailures,
-										).toISOString();
-									}
-									break;
-								}
-
-								default: {
-									this.ctx.logger.error("[scheduler] eviction: unknown task type", {
-										taskId: task.id,
-										type: task.type,
-									});
-									// Don't write — let the throw bubble up and roll back the (empty) transaction.
-									throw new Error(`Unknown task type: ${task.type}`);
-								}
-							}
-
-							// Single updateRowIf — emits exactly one change_log entry. CAS precondition gates on
-							// status='running' so a concurrent local write losing the lease can't double-evict.
-							return updateRowIf(
-								this.ctx.db,
-								"tasks",
-								task.id,
-								{ status: "running" },
-								{
-									status: "pending",
-									error: EVICTION_ERROR,
-									consecutive_failures: newConsecutiveFailures,
-									next_run_at: nextRunAtIso,
-									claimed_by: null,
-									claimed_at: null,
-									lease_id: null,
-								},
-								this.ctx.siteId,
-								{ taskWrite: "lease-end" },
-							);
-						},
-						{ immediate: true },
-					);
-
-					if (committed) {
-						// Failure-advisory trigger AFTER commit (invariant #6: events after commit).
-						if (newConsecutiveFailures === task.alert_threshold) {
-							this.triggerFailureAdvisory(task, EVICTION_ERROR, newConsecutiveFailures);
-						}
-					} else {
-						// CAS lost: the agent loop's completion path already won the race
-						// and transitioned status='running' → 'completed'. Do NOT trample
-						// the result row with a phantom eviction error.
-						this.ctx.logger.info(
-							"[scheduler] Eviction CAS lost — task already completed before reaper ran",
-							{ taskId: task.id, type: task.type, triggerSpec: task.trigger_spec },
-						);
-					}
-				} catch (err) {
-					this.ctx.logger.error("[scheduler] eviction failed for task; continuing batch", {
-						taskId: task.id,
-						type: task.type,
-						error: err instanceof Error ? err.message : String(err),
-					});
-					// Do not rethrow; continue to next task in the batch
-				}
-			}
+			for (const task of unmarked) this.evictTask(task, nowMs);
 		}
 
 		// (c) Heal stuck rows in terminal state with stale next_run_at.
@@ -1829,6 +1763,304 @@ export class Scheduler {
 			this.lastUserInteractionAt,
 			this.heldResumes,
 		);
+	}
+
+	/** The `next_run_at` an evicted or finished run leaves, per task type. Throws on an unknown type. */
+	private evictionNextRunAt(task: Task, consecutiveFailures: number, nowMs: number): string | null {
+		switch (task.type) {
+			case "cron": {
+				if (!task.trigger_spec) return null;
+				try {
+					const cronExpr = extractCronExpression(task.trigger_spec);
+					return computeNextRunAt(cronExpr, new Date()).toISOString();
+				} catch (e) {
+					this.ctx.logger.error("[scheduler] Failed to compute next cron time during eviction", {
+						error: formatError(e),
+						taskId: task.id,
+					});
+					return null;
+				}
+			}
+			case "heartbeat":
+			case "consolidation":
+				return computeHeartbeatNextRunAt(task, this.lastUserInteractionAt);
+			case "event":
+				// The durable spool is the sole intake store, drained by
+				// buildEventWakeupContent's claim/ack, so a failed event task does
+				// not self-rearm on a backlog count.
+				return null;
+			case "deferred":
+				// R-LR3 deferred-task parity with retryDeferredTask's linear backoff:
+				// now + DEFERRED_RETRY_BACKOFF_MS_DEFAULT * (consecutive_failures + 1), where the
+				// caller passes the value about to be written. Past DEFERRED_MAX_RETRIES the task
+				// parks permanently; recovery clears the claim only.
+				if (consecutiveFailures > DEFERRED_MAX_RETRIES) return null;
+				return new Date(
+					nowMs + DEFERRED_RETRY_BACKOFF_MS_DEFAULT * consecutiveFailures,
+				).toISOString();
+			default:
+				this.ctx.logger.error("[scheduler] eviction: unknown task type", {
+					taskId: task.id,
+					type: task.type,
+				});
+				throw new Error(`Unknown task type: ${task.type}`);
+		}
+	}
+
+	/**
+	 * Evict one crashed running task. With `mark`, the write also requires that the copy
+	 * still carries that mark, and clears it (R-ET182).
+	 */
+	private evictTask(task: Task, nowMs: number, mark?: string): void {
+		try {
+			const newConsecutiveFailures = (task.consecutive_failures ?? 0) + 1;
+			const committed = withTx(
+				this.ctx.db,
+				() => {
+					const nextRunAtIso = this.evictionNextRunAt(task, newConsecutiveFailures, nowMs);
+					// Single updateRowIf — emits exactly one change_log entry. CAS precondition gates on
+					// status='running' so a concurrent local write losing the lease can't double-evict.
+					return updateRowIf(
+						this.ctx.db,
+						"tasks",
+						task.id,
+						{ status: "running", ...(mark !== undefined && { external_wake: mark, deleted: 0 }) },
+						{
+							status: "pending",
+							error: EVICTION_ERROR,
+							consecutive_failures: newConsecutiveFailures,
+							next_run_at: nextRunAtIso,
+							claimed_by: null,
+							claimed_at: null,
+							lease_id: null,
+							...(mark !== undefined && { external_wake: null }),
+						},
+						this.ctx.siteId,
+						{ taskWrite: "lease-end" },
+					);
+				},
+				{ immediate: true },
+			);
+
+			if (committed) {
+				// Failure-advisory trigger AFTER commit (invariant #6: events after commit).
+				if (newConsecutiveFailures === task.alert_threshold) {
+					this.triggerFailureAdvisory(task, EVICTION_ERROR, newConsecutiveFailures);
+				}
+			} else {
+				// CAS lost: the agent loop's completion path already won the race
+				// and transitioned status='running' → 'completed'. Do NOT trample
+				// the result row with a phantom eviction error.
+				this.ctx.logger.info(
+					"[scheduler] Eviction CAS lost — task already completed before reaper ran",
+					{ taskId: task.id, type: task.type, triggerSpec: task.trigger_spec },
+				);
+			}
+		} catch (err) {
+			this.ctx.logger.error("[scheduler] eviction failed for task; continuing batch", {
+				taskId: task.id,
+				type: task.type,
+				error: err instanceof Error ? err.message : String(err),
+			});
+			// Do not rethrow; continue to next task in the batch
+		}
+	}
+
+	/**
+	 * #1085 R-ET178, R-ET203: ask the route host about the marked task's wake. The task stays
+	 * `running` and out of every later pass's selection until the answer is applied.
+	 */
+	private askBeforeEviction(
+		probe: ExternalWakeEvictionProbe,
+		task: Task,
+		mark: TaskExternalWakeMark,
+		markRaw: string,
+	): void {
+		const question = (async () => {
+			let decision: ExternalWakeEvictionDecision;
+			try {
+				decision = await probe({ taskId: task.id, mark });
+			} catch (error) {
+				decision = { kind: "hold", reason: `probe failed: ${formatError(error)}` };
+			}
+			try {
+				this.applyEvictionDecision(task.id, mark, markRaw, decision);
+			} catch (error) {
+				this.ctx.logger.error("[scheduler] Applying an external wake eviction answer failed", {
+					taskId: task.id,
+					error: formatError(error),
+				});
+			}
+		})().finally(() => this.externalWakeProbes.delete(task.id));
+		this.externalWakeProbes.set(task.id, question);
+	}
+
+	private applyEvictionDecision(
+		taskId: string,
+		mark: TaskExternalWakeMark,
+		markRaw: string,
+		decision: ExternalWakeEvictionDecision,
+	): void {
+		const { db, logger } = this.ctx;
+		const current = findTaskById(db, taskId);
+		// R-ET186, R-ET197: a task cancelled, deleted, ended or re-marked meanwhile is left alone.
+		if (
+			!current ||
+			current.deleted === 1 ||
+			current.status !== "running" ||
+			current.external_wake !== markRaw
+		) {
+			this.externalWakeHeld.delete(taskId);
+			logger.info("[scheduler] External wake eviction answer ignored: the task changed", {
+				taskId,
+				decision: decision.kind,
+			});
+			return;
+		}
+		if (decision.kind === "hold") {
+			logger.warn("[scheduler] Task held running: its external wake was not answered for", {
+				taskId,
+				wakeId: mark.wakeId,
+				routeSiteId: mark.routeSiteId,
+				reason: decision.reason,
+			});
+			if (!this.externalWakeHeld.has(taskId)) {
+				this.externalWakeHeld.add(taskId);
+				this.reportExternalWakeHold(current, mark, decision.reason);
+			}
+			return;
+		}
+		this.externalWakeHeld.delete(taskId);
+		if (decision.kind === "evict") {
+			// The holder may have come back while the question was out.
+			if (!isTaskEvictable(db, taskId)) return;
+			logger.warn("[scheduler] Evicting a task whose external wake never started", {
+				taskId,
+				wakeId: mark.wakeId,
+				reason: decision.reason,
+			});
+			this.evictTask(current, Date.now(), markRaw);
+			return;
+		}
+		this.finishEndedExternalTurn(current, markRaw, decision);
+	}
+
+	/**
+	 * #1085 R-ET183, R-ET197, R-ET198, R-ET210, R-ET211: the wake's turn ended, so the
+	 * occurrence is finished (never run again) in the one write that clears the mark, only
+	 * while this host's copy still carries it. The result records the turn's ID, status and
+	 * final message ID.
+	 */
+	private finishEndedExternalTurn(
+		task: Task,
+		markRaw: string,
+		turn: { turnId: string | null; turnStatus: string | null; finalMessageId: string | null },
+	): void {
+		const succeeded = turn.turnStatus === "ok" || turn.turnStatus === "completed";
+		const failures = succeeded ? 0 : (task.consecutive_failures ?? 0) + 1;
+		const nowMs = Date.now();
+		const deferred = task.type === "deferred";
+		const error = succeeded ? null : `external turn ended: ${turn.turnStatus ?? "unknown"}`;
+		// R-ET211: an event listener re-arms as a native completion or failure does.
+		const nextRunAt = () =>
+			deferred
+				? null
+				: task.type === "event"
+					? getEventNextRunAt(this.ctx.db, task, succeeded, failures)
+					: this.evictionNextRunAt(task, failures, nowMs);
+		const committed = withTx(
+			this.ctx.db,
+			() =>
+				updateRowIf(
+					this.ctx.db,
+					"tasks",
+					task.id,
+					{ status: "running", external_wake: markRaw, deleted: 0 },
+					{
+						status: deferred ? (succeeded ? "completed" : "failed") : "pending",
+						result: JSON.stringify({
+							external_turn: {
+								turn_id: turn.turnId,
+								status: turn.turnStatus,
+								final_message_id: turn.finalMessageId,
+							},
+						}),
+						error,
+						consecutive_failures: failures,
+						run_count: (task.run_count ?? 0) + 1,
+						last_run_at: new Date(nowMs).toISOString(),
+						next_run_at: nextRunAt(),
+						claimed_by: null,
+						claimed_at: null,
+						lease_id: null,
+						external_wake: null,
+					},
+					this.ctx.siteId,
+					{ taskWrite: "lease-end" },
+				),
+			{ immediate: true },
+		);
+		this.ctx.logger.info("[scheduler] Finished a task whose external turn ended elsewhere", {
+			taskId: task.id,
+			turnId: turn.turnId,
+			turnStatus: turn.turnStatus,
+			committed,
+		});
+		if (committed && error && failures === task.alert_threshold) {
+			this.triggerFailureAdvisory(task, error, failures);
+		}
+		// R-ET185: the hold report (and any earlier failure advisory) ends with a successful finish.
+		if (committed && succeeded) {
+			try {
+				closeTaskFailureAdvisory(this.ctx.db, this.ctx.siteId, task.id, {
+					mayExist:
+						(task.consecutive_failures ?? 0) >= (task.alert_threshold ?? 1) &&
+						!isConnectivityFailure(task.error ?? ""),
+					eventBus: this.ctx.eventBus,
+				});
+			} catch (advisoryError) {
+				this.ctx.logger.warn("[scheduler] Failed to close task failure advisory", {
+					taskId: task.id,
+					error: formatError(advisoryError),
+				});
+			}
+		}
+	}
+
+	/** #1085 R-ET185: the one report of a task first held under R-ET184. */
+	private reportExternalWakeHold(task: Task, mark: TaskExternalWakeMark, reason: string): void {
+		const running = reason === "running";
+		try {
+			raiseTaskFailureAdvisory(
+				this.ctx.db,
+				this.ctx.siteId,
+				{ id: task.id, thread_id: task.thread_id ?? null },
+				{
+					title: running
+						? "Task held running: its route host reports the external turn is still running"
+						: "Task held running: its external wake's route host has not answered",
+					detail: `Task ${task.id} stopped heartbeating, but its run sent external wake ${mark.wakeId} to ${mark.routeSiteId} (${reason.slice(0, 200)}). It stays running and is asked about again at each eviction pass.`,
+					action: running
+						? "No action needed unless the turn runs far longer than expected; the task finishes when the route host reports the turn ended."
+						: "Check that the route host is online and runs a release that answers external_wake_probe.",
+					impact: running
+						? "The task does not run again until its external turn ends."
+						: "The task does not run again until the route host answers.",
+					evidence: JSON.stringify({
+						taskId: task.id,
+						wakeId: mark.wakeId,
+						routeSiteId: mark.routeSiteId,
+						reason: reason.slice(0, 200),
+					}),
+				},
+				this.ctx.eventBus,
+			);
+		} catch (error) {
+			this.ctx.logger.error("[scheduler] Failed to report a held task", {
+				taskId: task.id,
+				error: formatError(error),
+			});
+		}
 	}
 
 	private phase1Schedule(): void {

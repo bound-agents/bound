@@ -840,6 +840,33 @@ describe("RelayProcessor - handleNotifyWakeup", () => {
 		expectRefused(id, emitted, /unsupported/);
 	});
 
+	// #1085 R-ET215: a wake of a task soft-deleted here is refused, so the void row the task
+	// deletion removes can never let a later copy start (R-ET192).
+	it("refuses a task wake whose task is soft-deleted here, even after its void row is gone", async () => {
+		db.run(
+			"INSERT INTO tasks (id, type, status, trigger_spec, created_at, modified_at, allow_fallback) VALUES ('task-1', 'deferred', 'cancelled', '{}', 'x', 'x', 0)",
+		);
+		const wakeId = randomUUID();
+		db.run(
+			"INSERT INTO external_wake_turns (wake_id, thread_id, source_site, state, claimed_at, task_id) VALUES (?, 'thread-x', NULL, 'voided', 'x', 'task-1')",
+			[wakeId],
+		);
+		db.run("UPDATE tasks SET deleted = 1 WHERE id = 'task-1'");
+		expect(db.query("SELECT 1 FROM external_wake_turns WHERE wake_id = ?").get(wakeId)).toBeNull();
+		const { id, emitted } = await runWake({ ...externalWake(), task_id: "task-1" });
+		expectRefused(id, emitted, /task was deleted/);
+		const body = JSON.parse(readResponse(db, id, "error")?.payload ?? "{}");
+		expect(body.reason).toBe("task_deleted");
+	});
+
+	it("does not refuse a task wake whose task row is present and not deleted", async () => {
+		db.run(
+			"INSERT INTO tasks (id, type, status, trigger_spec, created_at, modified_at, allow_fallback) VALUES ('task-1', 'deferred', 'running', '{}', 'x', 'x', 0)",
+		);
+		const { id, emitted } = await runWake({ ...externalWake(), task_id: "task-1" });
+		expectRefused(id, emitted, /unsupported/);
+	});
+
 	// Piece 13 step 3: the refusal is recorded on the wake's link and sent again,
 	// unchanged, when the same wake arrives after its inbox row was pruned.
 	it("answers a repeated external wake with the recorded refusal", async () => {

@@ -13,6 +13,7 @@ import {
 } from "@bound/core";
 import type { Logger, Task } from "@bound/shared";
 import { formatError } from "@bound/shared";
+import { parseTaskExternalWakeMark } from "./external-wake-eviction";
 import {
 	DEFERRED_MAX_RETRIES,
 	getCronNextRunAt,
@@ -120,6 +121,25 @@ function recoveryAlert(task: Task, updates: Partial<Task>): string | null {
 }
 
 /**
+ * #1085 R-ET178, R-ET184: the task's mark names a wake this host sent whose outcome no run
+ * has taken. The wake may still run on the route host, so the task stays `running` and the
+ * eviction pass asks that host before anything runs it again.
+ */
+function holdsUntakenExternalWake(db: Database, task: Task): boolean {
+	// Only a task whose run started may have sent the wake; a `claimed` row is recovered.
+	if (task.status !== "running") return false;
+	const mark = parseTaskExternalWakeMark(task.external_wake);
+	if (!mark) return false;
+	// Raw read justification: one host-local, unsynced send record, by primary key.
+	const send = db
+		.query<{ outcome_taken_at: string | null }, [string]>(
+			"SELECT outcome_taken_at FROM external_wake_sends WHERE wake_id = ?",
+		)
+		.get(mark.wakeId);
+	return send !== null && (send.outcome_taken_at === null || send.outcome_taken_at === "");
+}
+
+/**
  * Recover this host's tasks after its previous process ended (#940). Runs at
  * boot, before the scheduler, so nothing here can still be running locally.
  *
@@ -140,6 +160,12 @@ export function recoverInterruptedTasks(db: Database, siteId: string, logger: Lo
 
 	const candidates: Array<{ task: Task; startedAt: string | null; spent?: boolean }> = [];
 	for (const task of listTasksHeldBySite(db, siteId)) {
+		if (holdsUntakenExternalWake(db, task)) {
+			logger.info("[recovery] Task left running: its external wake's outcome is untaken", {
+				taskId: task.id,
+			});
+			continue;
+		}
 		candidates.push({ task, startedAt: task.claimed_at });
 	}
 	// Tasks an earlier build returned to `pending` at an instant already spent here.

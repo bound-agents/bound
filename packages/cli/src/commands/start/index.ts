@@ -66,6 +66,7 @@ import {
 	subscribeMcpConfigSources,
 } from "./effective-mcp-config.js";
 import { startEventLoopWatchdog } from "./event-loop-watchdog.js";
+import { wireExternalWakeEviction } from "./external-wake-eviction-wiring.js";
 import {
 	initInference,
 	resolveGateApplyAdvertise,
@@ -777,6 +778,12 @@ async function bootNode(
 		resolveVaultKey: webSearchResolveVaultKey,
 	});
 	const topologyRole = resolveTopologyRole(appContext.optionalConfig);
+	// #1085 R-ET178, R-ET179: the route host's eviction rule and the scheduler's probe.
+	const externalWakeEvictionProbe = wireExternalWakeEviction(
+		appContext,
+		relayProcessor,
+		topologyRole,
+	);
 	const effectiveHubSiteId = topologyRole === "hub" ? appContext.siteId : (hubSiteId ?? null);
 	const agentLoopFactory = modelRouter
 		? createAgentLoopFactory(
@@ -1198,6 +1205,7 @@ async function bootNode(
 					serverResult.webServer?.wsRegistry,
 					resolveStartupHold(wsTransport, topologyRole === "spoke"),
 					"externalTurnDeps" in serverResult ? serverResult.externalTurnDeps : undefined,
+					externalWakeEvictionProbe,
 				),
 			)
 		: { schedulerHandle: null };

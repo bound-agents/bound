@@ -2,6 +2,7 @@
 
 import {
 	type ClientToolResolver,
+	type ExternalWakeEvictionProbe,
 	generateThreadTitle,
 	registerAdvisoryEventDelivery,
 	resolveModel,
@@ -92,6 +93,8 @@ export function initScheduler(
 	startupHold?: StartupHold,
 	/** #1085 S5e: the host's external-turn wiring, handed to each task run. */
 	externalTurnDeps?: ExternalTurnDeps,
+	/** #1085 R-ET178: asked before a task with an external wake mark is evicted. */
+	externalWakeEvictionProbe?: ExternalWakeEvictionProbe,
 ): SchedulerResult {
 	try {
 		seedHeartbeat(appContext.db, appContext.siteId);
@@ -189,6 +192,7 @@ export function initScheduler(
 			clientToolResolver: resolvers.clientToolResolver,
 			startupHold,
 			...(externalTurnDeps && { externalTurnDeps }),
+			...(externalWakeEvictionProbe && { externalWakeEvictionProbe }),
 		});
 		schedulerHandle = scheduler.start(30_000);
 		appContext.logger.info("[scheduler] Scheduler started (30s poll interval)");

@@ -51,11 +51,14 @@ function migrateExternalWakeTurnsVoided(db: Database): void {
 		)
 		.get();
 	if (!table || !/\bstate\s+IN\s*\(/i.test(table.sql) || table.sql.includes("'voided'")) return;
-	const trigger = db
-		.query<{ n: number }, []>(
-			"SELECT 1 AS n FROM sqlite_master WHERE type = 'trigger' AND name = 'external_wake_turns_thread_deleted'",
-		)
-		.get();
+	const hadTrigger = (name: string) =>
+		db
+			.query<{ n: number }, [string]>(
+				"SELECT 1 AS n FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+			)
+			.get(name) !== null;
+	const threadTrigger = hadTrigger("external_wake_turns_thread_deleted");
+	const taskTrigger = hadTrigger("external_wake_turns_task_deleted");
 	// Raw read justification: schema introspection for the table rebuild.
 	const info = db.query("PRAGMA table_info(external_wake_turns)").all() as Array<{ name: string }>;
 	const columns = info.map((c) => c.name);
@@ -73,13 +76,15 @@ function migrateExternalWakeTurnsVoided(db: Database): void {
 	const list = kept.join(", ");
 	db.transaction(() => {
 		db.run("DROP TRIGGER IF EXISTS external_wake_turns_thread_deleted");
+		db.run("DROP TRIGGER IF EXISTS external_wake_turns_task_deleted");
 		db.run("ALTER TABLE external_wake_turns RENAME TO external_wake_turns_pre_void");
 		db.run(EXTERNAL_WAKE_TURNS_DDL);
 		db.run(
 			`INSERT INTO external_wake_turns (${list}) SELECT ${list} FROM external_wake_turns_pre_void`,
 		);
 		db.run("DROP TABLE external_wake_turns_pre_void");
-		if (trigger) applyExternalWakeTurnsRetention(db);
+		if (threadTrigger) db.run(EXTERNAL_WAKE_TURNS_THREAD_TRIGGER);
+		if (taskTrigger) db.run(EXTERNAL_WAKE_TURNS_TASK_TRIGGER);
 	})();
 }
 
@@ -136,12 +141,22 @@ export function applyExternalWakeTurnsSchema(db: Database): void {
  * resend start a second turn. Wakes for a deleted thread are refused (step 5).
  * Needs `threads`.
  */
-export function applyExternalWakeTurnsRetention(db: Database): void {
-	db.run(`
+const EXTERNAL_WAKE_TURNS_THREAD_TRIGGER = `
 		CREATE TRIGGER IF NOT EXISTS external_wake_turns_thread_deleted
 		AFTER UPDATE OF deleted ON threads WHEN NEW.deleted = 1
 		BEGIN DELETE FROM external_wake_turns WHERE thread_id = NEW.id; END
-	`);
+	`;
+// #1085 R-ET215: a void row lives until its task is soft-deleted. Only `voided` rows go;
+// a later copy of the wake is refused at claim because its task is deleted.
+const EXTERNAL_WAKE_TURNS_TASK_TRIGGER = `
+		CREATE TRIGGER IF NOT EXISTS external_wake_turns_task_deleted
+		AFTER UPDATE OF deleted ON tasks WHEN NEW.deleted = 1
+		BEGIN DELETE FROM external_wake_turns WHERE task_id = NEW.id AND state = 'voided'; END
+	`;
+
+export function applyExternalWakeTurnsRetention(db: Database): void {
+	db.run(EXTERNAL_WAKE_TURNS_THREAD_TRIGGER);
+	db.run(EXTERNAL_WAKE_TURNS_TASK_TRIGGER);
 }
 
 function externalWakeLink(payload: string): { threadId: string; taskId: string | null } | null {
@@ -540,6 +555,21 @@ export const EXTERNAL_WAKE_STALE_REASON = "stale";
  * starting host gives its run up and never redirects it (a native route would run it twice).
  */
 export const EXTERNAL_WAKE_TASK_LIVE_REASON = "task_wake_live";
+
+/**
+ * #1085 R-ET215: `reason` for a task wake refused because its task is soft-deleted on the
+ * route host. The task's void rows go with it, so this refusal keeps a late copy of a
+ * voided wake from ever starting (R-ET192).
+ */
+export const EXTERNAL_WAKE_TASK_DELETED_REASON = "task_deleted";
+
+/** #1085 R-ET215: true when `taskId` names a task row soft-deleted on this host. */
+export function isExternalWakeTaskDeleted(db: Database, taskId: string): boolean {
+	const row = db
+		.query<{ deleted: number | null }, [string]>("SELECT deleted FROM tasks WHERE id = ?")
+		.get(taskId);
+	return row?.deleted === 1;
+}
 
 /**
  * Step 4 (D7), route host: an inbox wake that an erasure is about to delete is

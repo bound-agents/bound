@@ -454,18 +454,29 @@ describe("route host checks before accepting an external wake (step 5)", () => {
 
 // The plain refusal for a missing thread (no reason) relies on this: a link is removed
 // only by its thread's soft deletion, never by a hard delete or any other path, so a
-// resend after a reseed is still answered from its link and never starts a turn.
+// resend after a reseed is still answered from its link and never starts a turn. The
+// one other trigger (R-ET215) removes only `voided` rows of a soft-deleted task, whose
+// copies the claim-time deleted-task refusal answers instead.
 describe("external wake links are removed only by their thread's soft deletion", () => {
 	const links = () =>
 		(db.query("SELECT COUNT(*) AS n FROM external_wake_turns").get() as { n: number }).n;
 
-	it("has exactly one trigger that deletes links: the soft deletion of the thread", () => {
+	it("has exactly two triggers that delete links: thread soft deletion and task soft deletion of void rows", () => {
 		const triggers = db
 			.query<{ name: string }, []>(
-				"SELECT name FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%DELETE FROM external_wake_turns%'",
+				"SELECT name FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%DELETE FROM external_wake_turns%' ORDER BY name",
 			)
 			.all();
-		expect(triggers.map((t) => t.name)).toEqual(["external_wake_turns_thread_deleted"]);
+		expect(triggers.map((t) => t.name)).toEqual([
+			"external_wake_turns_task_deleted",
+			"external_wake_turns_thread_deleted",
+		]);
+		const taskTrigger = db
+			.query<{ sql: string }, []>(
+				"SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'external_wake_turns_task_deleted'",
+			)
+			.get();
+		expect(taskTrigger?.sql).toContain("state = 'voided'");
 	});
 
 	it("keeps a link through an edit and a hard delete of its thread; a resend is answered from it", async () => {

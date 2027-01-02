@@ -80,6 +80,11 @@ export {
 	resumeRunExternalTurn,
 	runExternalTurn,
 } from "./external-turn-runner";
+export {
+	createExternalWakeEvictionProbe,
+	createPeerExternalWakeProbeAsker,
+	type ExternalWakeEvictionProbe,
+} from "./external-wake-eviction";
 export { createCallerDocumentSource, createCallerFs } from "./file-access";
 export { trackFilePath } from "./file-thread-tracker";
 export { type ForegroundAuxRecovery, recoverForegroundAuxErrands } from "./foreground-aux-recovery";
@@ -213,7 +218,7 @@ export {
 	relayHostRouteKey,
 } from "./relay-stream$";
 export { resolveSatelliteUserIds } from "./satellite-principal";
-export { Scheduler, type SchedulerClientToolResolution } from "./scheduler";
+export { isTaskEvictable, Scheduler, type SchedulerClientToolResolution } from "./scheduler";
 export { seedBundledSkills } from "./seed-skills";
 export { extractSummaryAndMemories } from "./summary-extraction";
 export { createSummaryFailoverBackend } from "./summary-failover";

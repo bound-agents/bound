@@ -22,4 +22,4 @@ export const SCHEMA_MIGRATION_SOURCES = [
  * migration change can reuse an old fingerprint.
  */
 export const SCHEMA_MIGRATION_FINGERPRINT =
-	"94d9b380a55e48c8b4cf6f596add8b3a783eeb35921b3b56a4fac728cd4e7eaf";
+	"bedb808a902914fb86fa906c923e87eb30128b7938204b68b658ed7b07d0a2e0";
