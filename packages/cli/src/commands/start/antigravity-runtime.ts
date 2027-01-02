@@ -14,12 +14,15 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
 	AgyBridge,
+	type AgyBridgeTurn,
 	type AgyGuestExecutor,
 	AgyHarnessGuest,
+	type AgyTurnDispatcher,
 	agyGuestExecutorOptions,
 	agyLoginBundleTexts,
 	createAgyWakeHandler,
 	type RelayProcessor,
+	redactAgySecrets,
 	subscribeAgyErasures,
 } from "@bound/agent";
 import {
@@ -30,6 +33,7 @@ import {
 	type SealingKey,
 	type VaultKeyResolver,
 } from "@bound/core";
+import { type AgyModel, agyArgv, agyCommandEnv, type ModelRouter } from "@bound/llm";
 import {
 	createUnkernelExecutor,
 	type UnkernelExecutorOptions,
@@ -42,7 +46,6 @@ import {
 	initAntigravityService,
 } from "./antigravity.js";
 
-type WakeHandlerOptions = Parameters<typeof createAgyWakeHandler>[0];
 type AgyWakeHandler = ReturnType<typeof createAgyWakeHandler>;
 type ExternalTurnProvider = NonNullable<Parameters<RelayProcessor["setExternalTurnProvider"]>[0]>;
 
@@ -65,12 +68,25 @@ export interface AntigravityRuntimeDeps {
 		bmsBashNetwork: () => UnkernelNetworkPolicy;
 		dataDiskPath: string;
 	};
-	/** The tools of a turn's bridge calls. Defaults to one that refuses every call. */
-	dispatcher?: WakeHandlerOptions["dispatcher"];
+	/**
+	 * The dispatcher a turn's bridge calls run through, built per turn from its wake.
+	 * Late-bound: read at each turn. Absent, or returning null: every call is refused.
+	 */
+	createBridgeDispatcher?: () => ((turn: AgyBridgeTurn) => AgyTurnDispatcher) | null;
+	/** How long `agy usage` may run before it is killed (R-ET28). Defaults to 30 s. */
+	usageTimeoutMs?: number;
+	/** Rate-limit reports land on this host's Antigravity routes (R-ET29). */
+	modelRouter?: Pick<ModelRouter, "recordRouteFailure"> | null;
 	/** Defaults to `createUnkernelExecutor`; tests inject one. */
 	createExecutor?: (options: UnkernelExecutorOptions) => AgyGuestExecutor;
 	verifyBinary?: AntigravityServiceDeps["verifyBinary"];
 	createElection?: AntigravityServiceDeps["createElection"];
+	/** Defaults to {@link initAntigravityService}; tests observe the service's hooks. */
+	initService?: typeof initAntigravityService;
+	/** Defaults to {@link createAgyWakeHandler}; tests observe its options. */
+	createWakeHandler?: typeof createAgyWakeHandler;
+	/** Defaults to `Date.now`. */
+	now?: () => number;
 }
 
 export interface AntigravityRuntime {
@@ -190,14 +206,34 @@ export function createBridgeFront() {
 	};
 }
 
-/** Until the loop's dispatcher is wired, a bridge call is refused, never run. */
-const refusingDispatcher: WakeHandlerOptions["dispatcher"] = () => ({
+/** Until a dispatcher factory is wired, a bridge call is refused, never run. */
+const refusingDispatcher: (turn: AgyBridgeTurn) => AgyTurnDispatcher = () => ({
 	runInline: async (call) => ({
 		content: `Error: tool "${call.name}" is not available to Antigravity turns on this host`,
 		exitCode: 1,
 		stored: false,
 	}),
 });
+
+type AgyBackendEntry = { id: string; provider: string; model?: string };
+
+/** This host's configured `antigravity` backends. */
+function antigravityBackends(config: Pick<ModelBackendsConfig, "backends">): AgyBackendEntry[] {
+	return (config.backends as AgyBackendEntry[]).filter((b) => b.provider === "antigravity");
+}
+
+/** A configured backend as a model the quota poller knows, until a session names it. */
+function configuredModel(b: AgyBackendEntry): AgyModel {
+	const modelId = b.model ?? b.id;
+	return { modelId, name: modelId, family: modelId, level: null };
+}
+
+async function readStream(stream: ReadableStream<Uint8Array>): Promise<string> {
+	const decoder = new TextDecoder();
+	let out = "";
+	for await (const chunk of stream) out += decoder.decode(chunk, { stream: true });
+	return out + decoder.decode();
+}
 
 export function createAntigravityRuntime(deps: AntigravityRuntimeDeps): AntigravityRuntime {
 	const { db, siteId, logger } = deps.appContext;
@@ -217,25 +253,107 @@ export function createAntigravityRuntime(deps: AntigravityRuntimeDeps): Antigrav
 		),
 	);
 	const guest = new AgyHarnessGuest({ executor });
+	const now = deps.now ?? Date.now;
+
+	/** Models the harness advertised in a new session (R-ET27), by model ID. */
+	const discovered = new Map<string, AgyModel>();
+	const models = (): AgyModel[] => {
+		const out = new Map<string, AgyModel>();
+		for (const b of antigravityBackends(deps.getModelBackends())) {
+			const m = configuredModel(b);
+			out.set(m.modelId, m);
+		}
+		for (const m of discovered.values()) out.set(m.modelId, m);
+		return [...out.values()];
+	};
+
+	/** R-ET29: every local Antigravity route serving `modelId` backs off until `until`. */
+	const reportRateLimited = (modelId: string, until: number): void => {
+		const retryAfterMs = Math.max(0, until - now());
+		for (const b of antigravityBackends(deps.getModelBackends())) {
+			if (b.id !== modelId && b.model !== modelId) continue;
+			deps.modelRouter?.recordRouteFailure(b.id, { errorKind: "rate_limit", retryAfterMs });
+		}
+		logger.info("[antigravity] model rate limited", {
+			modelId,
+			until: new Date(until).toISOString(),
+		});
+	};
+
+	/** R-ET28: `agy usage --json` in an ephemeral run with a one-off login copy. */
+	const readUsage = async (): Promise<string> => {
+		const login = service.login.oneOffLoginFiles();
+		const runId = `usage-${crypto.randomUUID()}`;
+		const timeoutMs = deps.usageTimeoutMs ?? 30_000;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			const usage = await guest.startHarness({
+				runId,
+				ephemeral: true,
+				agentsMd: "",
+				command: agyArgv("usage", []),
+				env: agyCommandEnv({ HOME: "/root" }),
+				files: login.files,
+			});
+			const stdout = readStream(usage.stdout).catch(() => "");
+			const stderr = readStream(usage.stderr).catch(() => "");
+			try {
+				// A sign-out or leadership loss while the start waited reads nothing.
+				login.verify();
+			} catch (error) {
+				usage.kill("SIGKILL");
+				await usage.ended;
+				throw error;
+			}
+			await usage.stdin.close().catch(() => {});
+			// A hung `agy usage` is killed, so the quota poller's read always ends.
+			const deadline = new Promise<never>((_, reject) => {
+				timer = setTimeout(() => {
+					usage.kill("SIGKILL");
+					reject(new Error(`agy usage did not finish within ${timeoutMs} ms`));
+				}, timeoutMs);
+			});
+			const [text, end, tail] = await Promise.race([
+				Promise.all([stdout, usage.ended, stderr]),
+				deadline,
+			]);
+			if (end.exitCode !== 0) {
+				// R-ET170: the harness may echo its login; none reaches an error.
+				const shown = redactAgySecrets(tail, usageSecrets()).trim().slice(-500);
+				throw new Error(`agy usage ended with ${end.kind} ${end.exitCode ?? ""}: ${shown}`);
+			}
+			return text;
+		} finally {
+			if (timer) clearTimeout(timer);
+			// A cleanup failure never masks the read's own error.
+			await guest
+				.endNamespace(runId, { deleteLayer: true })
+				.catch((err) =>
+					logger.warn("[agy] usage namespace cleanup failed", { runId, error: String(err) }),
+				);
+		}
+	};
+
+	/** The current login's texts, for redaction (R-ET170). */
+	const usageSecrets = (): string[] => {
+		const login = readAntigravityLogin(db, resolveKey);
+		return login === null ? [] : agyLoginBundleTexts(login);
+	};
 
 	let wake: AgyWakeHandler | null = null;
-	const service = initAntigravityService({
+	const service = (deps.initService ?? initAntigravityService)({
 		appContext: deps.appContext,
 		guest,
 		vaultKeyRing: deps.vaultKeyRing,
 		isCandidate,
 		waitForOpenTurns: () => wake?.waitForOpenTurns() ?? Promise.resolve(),
-		openPrompts: () => (guest.ledger.busy ? 1 : 0),
+		openPrompts: () => guest.ledger.openPrompts,
 		// R-ET164: a new VM ends every namespace; the next command boots it.
 		restartGuest: () => executor.dispose(),
-		readUsage: () => Promise.reject(new Error("quota readings are not wired on this host yet")),
-		models: () => [],
+		readUsage,
+		models,
 		quotaInUse: () => (wake?.activeCount() ?? 0) > 0,
-		reportRateLimited: (modelId, until) =>
-			logger.info("[antigravity] model rate limited", {
-				modelId,
-				until: new Date(until).toISOString(),
-			}),
+		reportRateLimited,
 		// No guest has run here and no data disk exists: no login copy to sweep.
 		loginSweepNeeded: () => executor.created || existsSync(deps.guestOptions.dataDiskPath),
 		...(deps.verifyBinary && { verifyBinary: deps.verifyBinary }),
@@ -246,7 +364,9 @@ export function createAntigravityRuntime(deps: AntigravityRuntimeDeps): Antigrav
 	/** R-ET112: erasures reach this host whether or not it leads; a host that never held a session boots nothing. */
 	let erasures: ReturnType<typeof subscribeAgyErasures> | null = null;
 	const mayHoldSessions = () => executor.created || existsSync(deps.guestOptions.dataDiskPath);
-	const wakeHandler = createAgyWakeHandler({
+	const dispatcherFor = (turn: AgyBridgeTurn): AgyTurnDispatcher =>
+		(deps.createBridgeDispatcher?.() ?? refusingDispatcher)(turn);
+	const wakeHandler = (deps.createWakeHandler ?? createAgyWakeHandler)({
 		db,
 		siteId,
 		guest,
@@ -260,7 +380,10 @@ export function createAntigravityRuntime(deps: AntigravityRuntimeDeps): Antigrav
 			const row = findCredentialById(db, ANTIGRAVITY_LOGIN_CREDENTIAL_ID);
 			return row && row.deleted !== 1 ? `${row.id}@${row.modified_at}` : "";
 		},
-		dispatcher: deps.dispatcher ?? refusingDispatcher,
+		dispatcher: (turn) => dispatcherFor(turn),
+		onModelsDiscovered: (found) => {
+			for (const m of found) discovered.set(m.modelId, m);
+		},
 		createBridge: (token) => {
 			const bridge = new AgyBridge({ token });
 			bridges.set(bridge, { bridge, token });

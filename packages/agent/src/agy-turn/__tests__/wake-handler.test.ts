@@ -707,3 +707,104 @@ describe("waitForOpenTurns", () => {
 		expect(t.handler.runningTurn(THREAD)).toBeNull();
 	});
 });
+
+describe("the bridge dispatcher and discovered models (R-ET27, R-ET116)", () => {
+	it("builds each turn's dispatcher from its wake's thread, principal, agent, tools and read scope", async () => {
+		const turns: unknown[] = [];
+		const found: unknown[] = [];
+		const t = setup({
+			dispatcher: (turn) => {
+				turns.push(turn);
+				return { runInline: async () => ({ content: "", exitCode: 0, stored: false }) };
+			},
+			createBridge: () => ({
+				openPrompt: () => ({ signal: new AbortController().signal, close: async () => {} }),
+				close: async () => {},
+			}),
+			onModelsDiscovered: (models) => found.push(...models),
+		});
+		const payload = wake({ agent: { kind: "aux", id: "agent-7" }, file_read_scope: ["u", "v"] });
+		await completeTurn(t, "wake-1", payload);
+		expect(turns).toEqual([
+			{
+				threadId: THREAD,
+				modelId: MODEL,
+				ownerUserId: "u",
+				agent: { kind: "aux", id: "agent-7" },
+				tools: [
+					{
+						type: "function",
+						function: {
+							name: "memory",
+							description: "m",
+							parameters: { type: "object", properties: {} },
+						},
+					},
+				],
+				fileReadScope: ["u", "v"],
+				taskId: null,
+			},
+		]);
+		// The fake harness advertises no models: nothing is reported.
+		expect(found).toEqual([]);
+	});
+
+	it("carries a task run's task id to its dispatcher (R-ET176)", async () => {
+		const turns: Array<{ taskId?: string | null }> = [];
+		const t = setup({
+			dispatcher: (turn) => {
+				turns.push(turn);
+				return { runInline: async () => ({ content: "", exitCode: 0, stored: false }) };
+			},
+		});
+		await completeTurn(t, "wake-1", wake({ task_id: "task-3" }));
+		expect(turns.map((turn) => turn.taskId)).toEqual(["task-3"]);
+	});
+
+	it("opens the dispatcher before the prompt and closes it after the prompt's calls settle", async () => {
+		const log: string[] = [];
+		const t = setup({
+			dispatcher: () => ({
+				runInline: async () => ({ content: "", exitCode: 0, stored: false }),
+				open: async () => void log.push("open"),
+				close: async () => void log.push("close"),
+			}),
+			createBridge: () => ({
+				openPrompt: () => {
+					log.push("prompt");
+					return {
+						signal: new AbortController().signal,
+						close: async () => void log.push("prompt-close"),
+					};
+				},
+				close: async () => void log.push("bridge-close"),
+			}),
+		});
+		await completeTurn(t, "wake-1", wake());
+		expect(log).toEqual(["open", "prompt", "prompt-close", "close", "bridge-close"]);
+	});
+
+	it("reports the models a new session advertised", async () => {
+		const found: unknown[] = [];
+		const advertised = [
+			{
+				modelId: "gemini-4-neon",
+				name: "Gemini Neon (High)",
+				family: "Gemini Neon",
+				level: "High",
+			},
+		];
+		const t = setup({
+			onModelsDiscovered: (models) => found.push(...models),
+			startHarness: async () => {
+				const h = new FakeHarness();
+				const open = h.openSession.bind(h);
+				h.openSession = async (r) => ({ ...(await open(r)), models: advertised });
+				t.harnesses.push(h);
+				return h;
+			},
+		});
+		await completeTurn(t, "wake-1", wake());
+		expect(found).toEqual(advertised);
+	});
+});

@@ -9,16 +9,25 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgyGuestExecutor } from "@bound/agent";
+import type {
+	AgyBridgeTurn,
+	AgyGuestExecutor,
+	AgyHarnessGuest,
+	BridgeDispatcher,
+} from "@bound/agent";
+import { agyLoginBundleTexts, createAgyWakeHandler } from "@bound/agent";
 import {
 	applyMetricsSchema,
 	applySchema,
 	insertRow,
+	sealAntigravityLogin,
 	setChangelogEventBus,
 	updateRow,
 } from "@bound/core";
+import { agyArgv } from "@bound/llm";
 import type { UnkernelExecResult, UnkernelExecutorOptions } from "@bound/sandbox";
 import { createLogger, TypedEventEmitter } from "@bound/shared";
+import { type AntigravityServiceDeps, initAntigravityService } from "../antigravity";
 import {
 	type AntigravityRuntime,
 	type AntigravityRuntimeDeps,
@@ -64,12 +73,13 @@ function tombstoneLogin(db: Database): void {
 }
 
 function setup(
-	backends: Array<{ id: string; provider: string }> = [],
+	backends: Array<{ id: string; provider: string; model?: string }> = [],
 	opts: {
 		dataDiskPath?: string;
 		beforeCreate?: (db: Database) => void;
 		/** Awaited before each guest command runs. */
 		beforeExec?: (command: string) => Promise<void>;
+		deps?: Partial<AntigravityRuntimeDeps>;
 	} = {},
 ) {
 	const db = new Database(":memory:");
@@ -154,6 +164,7 @@ function setup(
 				},
 			};
 		},
+		...opts.deps,
 	};
 	const rt = createAntigravityRuntime(deps);
 	runtimes.push(rt);
@@ -409,5 +420,310 @@ describe("createBridgeFront (R-ET134)", () => {
 		} finally {
 			upstream.stop(true);
 		}
+	});
+});
+
+type WakeOptions = Parameters<typeof createAgyWakeHandler>[0];
+type OneOffLogin = ReturnType<
+	ReturnType<typeof initAntigravityService>["login"]["oneOffLoginFiles"]
+>;
+
+/** A runtime whose service deps and wake handler options the test can reach. */
+function observed(
+	backends: Array<{ id: string; provider: string; model?: string }> = [],
+	deps: Partial<AntigravityRuntimeDeps> = {},
+	login?: () => OneOffLogin,
+) {
+	let service: AntigravityServiceDeps | null = null;
+	let wake: WakeOptions | null = null;
+	const s = setup(backends, {
+		deps: {
+			initService: (d) => {
+				service = d;
+				const r = initAntigravityService(d);
+				if (login) r.login.oneOffLoginFiles = login;
+				return r;
+			},
+			createWakeHandler: (o) => {
+				wake = o;
+				return createAgyWakeHandler(o);
+			},
+			...deps,
+		},
+	});
+	if (!service || !wake) throw new Error("runtime did not build its service and wake handler");
+	const wo = wake as WakeOptions;
+	return {
+		...s,
+		service: service as AntigravityServiceDeps,
+		wake: wo,
+		guest: wo.guest as unknown as AgyHarnessGuest,
+	};
+}
+
+const bytes = (text: string) =>
+	new ReadableStream<Uint8Array>({
+		start(c) {
+			if (text !== "") c.enqueue(new TextEncoder().encode(text));
+			c.close();
+		},
+	});
+
+function fakeProcess(stdout: string, stderr: string, exitCode: number) {
+	return {
+		pid: 1,
+		stdin: new WritableStream<Uint8Array | string>(),
+		stdout: bytes(stdout),
+		stderr: bytes(stderr),
+		kill: () => {},
+		close: async () => {},
+		ended: Promise.resolve({ kind: "exit" as const, exitCode }),
+	};
+}
+
+const TURN: AgyBridgeTurn = {
+	threadId: "thread-9",
+	modelId: "gemini-4-neon",
+	ownerUserId: "user-9",
+	agent: { kind: "aux", id: "agent-9" },
+	tools: [
+		{
+			type: "function",
+			function: {
+				name: "memory",
+				description: "m",
+				parameters: { type: "object", properties: {} },
+			},
+		},
+	],
+	fileReadScope: ["user-9"],
+	taskId: null,
+};
+
+describe("createAntigravityRuntime service hooks (R-ET27 to R-ET29, R-ET164)", () => {
+	it("gives the kill gate the guest's exact open prompt count", async () => {
+		const s = observed();
+		expect(s.service.openPrompts()).toBe(0);
+		await s.guest.ledger.reserve("r1", { evict: async () => {} });
+		s.guest.ledger.adjust("r1", { prompts: 3 });
+		expect(s.service.openPrompts()).toBe(3);
+		expect(s.service.openPrompts()).toBe(s.guest.ledger.openPrompts);
+		s.guest.ledger.adjust("r1", { prompts: -2 });
+		expect(s.service.openPrompts()).toBe(1);
+		// A running command is not an open prompt.
+		s.guest.ledger.adjust("r1", { prompts: -1, commands: 1 });
+		expect(s.service.openPrompts()).toBe(0);
+	});
+
+	it("reports a rate limit against every local Antigravity route serving the model", () => {
+		const failures: Array<{ id: string; errorKind: string; retryAfterMs?: number }> = [];
+		const s = observed(
+			[
+				{ id: "agy-neon", provider: "antigravity", model: "gemini-4-neon" },
+				{ id: "gemini-4-neon", provider: "antigravity" },
+				{ id: "agy-opus", provider: "antigravity", model: "claude-opus-5-5" },
+				{ id: "other-neon", provider: "anthropic", model: "gemini-4-neon" },
+			],
+			{
+				now: () => 1_000_000,
+				modelRouter: { recordRouteFailure: (id, o) => failures.push({ id, ...o }) },
+			},
+		);
+		s.service.reportRateLimited("gemini-4-neon", 1_060_000);
+		expect(failures).toEqual([
+			{ id: "agy-neon", errorKind: "rate_limit", retryAfterMs: 60_000 },
+			{ id: "gemini-4-neon", errorKind: "rate_limit", retryAfterMs: 60_000 },
+		]);
+		// A reset already past backs off for no time, never a negative one.
+		s.service.reportRateLimited("claude-opus-5-5", 900_000);
+		expect(failures.at(-1)).toEqual({ id: "agy-opus", errorKind: "rate_limit", retryAfterMs: 0 });
+		expect(failures).toHaveLength(3);
+	});
+
+	it("knows the configured models, then the ones a new session advertised", () => {
+		const s = observed([
+			{ id: "agy-neon", provider: "antigravity", model: "gemini-4-neon" },
+			{ id: "other", provider: "anthropic", model: "claude" },
+		]);
+		expect(s.service.models().map((m) => m.modelId)).toEqual(["gemini-4-neon"]);
+		const found = [
+			{
+				modelId: "gemini-4-neon",
+				name: "Gemini Neon (High)",
+				family: "Gemini Neon",
+				level: "High",
+			},
+			{
+				modelId: "claude-opus-5-5",
+				name: "Claude Opus 5.5",
+				family: "Claude Opus 5.5",
+				level: null,
+			},
+		];
+		s.wake.onModelsDiscovered?.(found);
+		expect(s.service.models()).toEqual(found);
+	});
+
+	it("reads usage in an ephemeral run with a one-off login, and deletes its layer", async () => {
+		const files = [{ path: "/root/.agy/login.json", content: "L", mode: "0600" as const }];
+		let verified = 0;
+		const s = observed([], {}, () => ({ files, verify: () => void verified++ }));
+		const starts: Array<Parameters<AgyHarnessGuest["startHarness"]>[0]> = [];
+		const ended: Array<{ runId: string; deleteLayer: boolean }> = [];
+		const reading = '{"command":{"data":{"groups":[]}}}';
+		s.guest.startHarness = async (req) => {
+			starts.push(req);
+			return fakeProcess(reading, "", 0);
+		};
+		s.guest.endNamespace = async (runId, o) => {
+			ended.push({ runId, deleteLayer: o.deleteLayer });
+		};
+		expect(await s.service.readUsage()).toBe(reading);
+		expect(starts).toHaveLength(1);
+		const start = starts[0] as (typeof starts)[number];
+		expect(start.ephemeral).toBe(true);
+		expect(start.command).toEqual(agyArgv("usage", []));
+		expect(start.env?.HOME).toBe("/root");
+		expect(start.files).toEqual(files);
+		expect(verified).toBe(1);
+		expect(ended).toEqual([{ runId: start.runId, deleteLayer: true }]);
+	});
+
+	it("deletes the usage layer when agy usage fails", async () => {
+		const s = observed([], {}, () => ({ files: [], verify: () => {} }));
+		const ended: string[] = [];
+		s.guest.startHarness = async () => fakeProcess("", "signed out", 1);
+		s.guest.endNamespace = async (runId) => {
+			ended.push(runId);
+		};
+		await expect(s.service.readUsage()).rejects.toThrow(/signed out/);
+		expect(ended).toHaveLength(1);
+	});
+
+	it("deletes the usage layer when the start itself fails after writing the login", async () => {
+		const s = observed([], {}, () => ({ files: [], verify: () => {} }));
+		const ended: string[] = [];
+		s.guest.startHarness = async () => {
+			throw new Error("spawn failed");
+		};
+		s.guest.endNamespace = async (runId) => {
+			ended.push(runId);
+		};
+		await expect(s.service.readUsage()).rejects.toThrow(/spawn failed/);
+		expect(ended).toHaveLength(1);
+	});
+
+	it("kills a hung agy usage at its deadline, throws, and deletes the layer", async () => {
+		const s = observed([], { usageTimeoutMs: 20 }, () => ({ files: [], verify: () => {} }));
+		const ended: string[] = [];
+		const kills: string[] = [];
+		let endIt: (v: { kind: "signal"; exitCode: null }) => void = () => {};
+		s.guest.startHarness = async () => ({
+			...fakeProcess("", "", 0),
+			stdout: new ReadableStream<Uint8Array>(),
+			kill: (sig: string) => {
+				kills.push(sig);
+				endIt({ kind: "signal", exitCode: null });
+			},
+			ended: new Promise((r) => (endIt = r)) as never,
+		});
+		s.guest.endNamespace = async (runId) => {
+			ended.push(runId);
+		};
+		await expect(s.service.readUsage()).rejects.toThrow(/did not finish within 20 ms/);
+		expect(kills).toEqual(["SIGKILL"]);
+		expect(ended).toHaveLength(1);
+	});
+
+	it("redacts the login from a failed usage read's stderr (R-ET170)", async () => {
+		const b64 = (v: string) => Buffer.from(JSON.stringify({ token: v })).toString("base64");
+		const bundle = JSON.stringify({
+			files: {
+				"antigravity-cli/antigravity-oauth-token-unified": b64("sekrit-access-token-123456"),
+				"antigravity-cli/antigravity-oauth-token-unified-session": b64("sekrit-session-token-7890"),
+			},
+		});
+		const s = observed([], {}, () => ({ files: [], verify: () => {} }));
+		sealAntigravityLogin(s.db, SITE, bundle, KEY);
+		const secrets = agyLoginBundleTexts(bundle);
+		expect(secrets.length).toBeGreaterThan(0);
+		const leaked = `bad login ${secrets.join(" ")}`;
+		s.guest.startHarness = async () => fakeProcess("", leaked, 1);
+		s.guest.endNamespace = async () => {};
+		const error = await s.service.readUsage().then(
+			() => null,
+			(e: Error) => e,
+		);
+		expect(error?.message).toContain("bad login");
+		for (const secret of secrets) expect(error?.message).not.toContain(secret);
+	});
+
+	it("a verify failure kills the run and leaves no unhandled rejection from its output", async () => {
+		const s = observed([], {}, () => ({
+			files: [],
+			verify: () => {
+				throw new Error("signed out meanwhile");
+			},
+		}));
+		const kills: string[] = [];
+		const broken = new ReadableStream<Uint8Array>({
+			start(c) {
+				c.error(new Error("stream broke"));
+			},
+		});
+		s.guest.startHarness = async () => ({
+			...fakeProcess("", "", 0),
+			stdout: broken,
+			kill: (sig: string) => void kills.push(sig),
+		});
+		s.guest.endNamespace = async () => {};
+		const unhandled: unknown[] = [];
+		const onUnhandled = (e: unknown) => unhandled.push(e);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			await expect(s.service.readUsage()).rejects.toThrow(/signed out meanwhile/);
+			await settle();
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+		expect(kills).toEqual(["SIGKILL"]);
+		expect(unhandled).toEqual([]);
+	});
+});
+
+describe("createAntigravityRuntime bridge dispatcher", () => {
+	it("runs a bridge call through the dispatcher factory built from the wake", async () => {
+		const seen: AgyBridgeTurn[] = [];
+		const calls: Array<{ name: string; scope: string }> = [];
+		const factory = (turn: AgyBridgeTurn): BridgeDispatcher => {
+			seen.push(turn);
+			return {
+				runInline: async (call, o) => {
+					calls.push({ name: call.name, scope: o.scope });
+					return { content: "ran", exitCode: 0, stored: true };
+				},
+			};
+		};
+		const s = observed([], { createBridgeDispatcher: () => factory });
+		const d = s.wake.dispatcher(TURN);
+		expect(seen).toEqual([TURN]);
+		const r = await d.runInline(
+			{ id: "c1", name: "memory", input: {} },
+			{ modelId: "m", scope: "s1" },
+		);
+		expect(r).toEqual({ content: "ran", exitCode: 0, stored: true });
+		expect(calls).toEqual([{ name: "memory", scope: "s1" }]);
+	});
+
+	it("reads the factory at each turn, and refuses every call while none is wired", async () => {
+		let factory: ((turn: AgyBridgeTurn) => BridgeDispatcher) | null = null;
+		const s = observed([], { createBridgeDispatcher: () => factory });
+		const call = { id: "c1", name: "memory", input: {} };
+		const refused = await s.wake.dispatcher(TURN).runInline(call, { modelId: "m", scope: "s1" });
+		expect(refused.exitCode).toBe(1);
+		expect(refused.content).toContain("not available");
+		factory = () => ({ runInline: async () => ({ content: "ok", exitCode: 0, stored: false }) });
+		const ran = await s.wake.dispatcher(TURN).runInline(call, { modelId: "m", scope: "s1" });
+		expect(ran.content).toBe("ok");
 	});
 });

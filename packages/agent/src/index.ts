@@ -11,7 +11,7 @@ export { registerAdvisoryEventDelivery } from "./advisory-events";
 export { MainAgentLoop } from "./agent-loop";
 export { createFileRefResolver, extractAssistantText } from "./agent-loop-utils";
 export { loadAgentName } from "./agent-name";
-export { AgyBridge } from "./agy-bridge/bridge";
+export { AgyBridge, type BridgeDispatcher } from "./agy-bridge/bridge";
 export { type AgyGuestExecutor, AgyHarnessGuest, agyGuestExecutorOptions } from "./agy-guest/guest";
 export {
 	type AgyLoginGuestHost,
@@ -29,8 +29,12 @@ export {
 } from "./agy-provider/service";
 export { subscribeAgyErasures } from "./agy-session/erasure-listener";
 export { AgyKillGate } from "./agy-turn/cancel";
-export { agyLoginBundleTexts } from "./agy-turn/redactor";
-export { createAgyWakeHandler } from "./agy-turn/wake-handler";
+export { agyLoginBundleTexts, redactAgySecrets } from "./agy-turn/redactor";
+export {
+	type AgyBridgeTurn,
+	type AgyTurnDispatcher,
+	createAgyWakeHandler,
+} from "./agy-turn/wake-handler";
 export {
 	AuxAgentLoop,
 	deliverPendingAuxNotifications,
@@ -46,8 +50,7 @@ export {
 	parseEnvFlag,
 	parseListFlag,
 } from "./bms-mcp-command";
-export type { BuiltInTool } from "./built-in-tools";
-export { createBuiltInTools } from "./built-in-tools";
+export { type BuiltInTool, createBuiltInTools } from "./built-in-tools";
 export {
 	buildDocumentView,
 	createDocumentsMcpServer,
@@ -238,6 +241,7 @@ export { callerActingIdentities, hostOperatorUserId, resolveReadScope } from "./
 export { recoverInterruptedTasks } from "./task-recovery";
 export { seedConsolidation, seedHeartbeat } from "./task-resolution";
 export { generateThreadTitle } from "./title-generation";
+export { ToolCallDispatcher } from "./tool-call-dispatcher";
 export { persistImageBlocksAsFileRefs } from "./tool-result-images";
 export { createAgentTools } from "./tools/index";
 export { runIntrospectResponseStamp } from "./tools/notify";

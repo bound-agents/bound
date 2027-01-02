@@ -34,7 +34,7 @@ import {
 	type HeldWork,
 	openExternalTurn,
 } from "@bound/core";
-import type { LLMMessage, ToolDefinition } from "@bound/llm";
+import type { AgyModel, LLMMessage, ToolDefinition } from "@bound/llm";
 import type { ContextSegment, ExternalNotifyWakeupPayload, Logger } from "@bound/shared";
 import { insertThreadMessage, serializeAssistantText } from "../agent-loop-utils";
 import { AgyBridge, type BridgeDispatcher, type BridgePrompt } from "../agy-bridge/bridge";
@@ -69,6 +69,28 @@ type AgyWakeStore = Pick<
 	"readLedger" | "writeRenderedSession" | "appendToLedger" | "deleteLedger"
 >;
 
+/** The turn a bridge dispatcher runs calls for: its thread and model, and the principal of its wake. */
+export interface AgyBridgeTurn {
+	threadId: string;
+	modelId: string;
+	ownerUserId: string;
+	agent: ExternalNotifyWakeupPayload["agent"];
+	/** The loop's tools, as the wake carried them. */
+	tools: readonly ToolDefinition[];
+	fileReadScope: ExternalNotifyWakeupPayload["file_read_scope"];
+	/** The task a task run's wake runs (R-ET176); null for any other wake. */
+	taskId: string | null;
+}
+
+/**
+ * A turn's dispatcher. `open` runs before the bridge serves the prompt (the
+ * workspace baseline); `close` runs once the prompt's calls settled (their saves).
+ */
+export type AgyTurnDispatcher = BridgeDispatcher & {
+	open?: () => Promise<void>;
+	close?: () => Promise<void>;
+};
+
 export interface AgyWakeHandlerOptions {
 	db: Database;
 	siteId: string;
@@ -80,7 +102,9 @@ export interface AgyWakeHandlerOptions {
 	/** The current login's credential ID, kept in the ledger (R-ET107). */
 	credentialId: () => string;
 	/** The dispatcher the turn's bridge calls run through (`ToolCallDispatcher.runInline`). */
-	dispatcher: (turn: { threadId: string; modelId: string }) => BridgeDispatcher;
+	dispatcher: (turn: AgyBridgeTurn) => AgyTurnDispatcher;
+	/** The models a new session advertised (R-ET27), each time one does. */
+	onModelsDiscovered?: (models: readonly AgyModel[]) => void;
 	/** Serves the bridge to the guest (listen, point the guest's route at it); returns the undo. */
 	attachBridge: (bridge: AgyWakeBridge) => (() => void) | Promise<() => void>;
 	/** Defaults to `new AgyBridge({ token })`. */
@@ -306,18 +330,27 @@ export function createAgyWakeHandler(options: AgyWakeHandlerOptions) {
 				const bridge = createBridge(config.token, work);
 				let detach: () => void = () => {};
 				let prompt: BridgePrompt;
+				let dispatcher: AgyTurnDispatcher | null = null;
 				try {
 					detach = await options.attachBridge(bridge);
-					prompt = bridge.openPrompt({
-						dispatcher: options.dispatcher({ threadId, modelId }),
+					dispatcher = options.dispatcher({
+						threadId,
 						modelId,
+						ownerUserId: payload.owner_user_id,
+						agent: payload.agent,
 						tools,
+						fileReadScope: payload.file_read_scope,
+						taskId: payload.task_id ?? null,
 					});
+					await dispatcher.open?.();
+					prompt = bridge.openPrompt({ dispatcher, modelId, tools });
 				} catch (error) {
+					await dispatcher?.close?.().catch(() => {});
 					await bridge.close().catch(() => {});
 					detach();
 					throw error;
 				}
+				const opened = dispatcher;
 				return {
 					// R-ET133: closing cancels the turn's non-detached calls and waits for them.
 					close: async () => {
@@ -325,9 +358,14 @@ export function createAgyWakeHandler(options: AgyWakeHandlerOptions) {
 							await prompt.close();
 						} finally {
 							try {
-								await bridge.close();
+								// The settled calls' workspace edits are saved before the bridge goes.
+								await opened.close?.();
 							} finally {
-								detach();
+								try {
+									await bridge.close();
+								} finally {
+									detach();
+								}
 							}
 						}
 					},
@@ -377,6 +415,7 @@ export function createAgyWakeHandler(options: AgyWakeHandlerOptions) {
 					model: modelId,
 					thinkingLevel: payload.thinking_level,
 				});
+				if (opened.models.length > 0) options.onModelsDiscovered?.(opened.models);
 				sessionId = opened.sessionId;
 				return opened.sessionId;
 			},

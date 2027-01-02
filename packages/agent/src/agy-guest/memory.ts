@@ -95,6 +95,13 @@ export class AgyMemoryLedger {
 		return false;
 	}
 
+	/** Prompts open across every harness; running commands do not count (R-ET162, R-ET164). */
+	get openPrompts(): number {
+		let n = 0;
+		for (const h of this.holdings.values()) n += h.openPrompts;
+		return n;
+	}
+
 	isIdle(runId: string): boolean {
 		const h = this.holdings.get(runId);
 		return h !== undefined && h.state === "running" && h.openPrompts === 0 && h.commands === 0;

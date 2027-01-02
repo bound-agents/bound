@@ -870,6 +870,23 @@ describe("guest memory (R-ET52–R-ET56)", () => {
 		expect(guest.ledger.reserved).toBe(6);
 	});
 
+	it("counts open prompts exactly, not running commands (R-ET162, R-ET164)", async () => {
+		const { guest, start } = setup();
+		await start("t1");
+		await start("t2");
+		guest.commandStarted("t1");
+		expect(guest.ledger.busy).toBe(true);
+		expect(guest.ledger.openPrompts).toBe(0);
+		guest.promptOpened("t2");
+		expect(guest.ledger.openPrompts).toBe(1);
+		guest.promptOpened("t1");
+		expect(guest.ledger.openPrompts).toBe(2);
+		guest.promptClosed("t2");
+		guest.promptClosed("t1");
+		expect(guest.ledger.openPrompts).toBe(0);
+		expect(guest.ledger.busy).toBe(true);
+	});
+
 	it("counts starts in progress (R-ET54)", async () => {
 		const timers = new FakeTimers();
 		const ledger = new AgyMemoryLedger({ guestMemoryMiB: 512 + 256, timers });

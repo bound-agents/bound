@@ -100,9 +100,17 @@ export function createCallerFs(
 	fs: IFileSystem & Pick<ToolFileSystem, "getMounts">,
 	db: Database,
 	caller: ReadCaller,
+	/**
+	 * A scope fixed elsewhere, used instead of the caller's own: an external turn's
+	 * wake carries the scope its starter resolved (#1085 R-ET76).
+	 */
+	options: { readScope?: "all" | readonly string[] | null } = {},
 ): ToolFileSystem {
+	const fixed = options.readScope;
+	const fixedSet = Array.isArray(fixed) ? new Set<string>(fixed) : null;
 	/** User ids to check against, or null when the caller is unrestricted. */
 	const restrictedTo = (): ReadonlySet<string> | null => {
+		if (fixed !== undefined) return fixed === "all" ? null : (fixedSet ?? NOBODY);
 		const scope = resolveReadScope(db, caller);
 		return scope === "all" ? null : (scope ?? NOBODY);
 	};

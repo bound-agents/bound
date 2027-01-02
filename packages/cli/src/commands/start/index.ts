@@ -43,7 +43,7 @@ import { resolveDataDir } from "../../lib/db";
 import { registerSighupHandler, waitForReloadShutdown } from "../../sighup.js";
 import { createDaemonControl } from "../service/daemon-control.js";
 import { installShutdownSignals, type ShutdownSignals } from "../service/shutdown-signal.js";
-import { createAgentLoopFactory } from "./agent-factory.js";
+import { type AgentLoopFactory, createAgentLoopFactory } from "./agent-factory.js";
 import { type AntigravityRuntime, createAntigravityRuntime } from "./antigravity-runtime.js";
 import { type BmsMcpHost, type BmsMcpHostOptions, createBmsMcpHost } from "./bms-mcp-host.js";
 import type { StartArgs } from "./bootstrap.js";
@@ -682,6 +682,8 @@ async function bootNode(
 	// needs it, so a host with no `antigravity` backend and no sign-in boots no VM.
 	// Stops before the relay processor and the DB close.
 	let antigravity: AntigravityRuntime | null = null;
+	// Assigned in Phase 6; declared here so the runtime's late read never meets the TDZ.
+	let agentLoopFactory: AgentLoopFactory | null = null;
 	if (clusterFsObj) {
 		const runtime = createAntigravityRuntime({
 			appContext,
@@ -694,6 +696,9 @@ async function bootNode(
 				bmsBashNetwork: () => resolveHostSandboxNetworkPolicy(appContext),
 				dataDiskPath: antigravityDataDiskPath(dataDir),
 			},
+			modelRouter,
+			// The loop factory is built below; a turn reads it when its bridge opens.
+			createBridgeDispatcher: () => agentLoopFactory?.createBridgeDispatcher ?? null,
 		});
 		stack.defer(() => runtime.stop());
 		await runtime.start();
@@ -809,7 +814,7 @@ async function bootNode(
 		topologyRole,
 	);
 	const effectiveHubSiteId = topologyRole === "hub" ? appContext.siteId : (hubSiteId ?? null);
-	const agentLoopFactory = modelRouter
+	agentLoopFactory = modelRouter
 		? createAgentLoopFactory(
 				appContext,
 				modelRouter,

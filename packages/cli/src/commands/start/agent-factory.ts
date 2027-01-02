@@ -5,6 +5,8 @@
 
 import type {
 	AgentLoopConfig,
+	AgyBridgeTurn,
+	AgyTurnDispatcher,
 	BuiltInTool,
 	MCPClient,
 	RegisteredTool,
@@ -26,6 +28,7 @@ import {
 	resolveClientSessionHost,
 	resolveReadScope,
 	resolveTopologyRole,
+	ToolCallDispatcher,
 	trackFilePath,
 	WebSearchService,
 } from "@bound/agent";
@@ -143,6 +146,11 @@ interface AuxLoopParentContext {
 export interface AgentLoopFactory {
 	(config: AgentLoopConfig): MainAgentLoop;
 	createAuxLoopRunner(parent: AuxLoopParentContext): NonNullable<ToolContext["auxLoopRunner"]>;
+	/**
+	 * #1085: the dispatcher an Antigravity turn's bridge calls run through, over the
+	 * wake's thread, agent and tools, with this host's sandbox and tool registry.
+	 */
+	createBridgeDispatcher(turn: AgyBridgeTurn): AgyTurnDispatcher;
 	/** Process-wide background tool runner (#384) shared by every loop. */
 	backgroundTools: BackgroundToolManager;
 	/** #1085 S5f: the process's external-turn holder, once `initServer` built it. */
@@ -340,6 +348,8 @@ export function createAgentLoopFactory(
 		threadId: string;
 		taskId?: string;
 		parentThreadId?: string;
+		/** A read scope fixed by the caller's wake (#1085 R-ET76), used instead of resolving one. */
+		readScope?: "all" | readonly string[] | null;
 	}) => {
 		let preSnapshot: Map<string, string> | null = null;
 		let preVersion = -1;
@@ -363,11 +373,16 @@ export function createAgentLoopFactory(
 		// tool. Built from the same VFS handle the memory tracker wraps, so writes
 		// through these tools reach FS_PERSIST.
 		const callerFs = clusterFsObj
-			? createCallerFs(clusterFsObj.fs, appContext.db, {
-					threadId: store.threadId,
-					taskId: store.taskId,
-					operatorUserId: webToolCtx.operatorUserId,
-				})
+			? createCallerFs(
+					clusterFsObj.fs,
+					appContext.db,
+					{
+						threadId: store.threadId,
+						taskId: store.taskId,
+						operatorUserId: webToolCtx.operatorUserId,
+					},
+					store.readScope !== undefined ? { readScope: store.readScope } : {},
+				)
 			: undefined;
 		const fs = callerFs && {
 			...callerFs,
@@ -937,6 +952,118 @@ export function createAgentLoopFactory(
 		});
 	};
 	factory.createAuxLoopRunner = createAuxLoopRunner;
+	factory.createBridgeDispatcher = (turn: AgyBridgeTurn): AgyTurnDispatcher => {
+		const taskId = turn.taskId ?? undefined;
+		// R-ET76, R-ET116: the wake's read scope, never one this host resolves again.
+		const loopSandbox = createLoopSandbox({
+			threadId: turn.threadId,
+			...(taskId && { taskId }),
+			readScope: turn.fileReadScope,
+		});
+		const allowed = new Set(turn.tools.map((t) => t.function.name));
+		const memoryLimits = resolveMemoryLimits(appContext);
+		const topologyRole = resolveTopologyRole(appContext.optionalConfig) ?? "hub";
+		let toolRegistry: Map<string, RegisteredTool> | undefined;
+		let clientTools: Map<string, ToolDefinition> | undefined;
+		// R-ET133: closing the dispatcher aborts the calls still running, aux errands included.
+		const controller = new AbortController();
+		// R-ET128: a foreground `aux` call runs its errand here, as the native loop's does.
+		const auxLoopRunner = factory.createAuxLoopRunner({
+			abortSignal: controller.signal,
+			get clientTools() {
+				return clientTools;
+			},
+		});
+		const toolCtx: ToolContext = {
+			db: appContext.db,
+			siteId: appContext.siteId,
+			eventBus: appContext.eventBus,
+			logger: appContext.logger,
+			threadId: turn.threadId,
+			...(taskId && { taskId }),
+			modelRouter,
+			fs: loopSandbox.fs,
+			mcpClients,
+			daemonControl,
+			rolloutHubSiteId,
+			memoryLimits,
+			topologyRole,
+			// An aux wake keeps its memory namespace (#201).
+			agentId: turn.agent.kind === "aux" ? turn.agent.id : null,
+			auxLoopRunner,
+			abortSignal: controller.signal,
+			...webToolCtx,
+			backgroundTools,
+			executeSandboxTool: async (command, timeout, cwd) => {
+				if (!loopSandbox.exec) throw new Error("sandbox execution not available");
+				return loopSandbox.exec(command, { timeout, cwd });
+			},
+			executeClientTool: (name, args, timeoutMs, signal, originCallId) =>
+				dispatchAwaitableClientTool({
+					db: appContext.db,
+					eventBus: appContext.eventBus,
+					siteId: appContext.siteId,
+					threadId: turn.threadId,
+					toolName: name,
+					args,
+					originCallId,
+					timeoutMs,
+					signal,
+					topologyRole,
+				}),
+			getToolRegistry: () => {
+				if (!toolRegistry) throw new Error("tool registry accessed before construction");
+				return toolRegistry;
+			},
+		};
+		const allAgentTools = createAgentTools(toolCtx);
+		// Only the tools the wake's loop has: a bridge call never reaches more (R-ET116).
+		const agentTools = allAgentTools.filter((t) => allowed.has(t.toolDefinition.function.name));
+		const builtInTools = loopSandbox.builtInTools
+			? new Map([...loopSandbox.builtInTools].filter(([name]) => allowed.has(name)))
+			: undefined;
+		// A wake tool no server path provides is a client tool of the thread's session.
+		const serverToolNames = new Set([
+			sandboxTool.function.name,
+			...(loopSandbox.builtInTools ? loopSandbox.builtInTools.keys() : []),
+			...allAgentTools.map((t) => t.toolDefinition.function.name),
+		]);
+		const wakeClientTools = new Map(
+			turn.tools
+				.filter((t) => !serverToolNames.has(t.function.name))
+				.map((t) => [t.function.name, t as ToolDefinition] as const),
+		);
+		clientTools = wakeClientTools.size > 0 ? wakeClientTools : undefined;
+		const registry = createToolRegistry(builtInTools, clientTools, agentTools, appContext.logger);
+		if (!allowed.has("bms_bash")) registry.delete("bms_bash");
+		toolRegistry = registry;
+		const config = {
+			threadId: turn.threadId,
+			toolRegistry: registry,
+			...(clientTools && { clientTools }),
+			backgroundTools,
+		};
+		const dispatcher = new ToolCallDispatcher({
+			ctx: () => appContext,
+			sandbox: () => loopSandbox,
+			config: () => config,
+			currentTurnId: () => null,
+		});
+		return {
+			runInline: (call, opts) => dispatcher.runInline(call, opts),
+			// The bridge's calls edit the workspace as a loop's do: a baseline at open,
+			// and FS_PERSIST of their edits at close.
+			open: async () => {
+				await loopSandbox.rehydrateFs?.();
+				await loopSandbox.capturePreSnapshot();
+			},
+			close: async () => {
+				// An errand that outlived the turn must not write after the save.
+				controller.abort();
+				await loopSandbox.persistFs();
+			},
+		};
+	};
 	factory.attachExternalTurnDeps = (deps: ExternalTurnDeps) => {
 		externalTurnDeps = deps;
 	};
