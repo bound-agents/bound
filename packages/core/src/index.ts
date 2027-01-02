@@ -85,6 +85,7 @@ export {
 	type TableDiff,
 	type TableStateDigest,
 } from "./consistency";
+export * from "./credentials/antigravity-login";
 export * from "./credentials/envelope";
 export * from "./credentials/owner-only-acl";
 export * from "./credentials/store";
