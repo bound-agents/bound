@@ -24,8 +24,11 @@ export interface TerminalWiringDeps {
 	siteId: string;
 	eventBus: TypedEventEmitter;
 	logger: Pick<Logger, "info" | "warn">;
-	/** The agent executor: a terminal boots the distro image it already resolved. */
-	sandboxExecutor?: UnkernelExecutor | null;
+	/**
+	 * The agent executor: a terminal boots the distro image it resolved, and
+	 * resolves the configured one itself when `bms_bash` has not booted yet.
+	 */
+	sandboxExecutor?: Pick<UnkernelExecutor, "activeDistro" | "resolveDistro"> | null;
 	/**
 	 * Host path of the terminals' shared persistent data disk (#828). The first
 	 * open terminal on a distro image holds it; others boot without it.
@@ -45,6 +48,28 @@ function list(items: string[]): string {
 	return shown.join(", ");
 }
 
+/** Shown in a tab whose root changes do not reach the shared data disk. */
+export const TERMINAL_EPHEMERAL_ROOT_NOTICE =
+	"Another terminal holds the persistent disk, so packages installed here are lost when this terminal closes.";
+
+/** The image a new terminal boots: the agent's, or the configured one before `bms_bash` boots. */
+async function terminalDistroPath(
+	deps: TerminalWiringDeps,
+	reportNotice: (message: string) => void,
+): Promise<string | undefined> {
+	const executor = deps.sandboxExecutor;
+	if (!executor) return undefined;
+	if (executor.activeDistro) return executor.activeDistro.path;
+	try {
+		return (await executor.resolveDistro?.())?.path;
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		deps.logger.warn("terminal could not resolve the configured distro", { error: message });
+		reportNotice(`Booted the base system: the configured distro is unavailable (${message}).`);
+		return undefined;
+	}
+}
+
 /** The daemon's terminal manager, or null when this host cannot boot one. */
 export function createTerminalSessions(deps: TerminalWiringDeps): TerminalSessionManager | null {
 	const clusterFs = deps.clusterFs;
@@ -54,7 +79,7 @@ export function createTerminalSessions(deps: TerminalWiringDeps): TerminalSessio
 	return new TerminalSessionManager({
 		logger: deps.logger,
 		spawn: async ({ cols, rows }, reportNotice): Promise<TerminalBackend> => {
-			const distroPath = deps.sandboxExecutor?.activeDistro?.path;
+			const distroPath = await terminalDistroPath(deps, reportNotice);
 			const options: UnkernelPtySessionOptions = {
 				clusterFs,
 				persistence: { db: deps.db, siteId: deps.siteId },
@@ -93,6 +118,7 @@ export function createTerminalSessions(deps: TerminalWiringDeps): TerminalSessio
 					"terminal booted without the persistent data disk: another terminal holds it, so root changes last until this one closes",
 					{ path: options.dataDisk.path },
 				);
+				reportNotice(TERMINAL_EPHEMERAL_ROOT_NOTICE);
 			}
 			return {
 				output: session.output,

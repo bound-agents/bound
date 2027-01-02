@@ -414,6 +414,23 @@ describe("unkernel executor distro wiring (host-independent)", () => {
 		await executor.dispose();
 	});
 
+	test("resolveDistro resolves the configured image without booting, once (#1119)", async () => {
+		const fetch = recordingFetch(image);
+		const { fake, executor } = executorWith(
+			{ kind: "named", name: "alpine" },
+			{ fetchDistro: fetch.fetchDistro },
+		);
+		expect(await executor.resolveDistro()).toEqual({ kind: "named", name: "alpine", path: image });
+		expect(fake.boots).toEqual([]);
+		expect(executor.activeDistro).toBeNull();
+		await executor.exec("true");
+		expect(fake.boots[0]?.distro).toBe(image);
+		expect(fetch.calls).toHaveLength(1);
+		await executor.dispose();
+		const builtin = executorWith(undefined);
+		expect(await builtin.executor.resolveDistro()).toBeNull();
+	});
+
 	test("a missing file distro rejects exec and never boots", async () => {
 		const { fake, executor } = executorWith({ kind: "file", path: join(dir, "nope.erofs") });
 		await expect(executor.exec("true")).rejects.toThrow(UnkernelDistroError);

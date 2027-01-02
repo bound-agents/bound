@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { applySchema, findMemoryValueByKey } from "@bound/core";
 import { createClusterFs } from "@bound/sandbox";
 import { TypedEventEmitter } from "@bound/shared";
-import { createTerminalSessions } from "../commands/start/terminal";
+import { createTerminalSessions, TERMINAL_EPHEMERAL_ROOT_NOTICE } from "../commands/start/terminal";
 
 const logger = { info: () => {}, warn: () => {} };
 
@@ -170,4 +170,126 @@ describe("createTerminalSessions (#613)", () => {
 		expect(seen[2]?.dataDisk).toBeUndefined();
 		await baseManager!.close(c.id);
 	});
+
+	test("a terminal opened before bms_bash boots resolves the configured distro and takes the data disk (#1119)", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const seen: Record<string, unknown>[] = [];
+		let resolves = 0;
+		const manager = createTerminalSessions({
+			clusterFs: fs,
+			db: new Database(":memory:"),
+			siteId: "s",
+			eventBus: new TypedEventEmitter(),
+			logger,
+			support: () => ({ supported: true }),
+			sandboxExecutor: {
+				activeDistro: null,
+				resolveDistro: async () => {
+					resolves++;
+					return { kind: "named", name: "debian", path: "/img/debian" };
+				},
+			},
+			dataDiskPath: "/data/sandbox/terminal.kwdata",
+			createSession: (async (options: Record<string, unknown>) => {
+				seen.push(options);
+				return fakeSession(options.dataDisk ?? null);
+			}) as never,
+		});
+		const info = await manager!.create({ cols: 80, rows: 24 });
+		expect(resolves).toBe(1);
+		expect(seen[0]).toMatchObject({
+			distroPath: "/img/debian",
+			dataDisk: { path: "/data/sandbox/terminal.kwdata" },
+		});
+		const notices: string[] = [];
+		manager!.attach(info.id, {
+			onOutput: () => {},
+			onNotice: (m) => notices.push(m),
+			onExit: () => {},
+		});
+		expect(notices).toEqual([]);
+		await manager!.close(info.id);
+	});
+
+	test("a configured distro that cannot be resolved boots the base system with a notice (#1119)", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		const seen: Record<string, unknown>[] = [];
+		const manager = createTerminalSessions({
+			clusterFs: fs,
+			db: new Database(":memory:"),
+			siteId: "s",
+			eventBus: new TypedEventEmitter(),
+			logger,
+			support: () => ({ supported: true }),
+			sandboxExecutor: {
+				activeDistro: null,
+				resolveDistro: async () => {
+					throw new Error("cannot read image /img/missing");
+				},
+			},
+			dataDiskPath: "/data/sandbox/terminal.kwdata",
+			createSession: (async (options: Record<string, unknown>) => {
+				seen.push(options);
+				return fakeSession(null);
+			}) as never,
+		});
+		const info = await manager!.create({ cols: 80, rows: 24 });
+		expect(seen[0]?.distroPath).toBeUndefined();
+		expect(seen[0]?.dataDisk).toBeUndefined();
+		const attachment = manager!.attach(info.id, {
+			onOutput: () => {},
+			onNotice: () => {},
+			onExit: () => {},
+		});
+		expect(attachment?.notice).toContain("cannot read image /img/missing");
+		await manager!.close(info.id);
+	});
+
+	test("a terminal that cannot take the data disk warns in the tab that installs are lost on close (#1119)", async () => {
+		const fs = createClusterFs({ hostName: "t", syncEnabled: false });
+		let opened = 0;
+		const manager = createTerminalSessions({
+			clusterFs: fs,
+			db: new Database(":memory:"),
+			siteId: "s",
+			eventBus: new TypedEventEmitter(),
+			logger,
+			support: () => ({ supported: true }),
+			sandboxExecutor: { activeDistro: { path: "/img/alpine" } } as never,
+			dataDiskPath: "/data/sandbox/terminal.kwdata",
+			createSession: (async () => {
+				opened++;
+				return fakeSession(opened === 1 ? { path: "/data/sandbox/terminal.kwdata" } : null);
+			}) as never,
+		});
+		const listen = (id: string) => {
+			const notices: string[] = [];
+			const attachment = manager!.attach(id, {
+				onOutput: () => {},
+				onNotice: (m) => notices.push(m),
+				onExit: () => {},
+			});
+			return [attachment?.notice, ...notices].filter((n) => n !== undefined);
+		};
+		const holder = await manager!.create({ cols: 80, rows: 24 });
+		const other = await manager!.create({ cols: 80, rows: 24 });
+		expect(listen(holder.id)).toEqual([]);
+		expect(listen(other.id)).toEqual([TERMINAL_EPHEMERAL_ROOT_NOTICE]);
+		await manager!.close(holder.id);
+		await manager!.close(other.id);
+	});
 });
+
+function fakeSession(dataDisk: unknown) {
+	let end!: (e: { kind: "closed"; exitCode: null }) => void;
+	return {
+		output: new ReadableStream(),
+		write: async () => {},
+		resize: () => {},
+		close: async () => end({ kind: "closed", exitCode: null }),
+		ended: new Promise((r) => {
+			end = r;
+		}),
+		dataDisk,
+	};
+}

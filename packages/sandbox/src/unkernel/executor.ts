@@ -463,6 +463,13 @@ export interface UnkernelExecutor {
 	readonly distroFallback: UnkernelDistroFallback | null;
 	/** The data disk the last boot attached, or `null` (none configured, or a base-system boot). */
 	readonly activeDataDisk: ResolvedUnkernelDataDisk | null;
+	/**
+	 * The configured root image, resolved (and fetched) the way the next boot
+	 * resolves it, without booting: `null` for the embedded base system,
+	 * including an `offlineFallback` boot. Resolved once per executor; a
+	 * failed resolution rejects and is retried by the next call.
+	 */
+	resolveDistro(signal?: AbortSignal): Promise<ResolvedUnkernelDistro | null>;
 	exec(command: string, options?: UnkernelExecOptions): Promise<UnkernelExecResult>;
 	/**
 	 * Stop the warm VM, if any, after the running command (if any) finishes,
@@ -1939,6 +1946,7 @@ export function createUnkernelExecutor(options: UnkernelExecutorOptions): Unkern
 		get activeDataDisk() {
 			return activeDataDisk;
 		},
+		resolveDistro: (signal?: AbortSignal) => resolveDistro(signal),
 		exec,
 		dispose: () => serialize(teardown),
 		get commandNames() {
