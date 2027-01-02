@@ -54,6 +54,8 @@ export interface AgyReserveOptions {
 	evict: (runId: string) => Promise<void>;
 	/** Called once when the start has to wait (R-ET56). */
 	onWaiting?: () => void;
+	/** Stops the wait; the reservation then rejects and holds nothing. */
+	signal?: AbortSignal;
 }
 
 export interface AgyMemoryLedgerOptions {
@@ -104,6 +106,8 @@ export class AgyMemoryLedger {
 		const deadline = this.timers.now() + this.waitMs;
 		let announced = false;
 		for (;;) {
+			if (options.signal?.aborted)
+				throw new Error(`harness ${runId} stopped waiting for guest memory`);
 			if (this.holdings.size < this.capacity) {
 				this.holdings.set(runId, {
 					state: "starting",
@@ -124,7 +128,7 @@ export class AgyMemoryLedger {
 				announced = true;
 				options.onWaiting?.();
 			}
-			await this.waitForChange(left);
+			await this.waitForChange(left, options.signal);
 		}
 	}
 
@@ -170,15 +174,17 @@ export class AgyMemoryLedger {
 		return best ? best[0] : null;
 	}
 
-	private waitForChange(ms: number): Promise<void> {
+	private waitForChange(ms: number, signal?: AbortSignal): Promise<void> {
 		return new Promise((resolve) => {
 			const done = () => {
 				this.timers.clearTimeout(handle);
 				this.waiters.delete(done);
+				signal?.removeEventListener("abort", done);
 				resolve();
 			};
 			const handle = this.timers.setTimeout(done, ms);
 			this.waiters.add(done);
+			signal?.addEventListener("abort", done, { once: true });
 		});
 	}
 

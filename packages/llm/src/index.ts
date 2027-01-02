@@ -18,7 +18,29 @@ export type {
 	ResolvedPricing,
 } from "./catalog/resolve-metadata";
 export { AnthropicDriver } from "./drivers/anthropic";
+export {
+	type AgyPrintOutcome,
+	type AgyPrintUsage,
+	classifyAgyPrintOutput,
+} from "./drivers/antigravity/print";
+export {
+	AGY_BINARY_PATH,
+	AGY_RELEASE,
+	type AgyArch,
+	agyArchFromUname,
+	agyArgv,
+	agyCommandEnv,
+	agyHarnessSettings,
+	checkAgyBinaryDigest,
+} from "./drivers/antigravity/release";
 export { BRIDGE_ENTRY_POINTS } from "./drivers/antigravity/tool-policy";
+export {
+	type AgyModel,
+	type AgyUsage,
+	exhaustedAgyModels,
+	parseAgyModels,
+	parseAgyUsage,
+} from "./drivers/antigravity/usage";
 export { markAwsCredentialCacheStale } from "./drivers/aws-credential-cache";
 export { BedrockDriver } from "./drivers/bedrock";
 export { BedrockMantleDriver } from "./drivers/bedrock-mantle";

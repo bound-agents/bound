@@ -3,6 +3,17 @@
  * R-ET41–R-ET56, R-ET115, R-ET139, §4.4).
  */
 import { describe, expect, it } from "bun:test";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type {
 	UnkernelNetworkPolicy,
 	UnkernelSpawnOptions,
@@ -28,9 +39,12 @@ import {
 	agyHolderArgv,
 	agyHolderScript,
 	agyJoinArgv,
+	agyLayerAbsentScript,
 	agyLayerPaths,
 	agyPrepareLayerScript,
 	agySweepScript,
+	agyWriteLayerFileScript,
+	assertAgyLayerFilePath,
 	assertAgyRunId,
 } from "../namespace";
 
@@ -124,6 +138,7 @@ class FakeExecutor implements AgyGuestExecutor {
 		this.networks.push(p);
 		this.network = p;
 	}
+	fail: (command: string) => boolean = () => false;
 	async exec(command: string, options?: { stdin?: string }) {
 		this.warm = true;
 		this.execs.push({ command, ...(options?.stdin !== undefined && { stdin: options.stdin }) });
@@ -132,7 +147,7 @@ class FakeExecutor implements AgyGuestExecutor {
 		return {
 			stdout: m ? `${Number(m[1]) + 1}\n` : "",
 			stderr: "",
-			exitCode: 0,
+			exitCode: this.fail(command) ? 1 : 0,
 			timedOut: false,
 			aborted: false,
 		};
@@ -403,6 +418,101 @@ describe("namespace scripts (R-ET44–R-ET46, §4.4)", () => {
 		);
 		expect(s.indexOf("00bound-sandbox")).toBeLessThan(s.indexOf("cat >"));
 	});
+
+	it("writes a Bound file into the layer where the namespace sees it, read-only", () => {
+		const s = agyWriteLayerFileScript(paths, "/root/.gemini/config/agents/oneoff.md");
+		expect(s).toContain(
+			`[ -d '${paths.upper}/root/.gemini/config/agents' ] || mkdir '${paths.upper}/root/.gemini/config/agents'`,
+		);
+		expect(s).toContain(`cat > '${paths.upper}/root/.gemini/config/agents/oneoff.md'`);
+		expect(s).toContain(`chmod 0444 '${paths.upper}/root/.gemini/config/agents/oneoff.md'`);
+	});
+
+	it("writes a Bound file with the mode asked for, refusing symbolic links on its path", () => {
+		const s = agyWriteLayerFileScript(paths, "/root/.gemini/a.json", "0600");
+		expect(s).toContain(`chmod 0600 '${paths.upper}/root/.gemini/a.json'`);
+		for (const c of ["", "/root", "/root/.gemini", "/root/.gemini/a.json"]) {
+			expect(s).toContain(`[ ! -L '${paths.upper}${c}' ]`);
+		}
+		expect(() => agyWriteLayerFileScript(paths, "/root/x", "0777" as never)).toThrow();
+	});
+
+	it("holder: binds the guest's own /opt/agy read-only over the thread's layer (R-ET22, R-ET26)", () => {
+		const lines = agyHolderScript(paths).split("\n");
+		const find = (s: string) => lines.findIndex((l) => l.includes(s));
+		const overlays = lines.flatMap((l, i) => (l.includes("-t overlay") ? [i] : []));
+		const stage = find("mount -n --bind '/opt/agy' '/mnt/agy'");
+		const bind = find("mount -n --bind '/mnt/agy' '/opt/agy'");
+		expect(lines[stage]).toBe(
+			"if [ -d '/opt/agy' ] && [ ! -L '/opt/agy' ]; then agy=1; mount -n -t tmpfs -o mode=0700 tmpfs /mnt; mkdir /mnt/agy; mount -n --bind '/opt/agy' '/mnt/agy'; fi",
+		);
+		expect(lines[stage - 1]).toBe("agy=0");
+		expect(stage).toBeLessThan(overlays[0] ?? -1);
+		expect(bind).toBeGreaterThan(overlays.at(-1) ?? Number.POSITIVE_INFINITY);
+		expect(lines[bind]).toBe(
+			`if [ "$agy" = 1 ]; then [ ! -L '/opt/agy' ] || exit 1; mkdir -p '/opt/agy'; mount -n --bind '/mnt/agy' '/opt/agy'; mount -n -o remount,bind,ro '/opt/agy'; umount -n /mnt/agy; umount -n /mnt; fi`,
+		);
+		expect(find("mount -n -o remount,bind,ro /")).toBeGreaterThan(bind);
+		expect(find("mount -n -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /mnt")).toBeGreaterThan(bind);
+	});
+
+	it("refuses file paths outside the real layered directories, in /opt/agy, or that are not plain words", () => {
+		for (const bad of [
+			"root/x",
+			"/root",
+			"/root/../etc/x",
+			"/root/./x",
+			"/home/user/x",
+			"/bin/x",
+			"/root/a'b",
+			"/root/a b",
+			"/root//x",
+			"/opt/agy",
+			"/opt/agy/antigravity",
+			"/opt/agy/lib/x",
+		]) {
+			expect(() => agyWriteLayerFileScript(paths, bad)).toThrow();
+		}
+		expect(() => assertAgyLayerFilePath("/opt/other/x")).not.toThrow();
+	});
+});
+
+describe("layer files on disk", () => {
+	function layer() {
+		const root = mkdtempSync(join(tmpdir(), "agy-layer-"));
+		const p = agyLayerPaths(root, "o1");
+		mkdirSync(`${p.upper}/root`, { recursive: true });
+		return { root, p };
+	}
+	const sh = (script: string, stdin: string) =>
+		Bun.spawnSync(["sh", "-c", script], { stdin: Buffer.from(stdin), stderr: "pipe" });
+
+	it("writes the file with its mode, 0444 by default", () => {
+		const { root, p } = layer();
+		try {
+			expect(sh(agyWriteLayerFileScript(p, "/root/.gemini/a.json", "0600"), "{}").exitCode).toBe(0);
+			expect(readFileSync(`${p.upper}/root/.gemini/a.json`, "utf8")).toBe("{}");
+			expect(statSync(`${p.upper}/root/.gemini/a.json`).mode & 0o777).toBe(0o600);
+			expect(sh(agyWriteLayerFileScript(p, "/etc/x.json"), "y").exitCode).toBe(0);
+			expect(statSync(`${p.upper}/etc/x.json`).mode & 0o777).toBe(0o444);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses a symbolic link planted on the path", () => {
+		const { root, p } = layer();
+		const outside = join(root, "outside");
+		mkdirSync(outside);
+		symlinkSync(outside, `${p.upper}/root/.gemini`);
+		try {
+			const r = sh(agyWriteLayerFileScript(p, "/root/.gemini/a.json"), "secret");
+			expect(r.exitCode).not.toBe(0);
+			expect(existsSync(join(outside, "a.json"))).toBe(false);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("AgyHarnessGuest lifecycle", () => {
@@ -447,6 +557,98 @@ describe("AgyHarnessGuest lifecycle", () => {
 		});
 		for (const s of executor.spawns) expect(s.options?.cwd).toBe("/");
 		expect(executor.harnesses()[0]?.options?.env).toEqual({ A: "1" });
+	});
+
+	it("writes the request's files into a new layer before its holder starts", async () => {
+		const { executor, guest } = setup();
+		await guest.startHarness({
+			runId: "o1",
+			ephemeral: true,
+			agentsMd: "",
+			command: ["agy"],
+			files: [{ path: "/root/.gemini/a.json", content: "{}" }],
+		});
+		const write = executor.log.findIndex((l) => l.includes("upper/root/.gemini/a.json"));
+		expect(write).toBeGreaterThanOrEqual(0);
+		expect(write).toBeLessThan(executor.log.indexOf("spawn:unshare"));
+		expect(executor.execs.find((e) => e.command.includes("a.json"))?.stdin).toBe("{}");
+	});
+
+	it("refuses files on a run that is not ephemeral, and bad paths, before reserving memory", async () => {
+		const { executor, guest } = setup();
+		const files = [{ path: "/root/x", content: "" }];
+		await expect(
+			guest.startHarness({ runId: "t1", ephemeral: false, agentsMd: "", command: ["agy"], files }),
+		).rejects.toThrow(/ephemeral/);
+		for (const path of ["/home/user/x", "/opt/agy/antigravity"]) {
+			await expect(
+				guest.startHarness({
+					runId: "o2",
+					ephemeral: true,
+					agentsMd: "",
+					command: ["agy"],
+					files: [{ path, content: "" }],
+				}),
+			).rejects.toThrow();
+		}
+		expect(executor.execs).toEqual([]);
+		expect(guest.ledger.has("t1")).toBe(false);
+		expect(guest.ledger.has("o2")).toBe(false);
+	});
+
+	it("refuses files for a namespace or a layer that already exists", async () => {
+		const { executor, guest, start } = setup();
+		await start("o1", { ephemeral: true });
+		guest.commandStarted("o1");
+		await guest.stopHarness("o1");
+		const files = [{ path: "/root/x", content: "" }];
+		await expect(
+			guest.startHarness({ runId: "o1", ephemeral: true, agentsMd: "", command: ["agy"], files }),
+		).rejects.toThrow(/existing namespace/);
+		const absent = agyLayerAbsentScript(agyLayerPaths("/run/bound/agy-layers", "o3"));
+		executor.fail = (c) => c === absent;
+		await expect(
+			guest.startHarness({ runId: "o3", ephemeral: true, agentsMd: "", command: ["agy"], files }),
+		).rejects.toThrow(/existing layer/);
+		expect(executor.execs.some((e) => e.command.includes("o3/upper"))).toBe(false);
+		expect(executor.deletes().some((e) => e.command.includes("o3"))).toBe(false);
+		expect(executor.holders()).toHaveLength(1);
+		expect(guest.ledger.has("o3")).toBe(false);
+	});
+
+	it("checks a new layer is absent right before preparing it", async () => {
+		const { executor, guest } = setup();
+		await guest.startHarness({
+			runId: "o4",
+			ephemeral: true,
+			agentsMd: "",
+			command: ["agy"],
+			files: [{ path: "/root/x", content: "" }],
+		});
+		const absent = agyLayerAbsentScript(agyLayerPaths("/run/bound/agy-layers", "o4"));
+		const at = executor.execs.findIndex((e) => e.command === absent);
+		expect(at).toBeGreaterThanOrEqual(0);
+		expect(executor.execs[at + 1]?.command).toContain("o4/upper");
+		expect(executor.execs[at + 1]?.command).toContain("mkdir -p");
+	});
+
+	it("an ephemeral start that fails after creating its layer deletes the layer", async () => {
+		const { executor, guest } = setup();
+		executor.fail = (c) => c.startsWith("cat /proc/");
+		await expect(
+			guest.startHarness({
+				runId: "o5",
+				ephemeral: true,
+				agentsMd: "",
+				command: ["agy"],
+				files: [{ path: "/root/x", content: "" }],
+			}),
+		).rejects.toThrow(/no init/);
+		expect(executor.holders()[0]?.killed).toEqual(["SIGKILL"]);
+		expect(executor.deletes().map((e) => e.command)).toEqual([
+			"rm -rf -- '/run/bound/agy-layers/o5'",
+		]);
+		expect(guest.ledger.has("o5")).toBe(false);
 	});
 
 	it("gives each thread its own namespace; a replaced harness joins it while a command runs (R-ET48, R-ET163)", async () => {
@@ -581,6 +783,45 @@ describe("guest memory (R-ET52–R-ET56)", () => {
 		ledger.release("a");
 		await second;
 		expect(ledger.has("b")).toBe(true);
+	});
+
+	it("a start waiting for memory stops waiting when its signal aborts", async () => {
+		const timers = new FakeTimers();
+		const ledger = new AgyMemoryLedger({ guestMemoryMiB: 512 + 256, timers });
+		await ledger.reserve("a", { evict: async () => {} });
+		const ac = new AbortController();
+		const second = ledger.reserve("b", { evict: async () => {}, signal: ac.signal });
+		await flush();
+		ac.abort();
+		await expect(second).rejects.toThrow();
+		expect(ledger.has("b")).toBe(false);
+		expect(timers.count).toBe(0);
+	});
+
+	it("a harness start passes its signal to the memory wait", async () => {
+		const { guest, start } = setup({ guestMemoryMiB: 512 + 256 });
+		await start("t1");
+		guest.promptOpened("t1");
+		const ac = new AbortController();
+		let outcome = "pending";
+		void guest
+			.startHarness({
+				runId: "t2",
+				ephemeral: false,
+				agentsMd: "",
+				command: ["agy"],
+				signal: ac.signal,
+			})
+			.then(
+				() => (outcome = "started"),
+				() => (outcome = "rejected"),
+			);
+		await flush();
+		expect(outcome).toBe("pending");
+		ac.abort();
+		await flush();
+		expect(outcome).toBe("rejected");
+		expect(guest.ledger.has("t2")).toBe(false);
 	});
 
 	it("the start that evicted takes the freed memory, not a start already waiting (R-ET55)", async () => {

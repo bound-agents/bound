@@ -30,15 +30,20 @@ import { AgyMemoryLedger, type AgyTimers, realAgyTimers } from "./memory";
 import {
 	AGY_HOLDER_READY,
 	AGY_PERSISTENT_LAYER_ROOT,
+	type AgyLayerFileMode,
 	type AgyLayerPaths,
 	agyAwaitGoneScript,
 	agyDeleteLayerScript,
 	agyHardenGuestScript,
 	agyHolderArgv,
 	agyJoinArgv,
+	agyLayerAbsentScript,
 	agyLayerPaths,
 	agyPrepareLayerScript,
 	agySweepScript,
+	agyWriteLayerFileScript,
+	assertAgyLayerFileMode,
+	assertAgyLayerFilePath,
 } from "./namespace";
 
 /** The slice of `UnkernelExecutor` the harness guest drives. */
@@ -123,8 +128,25 @@ export interface AgyStartHarness {
 	agentsMd: string;
 	command: readonly string[];
 	env?: Record<string, string>;
+	/**
+	 * Files Bound writes into a layer it creates before the holder starts
+	 * (a one-off call's settings and custom agent, R-ET10). Only an ephemeral
+	 * run takes files, and only when neither its namespace nor its layer
+	 * exists yet, so no file lands in a layer a thread's commands have written.
+	 */
+	files?: readonly AgyLayerFile[];
 	/** The turn shows it is waiting for guest memory (R-ET56). */
 	onWaiting?: () => void;
+	/** Stops a start that is still waiting for guest memory. */
+	signal?: AbortSignal;
+}
+
+export interface AgyLayerFile {
+	/** Absolute path as the namespace sees it; never under `/opt/agy`. */
+	path: string;
+	content: string;
+	/** Default `0444`; `0600` for a file the harness rewrites, such as a login copy. */
+	mode?: AgyLayerFileMode;
 }
 
 export class AgyHarnessGuest {
@@ -209,13 +231,27 @@ export class AgyHarnessGuest {
 		runId: string,
 		ephemeral: boolean,
 		agentsMd: string,
+		files: readonly AgyLayerFile[],
+		created: { layer: boolean },
 	): Promise<Namespace> {
 		await this.retiring.get(runId);
 		await this.ensureStarted();
 		const paths = agyLayerPaths(this.layerRoot, runId);
-		await this.run(agyPrepareLayerScript(paths, ephemeral), agentsMd);
 		const existing = this.namespaces.get(runId);
+		if (existing && files.length > 0) {
+			throw new Error(`harness ${runId} cannot take files into an existing namespace`);
+		}
+		if (!existing && files.length > 0) {
+			const absent = await this.executor.exec(agyLayerAbsentScript(paths));
+			if (absent.exitCode !== 0) {
+				throw new Error(`harness ${runId} cannot take files into an existing layer`);
+			}
+			created.layer = true;
+		}
+		await this.run(agyPrepareLayerScript(paths, ephemeral), agentsMd);
 		if (existing) return existing;
+		for (const file of files)
+			await this.run(agyWriteLayerFileScript(paths, file.path, file.mode), file.content);
 		const argv = agyHolderArgv(paths);
 		// nsenter enters the namespace's working directory; `/` exists in every namespace.
 		const holder = await this.executor.spawn(argv.file, argv.args, { cwd: "/" });
@@ -230,6 +266,8 @@ export class AgyHarnessGuest {
 			return ns;
 		} catch (error) {
 			holder.kill("SIGKILL");
+			// The layer may be deleted next; the holder must be gone first.
+			await holder.ended.catch(() => {});
 			throw error;
 		}
 	}
@@ -275,13 +313,29 @@ export class AgyHarnessGuest {
 	async startHarness(request: AgyStartHarness): Promise<UnkernelSubprocess> {
 		const { runId } = request;
 		agyLayerPaths(this.layerRoot, runId);
+		const files = request.files ?? [];
+		if (files.length > 0 && !request.ephemeral) {
+			throw new Error(`harness ${runId} takes files only on an ephemeral run`);
+		}
+		for (const file of files) {
+			assertAgyLayerFilePath(file.path);
+			if (file.mode !== undefined) assertAgyLayerFileMode(file.mode);
+		}
 		if (this.harnesses.has(runId)) throw new Error(`harness ${runId} is already running`);
 		await this.ledger.reserve(runId, {
 			evict: (victim) => this.stopHarness(victim, "evicted"),
 			...(request.onWaiting && { onWaiting: request.onWaiting }),
+			...(request.signal && { signal: request.signal }),
 		});
+		const created = { layer: false };
 		try {
-			const ns = await this.namespaceFor(runId, request.ephemeral, request.agentsMd);
+			const ns = await this.namespaceFor(
+				runId,
+				request.ephemeral,
+				request.agentsMd,
+				files,
+				created,
+			);
 			const argv = agyJoinArgv(ns.nsPid, request.command);
 			// The executor's prelude enters `cwd` in the guest's own mount namespace,
 			// where the run's directory does not exist; `nsenter -w` enters it.
@@ -298,9 +352,21 @@ export class AgyHarnessGuest {
 			return process;
 		} catch (error) {
 			this.ledger.release(runId);
-			void this.retireIfUnused(runId);
+			if (created.layer) await this.discardLayer(runId);
+			else void this.retireIfUnused(runId);
 			throw error;
 		}
+	}
+
+	/**
+	 * A start that created an ephemeral layer and then failed ends its namespace
+	 * and deletes the layer itself: its caller never learns a run ID to end.
+	 */
+	private async discardLayer(runId: string): Promise<void> {
+		const ns = this.namespaces.get(runId);
+		if (ns) await this.retire(runId, ns);
+		await this.retiring.get(runId);
+		await this.run(agyDeleteLayerScript(agyLayerPaths(this.layerRoot, runId))).catch(() => {});
 	}
 
 	private onHarnessEnded(runId: string, harness: Harness): void {

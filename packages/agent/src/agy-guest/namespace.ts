@@ -11,8 +11,9 @@
  * that holds no block device. It replaces `/run` with a tmpfs holding only the
  * guest tools and the thread's `AGENTS.md` directory (both read-only),
  * replaces `/home` with a tmpfs holding only `/home/user`, and covers `/mnt`,
- * `/media`, and the data disk (and so every other thread's layer) with empty
- * tmpfs. `/home/user` and `/tmp` stay shared. It then keeps only
+ * tmpfs. `/home/user` and `/tmp` stay shared. The guest's own `/opt/agy` is
+ * bound read-only over the layer, so no thread can replace the harness binary
+ * in its layer (R-ET22, R-ET26). It then keeps only
  * {@link AGY_KEPT_CAPS} and sleeps as the namespace's init. Harnesses and
  * their commands join with `nsenter` and keep the same capabilities. Killing
  * the holder ends every process in the namespace.
@@ -67,6 +68,10 @@ const AGY_DEVICE_NODES: readonly (readonly [string, number, number])[] = [
 ];
 /** Marker of a layer that belongs to a one-off call or a run without history (R-ET115). */
 const EPHEMERAL_MARKER = "ephemeral";
+/** The vendor release, bound read-only from the guest's root into every namespace. */
+const AGY_RELEASE_DIR = "/opt/agy";
+/** Where the holder keeps the guest's {@link AGY_RELEASE_DIR} while it lays the thread's layer over `/opt`. */
+const AGY_RELEASE_STAGE = "/mnt/agy";
 /** What the holder prints once its namespace is ready to join. */
 export const AGY_HOLDER_READY = "agy-namespace-ready";
 
@@ -138,6 +143,14 @@ export function agyHardenGuestScript(): string {
 const AGY_APT_SANDBOX_CONF = "/etc/apt/apt.conf.d/00bound-sandbox";
 const AGY_APT_SANDBOX_SETTING = 'APT::Sandbox::User "root";';
 
+/**
+ * Exits non-zero when the run's layer directory exists in any form. A start
+ * that writes files runs it first, so its files land in a layer it created.
+ */
+export function agyLayerAbsentScript(paths: AgyLayerPaths): string {
+	return `[ ! -e '${paths.dir}' ] && [ ! -L '${paths.dir}' ]`;
+}
+
 /** Creates the layer's directories, marks it ephemeral, and writes `AGENTS.md` from stdin. */
 export function agyPrepareLayerScript(paths: AgyLayerPaths, ephemeral: boolean): string {
 	const dirs = AGY_LAYERED_DIRS.flatMap((d) => [`'${paths.upper}${d}'`, `'${paths.work}${d}'`]);
@@ -179,13 +192,20 @@ export function agyHolderScript(paths: AgyLayerPaths): string {
 		`${m} -o remount,bind,ro '${path}'`,
 	];
 	const drop = agyPrivilegeDrop().join(" ");
+	const release = `'${AGY_RELEASE_DIR}'`;
+	const stage = `'${AGY_RELEASE_STAGE}'`;
 	return [
 		// Fail closed: a guest that rebooted since it was hardened permits user namespaces.
 		'[ "$(cat /proc/sys/user/max_user_namespaces)" = 0 ] || exit 1',
 		"set -eu",
 		`${m} --make-rprivate /`,
+		// Keep the guest's own release in view before the thread's layer covers /opt.
+		"agy=0",
+		`if [ -d ${release} ] && [ ! -L ${release} ]; then agy=1; ${m} -t tmpfs -o mode=0700 tmpfs /mnt; mkdir ${AGY_RELEASE_STAGE}; ${m} --bind ${release} ${stage}; fi`,
 		// The thread's layer over the system directories; the rest of / read-only.
 		...overlays,
+		// The layer's /opt/agy never shows: the guest's is bound over it, read-only.
+		`if [ "$agy" = 1 ]; then [ ! -L ${release} ] || exit 1; mkdir -p ${release}; ${m} --bind ${stage} ${release}; ${m} -o remount,bind,ro ${release}; umount -n ${AGY_RELEASE_STAGE}; umount -n /mnt; fi`,
 		"mkdir -p /root/.gemini && chmod 0700 /root/.gemini",
 		`${m} -o remount,bind,ro /`,
 		// Processes of this namespace only; kernel tunables read-only.
@@ -293,4 +313,69 @@ export function agySweepScript(root: string): string {
 
 export function agyDeleteLayerScript(paths: AgyLayerPaths): string {
 	return `rm -rf -- '${paths.dir}'`;
+}
+
+/**
+ * Layered directories that are real directories on every supported image, so a
+ * file written to the layer's upper copy is what the namespace sees there.
+ */
+const AGY_WRITABLE_FILE_ROOTS: ReadonlySet<string> = new Set([
+	"etc",
+	"usr",
+	"var",
+	"opt",
+	"root",
+	"srv",
+]);
+const FILE_SEGMENT = /^[A-Za-z0-9._-]+$/;
+
+/** Modes a Bound file in a layer may have: read-only by default, owner-only for secrets. */
+export type AgyLayerFileMode = "0444" | "0400" | "0600";
+const FILE_MODES: ReadonlySet<string> = new Set<AgyLayerFileMode>(["0444", "0400", "0600"]);
+
+export function assertAgyLayerFileMode(mode: string): asserts mode is AgyLayerFileMode {
+	if (!FILE_MODES.has(mode))
+		throw new Error(`invalid harness layer file mode ${JSON.stringify(mode)}`);
+}
+
+/**
+ * Throws unless `path` is a plain absolute file path under a real layered
+ * directory, outside the vendor release (which the namespace never takes from
+ * the layer).
+ */
+export function assertAgyLayerFilePath(path: string): void {
+	const segments = path.startsWith("/") ? path.slice(1).split("/") : [];
+	const plain =
+		segments.length >= 2 &&
+		AGY_WRITABLE_FILE_ROOTS.has(segments[0] ?? "") &&
+		`/${segments[0]}/${segments[1]}` !== AGY_RELEASE_DIR &&
+		segments.every((s) => FILE_SEGMENT.test(s) && s !== "." && s !== "..");
+	if (!plain) throw new Error(`invalid harness layer file ${JSON.stringify(path)}`);
+}
+
+/**
+ * Writes stdin to `path` in the layer's upper directory with `mode`, so the
+ * namespace sees Bound's file there (harness settings, a custom agent, a
+ * login copy). Each directory on the way, and the file, must not be a symbolic
+ * link; missing directories are made one at a time.
+ */
+export function agyWriteLayerFileScript(
+	paths: AgyLayerPaths,
+	path: string,
+	mode: AgyLayerFileMode = "0444",
+): string {
+	assertAgyLayerFilePath(path);
+	assertAgyLayerFileMode(mode);
+	const segments = path.slice(1).split("/");
+	const dirs = [paths.upper];
+	for (const s of segments.slice(0, -1)) dirs.push(`${dirs.at(-1)}/${s}`);
+	const target = `${paths.upper}${path}`;
+	return [
+		"set -eu",
+		...dirs.map((d) => `[ ! -L '${d}' ] || exit 1; [ -d '${d}' ] || mkdir '${d}'`),
+		`[ ! -L '${target}' ] || exit 1`,
+		`rm -f '${target}'`,
+		`cat > '${target}'`,
+		`chmod ${mode} '${target}'`,
+	].join("\n");
 }
