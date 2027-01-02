@@ -66,6 +66,12 @@ export interface AntigravityServiceDeps {
 	verifyBinary?: () => ReturnType<typeof verifyAgyBinary>;
 	/** Defaults to a {@link PlatformLeaderElection}; tests inject one. */
 	createElection?: AntigravityElectionFactory;
+	/**
+	 * Whether a tombstone seen by the listener has anything on this host to
+	 * sweep. False skips the sweep as done, so a host whose guest never ran
+	 * boots no VM for it. Defaults to always sweeping.
+	 */
+	loginSweepNeeded?: () => boolean;
 }
 
 export interface AntigravityServiceResult {
@@ -130,7 +136,10 @@ export function initAntigravityService(deps: AntigravityServiceDeps): Antigravit
 			subscribeAgyLoginTombstone({
 				db,
 				eventBus,
-				controller: login,
+				controller: {
+					onCredentialDeleted: () =>
+						deps.loginSweepNeeded?.() === false ? Promise.resolve() : login.onCredentialDeleted(),
+				},
 				onError: (error) =>
 					logger.warn("[antigravity] sweeping the login after sign-out failed", {
 						error: error instanceof Error ? error.message : String(error),

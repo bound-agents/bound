@@ -11,6 +11,8 @@ export { registerAdvisoryEventDelivery } from "./advisory-events";
 export { MainAgentLoop } from "./agent-loop";
 export { createFileRefResolver, extractAssistantText } from "./agent-loop-utils";
 export { loadAgentName } from "./agent-name";
+export { AgyBridge } from "./agy-bridge/bridge";
+export { type AgyGuestExecutor, AgyHarnessGuest, agyGuestExecutorOptions } from "./agy-guest/guest";
 export {
 	type AgyLoginGuestHost,
 	agyLoginHarnesses,
@@ -26,6 +28,8 @@ export {
 	type AgyOAuthDeps,
 } from "./agy-provider/service";
 export { AgyKillGate } from "./agy-turn/cancel";
+export { agyLoginBundleTexts } from "./agy-turn/redactor";
+export { createAgyWakeHandler } from "./agy-turn/wake-handler";
 export {
 	AuxAgentLoop,
 	deliverPendingAuxNotifications,

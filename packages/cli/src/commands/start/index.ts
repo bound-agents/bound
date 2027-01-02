@@ -44,6 +44,7 @@ import { registerSighupHandler, waitForReloadShutdown } from "../../sighup.js";
 import { createDaemonControl } from "../service/daemon-control.js";
 import { installShutdownSignals, type ShutdownSignals } from "../service/shutdown-signal.js";
 import { createAgentLoopFactory } from "./agent-factory.js";
+import { type AntigravityRuntime, createAntigravityRuntime } from "./antigravity-runtime.js";
 import { type BmsMcpHost, type BmsMcpHostOptions, createBmsMcpHost } from "./bms-mcp-host.js";
 import type { StartArgs } from "./bootstrap.js";
 import { initBootstrap } from "./bootstrap.js";
@@ -91,6 +92,7 @@ import { resolvePeerPsks } from "./psk.js";
 import { initRelay } from "./relay.js";
 import { createDaemonRolloverNoticeWatcher } from "./rollover-notice.js";
 import {
+	antigravityDataDiskPath,
 	applySandboxNetworkPolicy,
 	initSandbox,
 	resolveHostSandboxNetworkPolicy,
@@ -676,6 +678,28 @@ async function bootNode(
 	relayProcessor.setOAuthProviderRequestConsumer(oauthCallback.providerConsumer);
 	stack.defer(() => oauthCallback.stop());
 
+	// #1085: the Antigravity runtime. Its guest boots at the first command that
+	// needs it, so a host with no `antigravity` backend and no sign-in boots no VM.
+	// Stops before the relay processor and the DB close.
+	let antigravity: AntigravityRuntime | null = null;
+	if (clusterFsObj) {
+		const runtime = createAntigravityRuntime({
+			appContext,
+			getModelBackends: () => appContext.config.modelBackends,
+			vaultKeyRing,
+			relayProcessor,
+			guestOptions: {
+				clusterFs: clusterFsObj.fs,
+				distro: resolveSandboxDistro(appContext.optionalConfig.sandbox),
+				bmsBashNetwork: () => resolveHostSandboxNetworkPolicy(appContext),
+				dataDiskPath: antigravityDataDiskPath(dataDir),
+			},
+		});
+		stack.defer(() => runtime.stop());
+		await runtime.start();
+		antigravity = runtime;
+	}
+
 	// #493: replicated credential store. The WsTransport is created in Phase 8,
 	// so the service reads it late-bound; until then a spoke stays fail-closed.
 	let credentialTransport: CredentialTransport | undefined;
@@ -893,6 +917,7 @@ async function bootNode(
 							callbackRelay: oauthCallback.relay,
 							providerRelay: oauthCallback.providerRelay,
 							localHost: { siteId: appContext.siteId, hostName: appContext.hostName },
+							...(antigravity && { antigravity: antigravity.oauthDeps }),
 						}),
 						ports: {
 							syncPort: options.syncPort,
@@ -999,7 +1024,10 @@ async function bootNode(
 		onReloadStart: () => markAwsCredentialCacheStale(),
 		// R-ET59: a host that stopped being a candidate for an elected service
 		// drains it, stops it and clears its seat.
-		onReloadComplete: () => serverResult.reconcileLeaderCandidacy(),
+		onReloadComplete: async () => {
+			await serverResult.reconcileLeaderCandidacy();
+			await antigravity?.reconcileCandidacy();
+		},
 		// #492: a local `mcp.json` change re-runs the merged effective config through
 		// the same serialized queue the cluster_config / credentials triggers use.
 		onMcpConfigChanged: async () => {
@@ -1014,7 +1042,10 @@ async function bootNode(
 			}
 			await applyModelBackends(newConfig);
 		},
-		onNetworkConfigChanged: () => applySandboxNetworkPolicy(appContext, sandbox, bmsMcpHost),
+		onNetworkConfigChanged: async () => {
+			await applySandboxNetworkPolicy(appContext, sandbox, bmsMcpHost);
+			await antigravity?.applyNetworkPolicy();
+		},
 		// #900: allowed_users applies to live connectors; the rest is reported.
 		onPlatformsConfigChanged: (newConfig) => serverResult.applyPlatformsConfig(newConfig),
 		onWsConfigChanged: async (newWsConfig) => {
@@ -1047,7 +1078,10 @@ async function bootNode(
 	// #590: a replicated cluster network policy write (local or synced) re-applies
 	// the merged guest network policy to the running executor without a restart.
 	const networkPolicyQueue = createSerializedReloadQueue(
-		() => applySandboxNetworkPolicy(appContext, sandbox, bmsMcpHost),
+		async () => {
+			await applySandboxNetworkPolicy(appContext, sandbox, bmsMcpHost);
+			await antigravity?.applyNetworkPolicy();
+		},
 		(error) => {
 			appContext.logger.error("[sandbox] cluster network policy apply failed", {
 				error: error instanceof Error ? error.message : String(error),

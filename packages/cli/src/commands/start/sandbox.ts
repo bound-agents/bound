@@ -507,6 +507,11 @@ export function terminalDataDiskPath(dataDir: string): string {
 	return join(sandboxDataDiskDir(dataDir), "terminal.kwdata");
 }
 
+/** Host path of the Antigravity harness guest's own data disk (R-ET41, R-ET107). */
+export function antigravityDataDiskPath(dataDir: string): string {
+	return join(sandboxDataDiskDir(dataDir), "antigravity.kwdata");
+}
+
 function describeDistro(spec: UnkernelDistroSpec): string {
 	if (spec.kind === "builtin") return "builtin";
 	if (spec.kind === "file") return `file:${spec.path}`;
