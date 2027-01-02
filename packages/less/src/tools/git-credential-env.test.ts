@@ -69,6 +69,15 @@ describe("buildLowboxEnv", () => {
 		expect("GONE" in env).toBe(false);
 	});
 
+	it("turns off MSBuild file tracking unless the base env sets it (#1113)", () => {
+		const env = buildLowboxEnv({ PATH: "C:\\bin" }, { helperPath });
+		expect(env.TrackFileAccess).toBe("false");
+		expect(env.MSBUILDDISABLENODEREUSE).toBe("1");
+		expect(env.UseSharedCompilation).toBe("false");
+		const inherited = buildLowboxEnv({ TrackFileAccess: "true" }, { helperPath });
+		expect(inherited.TrackFileAccess).toBe("true");
+	});
+
 	it("escapes single quotes in the helper path", () => {
 		expect(credentialHelperValue("C:\\it's\\h.exe")).toBe("!'C:/it'\\''s/h.exe' credential-helper");
 	});

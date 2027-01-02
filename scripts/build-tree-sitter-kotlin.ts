@@ -38,7 +38,10 @@
  * `VCINSTALLDIR` is unset this script scans the install directories itself, as
  * `scripts/build-lowbox-helper.ts` does, and hands node-gyp the same variables a
  * Developer Command Prompt sets (`VCINSTALLDIR`, `VSCMD_VER`,
- * `WindowsSDKVersion`), so node-gyp takes its command-prompt path.
+ * `WindowsSDKVersion`), so node-gyp takes its command-prompt path. It also sets
+ * `TrackFileAccess=false` when unset: MSBuild's `FileTracker` cannot resolve its
+ * common application data paths inside the lowbox, and the `CL` task dies with
+ * `MSB4018` ("The path is not of a legal form").
  *
  * Bun's isolated linker can link `node_modules/.bun/<pkg>/node_modules/tree-sitter-kotlin`
  * onward into its install cache (on Windows, `%TEMP%\bound-bun-install-cache\...`).
@@ -286,6 +289,19 @@ export function visualStudioEnvForNodeGyp(
 	return env;
 }
 
+/**
+ * MSBuild variables for the Windows build. `FileTracker` throws in its type
+ * initializer inside an AppContainer, so file tracking is off unless the
+ * caller already chose a value (#1113).
+ */
+export function msbuildEnvForNodeGyp(
+	env: Record<string, string | undefined>,
+	platform: string = process.platform,
+): Record<string, string> {
+	if (platform !== "win32" || env.TrackFileAccess !== undefined) return {};
+	return { TrackFileAccess: "false" };
+}
+
 async function main(): Promise<void> {
 	const packageRoot = resolveKotlinPackageRoot();
 	// CI rebuilds the dependency links on each runner; transfer only the native addon.
@@ -343,7 +359,12 @@ async function buildAddon(packageRoot: string, dependencyDirs: string[]): Promis
 			`[build-tree-sitter-kotlin] using Visual Studio ${visualStudioEnv.VSCMD_VER} at ${visualStudioEnv.VCINSTALLDIR}`,
 		);
 	const nodePath = nodePathWithDependencies(dependencyDirs, process.env.NODE_PATH);
-	const env = { ...process.env, ...visualStudioEnv, ...(nodePath ? { NODE_PATH: nodePath } : {}) };
+	const env = {
+		...process.env,
+		...msbuildEnvForNodeGyp(process.env),
+		...visualStudioEnv,
+		...(nodePath ? { NODE_PATH: nodePath } : {}),
+	};
 	const code = await runBuildWithRetries(async () => {
 		const child = Bun.spawn([process.execPath, nodeGypBuildBin], {
 			cwd: packageRoot,

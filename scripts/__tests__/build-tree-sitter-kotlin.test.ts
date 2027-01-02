@@ -6,6 +6,7 @@ import { delimiter, join, sep } from "node:path";
 import { cleanupTmpDirSync } from "../../packages/shared/src/test-utils";
 import {
 	kotlinDependencyDirs,
+	msbuildEnvForNodeGyp,
 	nodePathWithDependencies,
 	runBuildWithRetries,
 	visualStudioEnvForNodeGyp,
@@ -210,6 +211,23 @@ describe("visualStudioEnvForNodeGyp", () => {
 				windowsKitsRoot: makeKits([{ version: "10.0.26100.0", lib: false }]),
 			}),
 		).toBeUndefined();
+	});
+});
+
+// #1113: inside the AppContainer lowbox MSBuild's FileTracker throws in its type
+// initializer and the CL task fails with MSB4018; TrackFileAccess=false avoids it.
+describe("msbuildEnvForNodeGyp", () => {
+	it("turns off file tracking on Windows when unset", () => {
+		expect(msbuildEnvForNodeGyp({}, "win32")).toEqual({ TrackFileAccess: "false" });
+	});
+
+	it("keeps a caller's TrackFileAccess", () => {
+		expect(msbuildEnvForNodeGyp({ TrackFileAccess: "true" }, "win32")).toEqual({});
+	});
+
+	it("adds nothing off Windows", () => {
+		expect(msbuildEnvForNodeGyp({}, "darwin")).toEqual({});
+		expect(msbuildEnvForNodeGyp({}, "linux")).toEqual({});
 	});
 });
 
