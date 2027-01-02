@@ -130,12 +130,38 @@ describe("external wake builder (piece 13 step 8)", () => {
 		expect(checkExternalWake(db, parsed.data)).toBeNull();
 		expect(parsed.data.trigger_count).toBe(2);
 		expect(parsed.data.context.history_sources.map((s) => s.id)).toEqual(["m1"]);
+		expect(parsed.data.context.history_sources.map((s) => s.use)).toEqual(["message"]);
+		expect(parsed.data.no_history).toBe(false);
 		expect(parsed.data.context.history.every((s) => s.kind === "inline")).toBe(true);
 		expect(parsed.data.repeated).toEqual({
 			known: true,
 			keys: ["memory:mem-pin"],
 			hashes: { "memory:mem-pin": { value: hashRepeatedText("PINNED-BODY") } },
 		});
+	});
+
+	it("carries a run without history as no_history (R-ET108)", () => {
+		const db = seed(null);
+		msg(db, "m1", "user", "hello", -60_000);
+		const built = build(db, assemble(db), { noHistory: true });
+		if (!built.ok) throw new Error(built.reason);
+		const parsed = externalNotifyWakeupPayloadSchema.parse(JSON.parse(JSON.stringify(built.wake)));
+		expect(parsed.no_history).toBe(true);
+	});
+
+	it("carries each history source's use, a purge record included (R-ET99)", () => {
+		const db = seed(null);
+		msg(db, "m1", "user", "hello", -60_000);
+		msg(db, "p1", "purge", JSON.stringify({ target_ids: ["m1"] }), -50_000);
+		msg(db, "m2", "user", "after", -40_000);
+		const r = assemble(db);
+		const built = build(db, r);
+		if (!built.ok) throw new Error(built.reason);
+		const parsed = externalNotifyWakeupPayloadSchema.parse(JSON.parse(JSON.stringify(built.wake)));
+		expect(parsed.context.history_sources.map((s) => [s.id, s.use])).toEqual(
+			(r.parts?.historySources ?? []).map((s) => [s.id, s.use]),
+		);
+		expect(parsed.context.history_sources.find((s) => s.id === "p1")?.use).toBe("purge-record");
 	});
 
 	it("hashes only the summary for the thread's own summary", () => {

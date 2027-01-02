@@ -113,7 +113,8 @@ export class AgySessionStore {
 		);
 	}
 
-	private async deleteLedger(sessionId: string): Promise<void> {
+	/** Removes the session's ledger, so the session is never resumed. */
+	async deleteLedger(sessionId: string): Promise<void> {
 		const file = this.ledgerFile(sessionId);
 		const dir = this.ledgerDir();
 		await this.run(

@@ -575,9 +575,19 @@ export const externalNotifyWakeupPayloadSchema = z
 				.object({ text: z.string(), satellite: z.string().min(1), directory: z.string().min(1) })
 				.nullable(),
 			history: z.array(contextSegmentSchema),
-			/** The stored rows the history was made from, oldest first (R-ET79), ids unique. */
+			/**
+			 * The stored rows the history was made from, oldest first (R-ET79), ids unique,
+			 * each with how the history used it (`AssembledHistorySource.use`). A source
+			 * without a use counts as `message`.
+			 */
 			history_sources: z
-				.array(z.object({ id: z.string().min(1), content_hash: z.string().min(1) }))
+				.array(
+					z.object({
+						id: z.string().min(1),
+						content_hash: z.string().min(1),
+						use: z.enum(["message", "folded", "purged", "purge-record", "not-shown"]).optional(),
+					}),
+				)
 				.refine((sources) => new Set(sources.map((s) => s.id)).size === sources.length, {
 					message: "duplicate id",
 				}),
@@ -586,6 +596,8 @@ export const externalNotifyWakeupPayloadSchema = z
 		idempotency_key: z.string().min(1).optional(),
 		/** #1085 R-ET176: the task a task run's wake runs; other wakes carry none. */
 		task_id: z.string().min(1).optional(),
+		/** R-ET108: the run uses no thread history; absent means false. */
+		no_history: z.boolean().optional(),
 		/** Only an erased stub kept for its fence carries this; a wake never does. */
 		erased: z.never().optional(),
 	})

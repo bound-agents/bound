@@ -95,6 +95,8 @@ export interface AgyTurnEnd {
 	usage: AgyTurnUsage;
 	/** How each prompt ended and its final usage, in sending order (`endExternalTurn`). */
 	prompts: ExternalPromptResult[];
+	/** Why the turn stopped early; `harness-exited` ends it under R-ET167. */
+	stopReason: AgyTurnStopReason | null;
 }
 
 export type AgyTurnStopReason = "cancelled" | "loop-guard" | "silence" | "harness-exited";
@@ -339,7 +341,7 @@ export class AgyTurnRunner {
 		const prompts = [...this.prompts.values()].map(
 			(p) => p ?? { outcome: "unresolved" as const, usage: null },
 		);
-		o.endTurn(turnId, { status, usage, prompts });
+		o.endTurn(turnId, { status, usage, prompts, stopReason: reason });
 		return { turnId, status, stopReason: reason, usage, guard: this.guard };
 	}
 

@@ -168,6 +168,31 @@ describe("parseNotifyWakeup external form", () => {
 		expect(parseNotifyWakeup(JSON.stringify(wake)).form).toBe("external-invalid");
 	});
 
+	it("keeps each history source's use and refuses an unknown one (R-ET99)", () => {
+		const wake = externalWake();
+		const context = wake.context as Record<string, unknown>;
+		context.history_sources = [
+			{ id: "m1", content_hash: "h1", use: "purge-record" },
+			{ id: "m2", content_hash: "h2" },
+		];
+		const parsed = parseNotifyWakeup(JSON.stringify(wake));
+		expect(parsed.form === "external" && parsed.value.context.history_sources).toEqual([
+			{ id: "m1", content_hash: "h1", use: "purge-record" },
+			{ id: "m2", content_hash: "h2" },
+		]);
+		context.history_sources = [{ id: "m1", content_hash: "h1", use: "shown" }];
+		expect(parseNotifyWakeup(JSON.stringify(wake)).form).toBe("external-invalid");
+	});
+
+	it("keeps no_history and refuses a non-boolean one (R-ET108)", () => {
+		const parsed = parseNotifyWakeup(JSON.stringify({ ...externalWake(), no_history: true }));
+		expect(parsed.form === "external" && parsed.value.no_history).toBe(true);
+		const absent = parseNotifyWakeup(JSON.stringify(externalWake()));
+		expect(absent.form === "external" && absent.value.no_history).toBeUndefined();
+		const wrong = parseNotifyWakeup(JSON.stringify({ ...externalWake(), no_history: 1 }));
+		expect(wrong.form).toBe("external-invalid");
+	});
+
 	it("accepts each native effort value as the thinking level", () => {
 		for (const level of ["none", "minimal", "low", "medium", "high", "xhigh", "max"]) {
 			const wake = { ...externalWake(), thinking_level: level };

@@ -1143,6 +1143,7 @@ export abstract class BoundAgentLoop extends ModularAgentLoop {
 			})),
 			...(continuationCue ? { continuationCue } : {}),
 			nowMs,
+			noHistory: this.config.noHistory === true,
 		};
 	}
 

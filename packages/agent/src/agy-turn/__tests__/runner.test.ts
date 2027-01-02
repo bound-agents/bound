@@ -272,6 +272,7 @@ describe("a turn that completes (R-ET143 to R-ET148, R-ET169)", () => {
 							},
 						},
 					],
+					stopReason: null,
 				},
 			},
 		]);

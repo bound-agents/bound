@@ -56,6 +56,8 @@ export interface ExternalWakeBuildInput {
 	 * varying tail, so the prompt says the work stopped partway and is to be continued.
 	 */
 	continuationCue?: string;
+	/** R-ET108: the run uses no thread history. */
+	noHistory?: boolean;
 }
 
 export type ExternalWakeBuildResult =
@@ -161,6 +163,7 @@ export function buildExternalWake(
 			tools: input.tools,
 			file_read_scope: input.fileReadScope,
 			...(input.taskId && { task_id: input.taskId }),
+			no_history: Boolean(input.noHistory),
 			context: {
 				identity: parts.identity,
 				stable: parts.stable,
@@ -169,6 +172,7 @@ export function buildExternalWake(
 				history_sources: parts.historySources.map((s) => ({
 					id: s.id,
 					content_hash: s.contentHash,
+					use: s.use,
 				})),
 				varying: withContinuationCue(parts.varying, input.continuationCue),
 			},
