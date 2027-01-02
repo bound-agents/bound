@@ -59,36 +59,31 @@ Each executing host resolves effort in this precedence order:
 
 1. Explicit per-invocation effort (such as `effort` on an `aux` `invoke` or Yard `infer()` call).
 2. Per-model runtime setting (`routing.model_efforts`).
-3. Cluster default runtime setting (`routing.default_effort`).
-4. Static `effort` in the `models` config section (per-backend `effort`, then `defaults.effort`).
+3. Static `effort` in the `models` config section (the backend's own `effort`, a namespace entry's `effort`, or its `model_overrides` entry).
+4. Nothing: Bound sends no effort and the provider's default applies.
+
+There is no cluster-wide effort default. One level means different things on different models, so every setting names one model.
 
 ### Change effort with `boundctl`
 
 Runtime effort changes replicate cluster-wide and apply on the next turn without restarting Bound or editing `config/config.js`.
 
-Set a cluster-wide default effort:
-
-```bash
-boundctl effort set medium
-```
-
-Override effort for one logical model:
+Set effort for one logical model:
 
 ```bash
 boundctl effort set low --model <logical-model>
 ```
 
-Inspect active cluster and per-model effort settings:
+Inspect per-model effort settings:
 
 ```bash
 boundctl effort show
 ```
 
-Remove a per-model override or clear the cluster default:
+Remove a per-model setting:
 
 ```bash
 boundctl effort clear --model <logical-model>
-boundctl effort clear
 ```
 
 Replace `<logical-model>` with an advertised logical model name. See [Change reasoning effort at runtime](/bound/operations/cli/#change-reasoning-effort-at-runtime) for flags and exit behavior.
@@ -96,6 +91,12 @@ Replace `<logical-model>` with an advertised logical model name. See [Change rea
 ### Change effort from `boundless`
 
 In the `boundless` terminal client, run `/effort <level>` to update the currently selected model's cluster-wide effort, `/effort` with no argument to inspect the effective level, or `/effort clear` to remove the per-model override.
+
+`/effort` accepts the levels the selected model advertises, or every level when it publishes no ladder, and reports when a model does not support reasoning effort. The status bar shows `effort <level>` for a reasoning model, or `effort default` when no override is set.
+
+### Change effort from the web UI
+
+In a thread, the **Effort** selector next to the model picker shows the selected model's override, or `Default` when none is set. It appears only for models that advertise reasoning support and lists that model's levels. Choosing a level, or `Default` to clear it, changes the setting cluster-wide for that model, not only for the thread.
 
 ## Operate routes and refresh the catalog
 

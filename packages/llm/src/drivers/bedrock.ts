@@ -589,7 +589,7 @@ export class BedrockDriver implements LLMBackend {
  * When `params.thinking?.type === "disabled"`, `maxReasoningEffort` is never
  * forwarded: Anthropic receives `{ type: "disabled" }`, and non-Anthropic
  * models omit `reasoningConfig` entirely so non-reasoning models (e.g. Nova
- * Pro) don't reject a stray effort from top-level `defaults.effort`.
+ * Pro) don't reject a stray effort inherited from a namespace entry's `effort`.
  *
  * Detection mirrors the SDK: substring match on `"anthropic"` / `"openai"` in
  * the model id, which covers both plain ids (`anthropic.claude-opus-4-7`) and

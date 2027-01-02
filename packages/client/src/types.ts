@@ -242,6 +242,18 @@ export interface ClusterModelInfo {
 	host: string;
 	via: "local" | "relay";
 	status: "local" | "online" | "offline?";
+	/**
+	 * Reasoning surface merged across the logical model's chat routes (any route
+	 * supports it; union of ladders). Absent when unknown, including on older servers.
+	 */
+	reasoning?: ModelReasoningInfo;
+}
+
+/** A logical model's reasoning surface (`mergeRouteReasoning` in @bound/shared). */
+export interface ModelReasoningInfo {
+	supported: boolean;
+	/** Union of supporting routes' ladders, ascending; absent when no ladder bounds it. */
+	effort_values?: string[];
 }
 
 export interface ModelsResponse {
@@ -312,6 +324,8 @@ export interface ModelRoutingInfo {
 	fallback_policy: FallbackPolicyInfo;
 	routes: RouteSupplyInfo[];
 	stale_routes: StaleRouteInfo[];
+	/** Merged reasoning surface; absent when unknown, including on older servers. */
+	reasoning?: ModelReasoningInfo;
 }
 
 export interface RoutingModelsResponse {
@@ -334,8 +348,6 @@ export interface ClusterDefaultsResponse {
 		[name: string]: string | undefined;
 	};
 	aliases: Array<{ provider_key: string; logical_model: string | null }>;
-	/** Cluster default reasoning effort (`routing.default_effort`), or null when unset. */
-	default_effort: string | null;
 	/** Logical model → reasoning effort (`routing.model_efforts`). */
 	model_efforts: Record<string, string>;
 }

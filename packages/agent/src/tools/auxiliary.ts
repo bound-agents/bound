@@ -96,7 +96,7 @@ const auxSchema = z.object({
 		.enum(REASONING_EFFORT_LEVELS)
 		.optional()
 		.describe(
-			"Reasoning effort for this invocation only (for invoke). Overrides the cluster's routing.model_efforts and routing.default_effort; the executing host still clamps it to what the model supports.",
+			"Reasoning effort for this invocation only (for invoke). Overrides the cluster's routing.model_efforts entry and the backend's static effort; the executing host still clamps it to what the model supports.",
 		),
 	background: z
 		.boolean()

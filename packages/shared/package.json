@@ -23,6 +23,7 @@
 		"./inline-media": "./src/inline-media.ts",
 		"./attachment-media": "./src/attachment-media.ts",
 		"./agent-name": "./src/agent-name.ts",
+		"./reasoning-ladder": "./src/reasoning-ladder.ts",
 		"./notification-format": "./src/notification-format.ts",
 		"./streaming-tool-input": "./src/streaming-tool-input.ts",
 		"./stream-smoother": "./src/stream-smoother.ts",

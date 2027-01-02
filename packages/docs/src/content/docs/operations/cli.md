@@ -897,26 +897,27 @@ exits 1 if the refresh or fetch fails, the host is shutting down, or `models_dev
 
 ```text
 boundctl effort show [--url URL]
-boundctl effort set <level> [--model <logical-model>] [--url URL]
-boundctl effort clear [--model <logical-model>] [--url URL]
+boundctl effort set <level> --model <logical-model> [--url URL]
+boundctl effort clear --model <logical-model> [--url URL]
 ```
 
-Reads or edits cluster-wide and per-model reasoning effort settings on the running daemon (see
-[cluster reasoning effort configuration](/bound/reference/configuration/#routingdefault_effort-and-routingmodel_efforts)
-for the stored config keys). Every executing host applies updates on its next inference without a
-restart or `models` config edit.
+Reads or edits per-model reasoning effort on the running daemon (see
+[`routing.model_efforts`](/bound/reference/configuration/#routingmodel_efforts)
+for the stored config key). Every executing host applies updates on its next inference without a
+restart or `models` config edit. There is no cluster-wide default: one effort level means different
+things on different models, so `set` and `clear` always name a logical model.
 
-- `show` prints the cluster default (or `(unset)`), each per-model entry sorted by model, and the
-  precedence line.
-- `set <level>` sets the cluster default; with `--model` it sets one logical model's entry and
-  leaves the others alone. `<level>` is one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
-  or `max`; any other value exits 1 before a request is sent.
-- `clear` removes the cluster default; with `--model` it removes that model's entry.
+- `show` prints each per-model entry sorted by model (or `(none)`), and the precedence line.
+- `set <level> --model <logical-model>` sets one logical model's entry and leaves the others
+  alone. `<level>` is one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`; any
+  other value exits 1 before a request is sent.
+- `clear --model <logical-model>` removes that model's entry.
+- `set` or `clear` without `--model` exits 1 before a request is sent.
 
 Precedence on the executing host is explicit invocation effort (aux `invoke`, Yard `infer()`) >
-per-model entry > cluster default > the static `models` config `effort`. Model capability limits
-still apply to the effective level. Passing a `--model` that matches no advertised logical model
-and has no stored entry exits 1 with an error.
+per-model entry > the static `models` config `effort` > nothing sent (the provider's default).
+Model capability limits still apply to the effective level. Passing a `--model` that matches no
+advertised logical model and has no stored entry exits 1 with an error.
 
 ```bash
 boundctl effort set low --model ergo-1-0

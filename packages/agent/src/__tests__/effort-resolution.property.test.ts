@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, it } from "bun:test";
 import { applySchema, insertRow, updateRow } from "@bound/core";
 import { DEFAULT_BACKEND_CAPABILITIES, ModelRouter } from "@bound/llm";
-import { ROUTING_DEFAULT_EFFORT_KEY, ROUTING_MODEL_EFFORTS_KEY } from "@bound/shared";
+import { ROUTING_MODEL_EFFORTS_KEY } from "@bound/shared";
 import fc from "fast-check";
 import { resolveRuntimeEffort } from "../effort-resolution";
 
@@ -20,6 +20,10 @@ const operations = fc.record({
 	modelValue: fc.oneof(choices, fc.integer({ min: 0, max: 2 })),
 	mode: fc.constantFrom("replace", "clear", "delete", "malformed"),
 });
+
+// A stale `routing.default_effort` row (no longer read) is written with random
+// values on every step to prove it never contributes an effort.
+const STALE_DEFAULT_EFFORT_KEY = "routing.default_effort";
 
 it("selects the first valid scope, then clamps to the nearest catalog effort", () => {
 	fc.assert(
@@ -84,7 +88,7 @@ it("selects the first valid scope, then clamps to the nearest catalog effort", (
 				);
 				const at = "2026-01-01T00:00:00.000Z";
 				const site = "test";
-				for (const key of [ROUTING_DEFAULT_EFFORT_KEY, ROUTING_MODEL_EFFORTS_KEY])
+				for (const key of [STALE_DEFAULT_EFFORT_KEY, ROUTING_MODEL_EFFORTS_KEY])
 					insertRow(
 						db,
 						"cluster_config",
@@ -106,19 +110,12 @@ it("selects the first valid scope, then clamps to the nearest catalog effort", (
 						{ value: map, deleted: Number(mode === "delete") },
 						site,
 					);
-					updateRow(db, "cluster_config", ROUTING_DEFAULT_EFFORT_KEY, { value: cluster }, site);
-					let clusterValue: unknown;
-					try {
-						clusterValue = JSON.parse(cluster);
-					} catch {
-						/* invalid framing supplies no effort */
-					}
-					const chosen = [
-						request,
-						mode === "replace" ? modelValue : undefined,
-						clusterValue,
-						fallback,
-					].find((v) => rank(v) >= 0);
+					updateRow(db, "cluster_config", STALE_DEFAULT_EFFORT_KEY, { value: cluster }, site);
+					// Precedence: explicit > per-model row > static backend effort. The
+					// stale default row is never consulted.
+					const chosen = [request, mode === "replace" ? modelValue : undefined, fallback].find(
+						(v) => rank(v) >= 0,
+					);
 					const closest = [...ladder].sort(
 						(a, b) => Math.abs(rank(a) - rank(chosen)) - Math.abs(rank(b) - rank(chosen)),
 					)[0];

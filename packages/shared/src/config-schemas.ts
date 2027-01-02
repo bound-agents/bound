@@ -164,17 +164,15 @@ export type CacheWarmingConfig = z.infer<typeof cacheWarmingConfigSchema>;
 
 // Top-level operator-preference defaults (2026-11-21-model-catalog.md §3,
 // requirement 3). A value here is applied to every backend that does NOT set
-// the same field itself; a per-backend value always wins. This exists so an
-// operator states a cluster-wide preference once rather than copying it onto
-// each entry (the minimal-configuration goal), while leaving derivation from
-// catalog reasoning metadata (§3.1) to fill backends that set neither.
+// the same field itself; a per-backend value always wins.
 //
-//   - `effort` — the output-config depth knob. The accepted vocabulary is
-//     provider-specific (validated per-driver, like the per-backend field); a
-//     default a given model does not list is clamped to the nearest listed
-//     value or dropped by the driver's own effort resolution, never sent raw.
 //   - `cache_ttl` — the prompt-cache lifetime hint, same shape as the
 //     per-backend `cache_ttl`.
+//   - `effort` is accepted and ignored. One effort level means different
+//     things on different models, so there is no cross-model default: set
+//     `effort` per backend (or per namespace `model_overrides` entry), or per
+//     logical model in `routing.model_efforts`. The loader logs a warning when
+//     the key is present. Any value is accepted because none is used.
 //   - `thinking` is intentionally NOT accepted here: the `thinking` shapes are
 //     provider-specific (adaptive is Anthropic-only; a generic `{type:"enabled"}`
 //     would be wrong for a model that only supports effort or a toggle), so a
@@ -183,7 +181,7 @@ export type CacheWarmingConfig = z.infer<typeof cacheWarmingConfigSchema>;
 //     (§3.1) instead, which is model-specific by construction.
 const modelDefaultsSchema = z
 	.object({
-		effort: effortSchema.optional(),
+		effort: z.unknown().optional(),
 		cache_ttl: durationStringSchema().optional(),
 	})
 	.strict();

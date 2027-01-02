@@ -1,8 +1,13 @@
 import { Database } from "bun:sqlite";
 import { expect, it } from "bun:test";
-import { applySchema, insertRow, listPendingRateLimitParkTasksForThread } from "@bound/core";
+import {
+	applySchema,
+	insertRow,
+	listPendingRateLimitParkTasksForThread,
+	updateRow,
+} from "@bound/core";
 import { DEFAULT_BACKEND_CAPABILITIES, LLMError, ModelRouter, makeRouteId } from "@bound/llm";
-import { ROUTING_DEFAULT_EFFORT_KEY, ROUTING_MODEL_EFFORTS_KEY, type Task } from "@bound/shared";
+import { ROUTING_MODEL_EFFORTS_KEY, type Task } from "@bound/shared";
 import { resolveRuntimeEffort } from "../effort-resolution";
 import { removeEdges, traverseGraph, upsertEdge } from "../graph-queries";
 import { resolveModel } from "../model-resolution";
@@ -103,14 +108,15 @@ it("does not use an inherited property as effort and accepts an own __proto__ ke
 	insertRow(
 		db,
 		"cluster_config",
-		{ key: ROUTING_DEFAULT_EFFORT_KEY, value: '"low"', modified_at: at, deleted: 0 },
+		{ key: ROUTING_MODEL_EFFORTS_KEY, value: '{"other":"low"}', modified_at: at, deleted: 0 },
 		site,
 	);
-	expect(resolveRuntimeEffort(db, router, "backend")).toBe("low");
-	insertRow(
+	expect(resolveRuntimeEffort(db, router, "backend")).toBeUndefined();
+	updateRow(
 		db,
 		"cluster_config",
-		{ key: ROUTING_MODEL_EFFORTS_KEY, value: '{"__proto__":"high"}', modified_at: at, deleted: 0 },
+		ROUTING_MODEL_EFFORTS_KEY,
+		{ value: '{"__proto__":"high"}' },
 		site,
 	);
 	expect(resolveRuntimeEffort(db, router, "backend")).toBe("high");

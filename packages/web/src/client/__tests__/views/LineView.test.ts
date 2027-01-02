@@ -92,6 +92,8 @@ async function mountView(
 		messages?: Msg[];
 		status?: Record<string, unknown>;
 		threadRoute?: () => unknown;
+		/** Extra fake routes registered before mount. */
+		routes?: (dom: ReturnType<typeof installDom>) => void;
 	} = {},
 ) {
 	const threadId = opts.threadId ?? "thread-abc-1234567890";
@@ -108,6 +110,7 @@ async function mountView(
 	// real ModelsResponse shape so a child fetch never surfaces an unhandled
 	// rejection during an unrelated assertion.
 	dom.route("GET", "/api/status/models", () => ({ models: [], default: "" }));
+	opts.routes?.(dom);
 	// MCP app host / instances aren't exercised here but the component touches
 	// these stores; no route needed since it only reads module stores.
 	const Component = (await import("../../views/LineView.svelte")).default;
@@ -149,6 +152,42 @@ describe("LineView", () => {
 		// A user turn exists.
 		expect(target.textContent).toContain("Turns · 1");
 		expect(target.textContent).toContain("Hello there");
+	});
+
+	it("shows the effort selector for the active reasoning model and follows a ModelSelector pick", async () => {
+		const entry = (id: string, reasoning?: unknown) => ({
+			logical_model: id,
+			display_name: id.toUpperCase(),
+			routes: [
+				{ route_id: `s:p:${id}`, host_name: "h", provider: "p", health: "healthy", drained: false },
+			],
+			...(reasoning ? { reasoning } : {}),
+		});
+		const { target } = await mountView({
+			thread: thread({ model_hint: "opus" }),
+			routes: (d) => {
+				d.route("GET", "/api/routing/models", () => ({
+					models: [
+						entry("opus", { supported: true, effort_values: ["low", "high"] }),
+						entry("plain", { supported: false }),
+					],
+				}));
+				d.route("GET", "/api/routing/cluster-defaults", () => ({
+					roles: {},
+					model_efforts: { opus: "high" },
+				}));
+			},
+		});
+		const d = requireDom();
+		await d.settle();
+		const effort = () =>
+			target.querySelector(".input-meta .effort-selector select") as HTMLSelectElement | null;
+		expect(effort()?.value).toBe("high");
+		(target.querySelector("#model") as HTMLButtonElement).click();
+		await d.settle();
+		(target.querySelector('[role="option"][data-value="plain"]') as HTMLElement).click();
+		await d.settle();
+		expect(effort()).toBeNull();
 	});
 
 	it("shows the thread's model_hint in the header over an older message model", async () => {

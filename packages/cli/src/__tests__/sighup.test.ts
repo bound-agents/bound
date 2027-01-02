@@ -751,6 +751,42 @@ describe("SIGHUP handler", () => {
 		expect(mockAppContext.config?.modelBackends?.backends[0].id).toBe("new");
 	});
 
+	it("warns once per reload that defaults.effort is ignored, and still reloads", async () => {
+		const { reloadConfigs } = await import("../sighup.js");
+		const backend = {
+			id: "a",
+			provider: "openai-compatible",
+			model: "llama3",
+			base_url: "http://localhost:11434",
+			context_window: 4096,
+		};
+		writeFileSync(
+			join(tempDir, "model_backends.json"),
+			JSON.stringify({ backends: [backend], default: "a" }),
+		);
+		const { loadModelBackendsConfig } = await import("@bound/agent");
+		const mockAppContext: TestAppContext = {
+			logger: testLogger,
+			optionalConfig: {},
+			config: { modelBackends: await loadModelBackendsConfig(tempDir) },
+		};
+		writeFileSync(
+			join(tempDir, "model_backends.json"),
+			JSON.stringify({
+				backends: [backend],
+				default: "a",
+				defaults: { effort: "medium", cache_ttl: "1h" },
+			}),
+		);
+		await reloadConfigs({ appContext: mockAppContext, configDir: tempDir, logger: testLogger });
+		const ignored = testLogger
+			.getMessages("warn")
+			.filter((m) => m.includes('"defaults.effort" is ignored'));
+		expect(ignored).toHaveLength(1);
+		expect(mockAppContext.config?.modelBackends?.defaults?.cache_ttl).toBe("1h");
+		expect(testLogger.getMessages("error")).toEqual([]);
+	});
+
 	it("switches from JSON fallback to a newly-created JavaScript override on reload", async () => {
 		const { reloadConfigs } = await import("../sighup.js");
 		const jsonBackends = {

@@ -383,6 +383,52 @@ describe("/api/models cluster aggregation (AC5.1-AC5.5)", () => {
 	});
 
 	describe("Edge cases", () => {
+		it("merges route reasoning into local and remote rows, and omits it when unknown", async () => {
+			const now = new Date().toISOString();
+			db.prepare("UPDATE hosts SET models = ? WHERE site_id = ?").run(
+				JSON.stringify([
+					{
+						id: "local-claude",
+						logical_model: "opus",
+						reasoning: { supported: true, effort_values: ["low", "high"] },
+					},
+					{ id: "local-gpt" },
+				]),
+				localSiteId,
+			);
+			const insert = db.prepare(
+				"INSERT INTO hosts (site_id, host_name, models, online_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, 0)",
+			);
+			insert.run(
+				"peer",
+				"peer",
+				JSON.stringify([
+					{
+						id: "peer-opus",
+						logical_model: "opus",
+						reasoning: { supported: true, effort_values: ["max", "medium"] },
+					},
+					{ id: "thinker", thinking_mode: "tool", reasoning: { supported: true } },
+					{ id: "remote-r", reasoning: { supported: true } },
+				]),
+				now,
+				now,
+			);
+			const body = (await (await app.request("/models")).json()) as {
+				models: Array<{ logical_model: string; via: string; reasoning?: unknown }>;
+			};
+			const row = (logical: string) => body.models.find((m) => m.logical_model === logical);
+			expect(row("opus")).toMatchObject({
+				via: "local",
+				reasoning: { supported: true, effort_values: ["low", "medium", "high", "max"] },
+			});
+			expect(row("thinker")?.reasoning).toEqual({ supported: false });
+			expect(row("remote-r")).toMatchObject({ via: "relay", reasoning: { supported: true } });
+			expect(row("remote-r")?.reasoning).toEqual({ supported: true });
+			expect(row("local-gpt")).toBeDefined();
+			expect(row("local-gpt")).not.toHaveProperty("reasoning");
+		});
+
 		it("ignores remote hosts with invalid JSON in models column", async () => {
 			const now = new Date().toISOString();
 			db.prepare(

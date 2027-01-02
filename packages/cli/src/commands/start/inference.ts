@@ -603,9 +603,10 @@ export function toRouterConfig(
 			capabilities: b.capabilities,
 			pricePerMInput: b.price_per_m_input,
 			thinking: b.thinking,
-			// Top-level `defaults` fill effort/cache_ttl only when this backend sets
-			// none (requirement 3: a per-backend value always wins).
-			effort: b.effort ?? defaults?.effort,
+			// Top-level `defaults` fill cache_ttl only when this backend sets none
+			// (requirement 3: a per-backend value always wins). `defaults.effort` is
+			// accepted and ignored: there is no cross-model effort default.
+			effort: b.effort,
 			maxOutputTokens: b.max_output_tokens,
 			systemPromptSuffix: b.system_prompt_suffix,
 			logicalModel: b.logical_model,

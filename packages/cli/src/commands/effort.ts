@@ -1,9 +1,10 @@
 /**
  * `boundctl effort`: thin HTTP client over the running daemon's
- * `/api/routing/cluster-defaults` route for the runtime reasoning-effort rows
- * (`routing.default_effort`, `routing.model_efforts`). The rows are synced
+ * `/api/routing/cluster-defaults` route for the runtime per-model
+ * reasoning-effort row (`routing.model_efforts`). The row is synced
  * `cluster_config`, so an edit on any host reaches every executing host's next
- * inference without a restart.
+ * inference without a restart. There is no cross-model default: every edit
+ * names one logical model.
  */
 
 import { isReasoningEffortLevel, REASONING_EFFORT_LEVELS } from "@bound/shared";
@@ -14,7 +15,7 @@ const ROUTE = "/api/routing/cluster-defaults";
 
 export interface EffortArgs {
 	url?: string;
-	/** Logical model to target; omitted targets the cluster default. */
+	/** Logical model to target. Required by set and clear. */
 	model?: string;
 }
 
@@ -55,20 +56,29 @@ async function put(baseUrl: string, payload: Record<string, unknown>, prefix: st
 	if (result.status !== 200) throw failure(prefix, result);
 }
 
+function requireModel(args: EffortArgs, verb: "set" | "clear"): string {
+	if (args.model === undefined || args.model === "") {
+		const example =
+			verb === "set"
+				? "boundctl effort set high --model opus"
+				: "boundctl effort clear --model opus";
+		throw new Error(
+			`--model <logical-model> is required: effort is set per logical model, there is no cluster-wide default. Example: ${example}`,
+		);
+	}
+	return args.model;
+}
+
 export async function runEffortShow(args: EffortArgs): Promise<void> {
 	const baseUrl = args.url || DEFAULT_URL;
 	const result = await request(baseUrl);
 	if (result.status !== 200) throw failure("Reading effort controls failed", result);
-	const body = result.body as {
-		default_effort?: string | null;
-		model_efforts?: Record<string, string>;
-	};
-	if (!("default_effort" in body)) {
+	const body = result.body as { model_efforts?: Record<string, string> };
+	if (!("model_efforts" in body)) {
 		throw new Error(
 			`The running bound daemon does not report effort controls. ${STALE_DAEMON_HINT}`,
 		);
 	}
-	console.log(`Cluster default effort: ${body.default_effort ?? "(unset)"}`);
 	const entries = Object.entries(body.model_efforts ?? {}).sort(([a], [b]) => a.localeCompare(b));
 	if (entries.length === 0) {
 		console.log("Per-model efforts: (none)");
@@ -77,33 +87,25 @@ export async function runEffortShow(args: EffortArgs): Promise<void> {
 		for (const [model, effort] of entries) console.log(`  ${model}: ${effort}`);
 	}
 	console.log(
-		"Precedence: explicit invocation > per-model > cluster default > model_backends effort.",
+		"Precedence: explicit invocation > per-model > model_backends effort > provider default.",
 	);
 }
 
 export async function runEffortSet(args: EffortArgs & { level: string }): Promise<void> {
+	const model = requireModel(args, "set");
 	if (!isReasoningEffortLevel(args.level)) {
 		throw new Error(
 			`Invalid effort "${args.level}". Use one of: ${REASONING_EFFORT_LEVELS.join(", ")}`,
 		);
 	}
 	const baseUrl = args.url || DEFAULT_URL;
-	if (args.model !== undefined) {
-		await put(baseUrl, { model_efforts: { [args.model]: args.level } }, "Setting effort failed");
-		console.log(`Effort for ${args.model}: ${args.level}`);
-	} else {
-		await put(baseUrl, { default_effort: args.level }, "Setting effort failed");
-		console.log(`Cluster default effort: ${args.level}`);
-	}
+	await put(baseUrl, { model_efforts: { [model]: args.level } }, "Setting effort failed");
+	console.log(`Effort for ${model}: ${args.level}`);
 }
 
 export async function runEffortClear(args: EffortArgs): Promise<void> {
+	const model = requireModel(args, "clear");
 	const baseUrl = args.url || DEFAULT_URL;
-	if (args.model !== undefined) {
-		await put(baseUrl, { model_efforts: { [args.model]: null } }, "Clearing effort failed");
-		console.log(`Effort for ${args.model}: cleared`);
-	} else {
-		await put(baseUrl, { default_effort: null }, "Clearing effort failed");
-		console.log("Cluster default effort: cleared");
-	}
+	await put(baseUrl, { model_efforts: { [model]: null } }, "Clearing effort failed");
+	console.log(`Effort for ${model}: cleared`);
 }

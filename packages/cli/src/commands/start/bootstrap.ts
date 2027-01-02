@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
+	collectModelBackendsConfigWarnings,
 	loadModelBackendsConfig,
 	recoverInterruptedTasks,
 	recoverRelayOwnedClientToolCalls,
@@ -40,6 +41,7 @@ import {
 	deterministicUUID,
 	formatError,
 	getBuildInfo,
+	type Logger,
 	loadBuildInfo,
 } from "@bound/shared";
 import { clearColumnCache, type HostKeypair, loadSuiteKeypair } from "@bound/sync";
@@ -133,8 +135,13 @@ export interface BootstrapOptions {
 	signal?: AbortSignal;
 }
 
-export async function loadStartupModelBackends(configDir: string) {
-	return loadModelBackendsConfig(configDir);
+export async function loadStartupModelBackends(
+	configDir: string,
+	logger: Pick<Logger, "warn"> = bootstrapLogger,
+) {
+	const config = await loadModelBackendsConfig(configDir);
+	for (const warning of collectModelBackendsConfigWarnings(config)) logger.warn(warning);
+	return config;
 }
 
 export async function initBootstrap(

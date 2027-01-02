@@ -349,11 +349,10 @@ describe("boundctl effort", () => {
 
 	const ok = () => Response.json({ ok: true });
 
-	it("show prints the cluster default, sorted per-model entries, and precedence", async () => {
+	it("show prints sorted per-model entries and precedence", async () => {
 		await withDaemon(
 			() =>
 				Response.json({
-					default_effort: "medium",
 					model_efforts: { "z-model": "high", "a-model": "low" },
 				}),
 			async (url, hits, logs) => {
@@ -362,23 +361,22 @@ describe("boundctl effort", () => {
 				expect(errors).toEqual([]);
 				expect(hits.map((h) => h.method)).toEqual(["GET"]);
 				expect(logs).toEqual([
-					"Cluster default effort: medium",
 					"Per-model efforts:",
 					"  a-model: low",
 					"  z-model: high",
-					"Precedence: explicit invocation > per-model > cluster default > model_backends effort.",
+					"Precedence: explicit invocation > per-model > model_backends effort > provider default.",
 				]);
 			},
 		);
 	});
 
-	it("show reports unset values", async () => {
+	it("show reports unset values and ignores a default_effort field from an older daemon", async () => {
 		await withDaemon(
-			() => Response.json({ default_effort: null, model_efforts: {} }),
+			() => Response.json({ default_effort: "medium", model_efforts: {} }),
 			async (url, _hits, logs) => {
 				expect(await main(["effort", "show", "--url", url], captureIO().io)).toBe(0);
-				expect(logs[0]).toBe("Cluster default effort: (unset)");
-				expect(logs[1]).toBe("Per-model efforts: (none)");
+				expect(logs[0]).toBe("Per-model efforts: (none)");
+				expect(logs.join("\n")).not.toContain("medium");
 			},
 		);
 	});
@@ -394,11 +392,12 @@ describe("boundctl effort", () => {
 		);
 	});
 
-	it("set without --model PUTs default_effort", async () => {
-		await withDaemon(ok, async (url, hits, logs) => {
-			expect(await main(["effort", "set", "high", "--url", url], captureIO().io)).toBe(0);
-			expect(hits).toEqual([{ method: "PUT", body: { default_effort: "high" } }]);
-			expect(logs).toEqual(["Cluster default effort: high"]);
+	it("set without --model fails before any request", async () => {
+		await withDaemon(ok, async (url, hits) => {
+			const { io, errors } = captureIO();
+			expect(await main(["effort", "set", "high", "--url", url], io)).toBe(1);
+			expect(errors.join("\n")).toContain("--model <logical-model> is required");
+			expect(hits).toEqual([]);
 		});
 	});
 
@@ -415,7 +414,7 @@ describe("boundctl effort", () => {
 	it("set rejects an invalid level before any request", async () => {
 		await withDaemon(ok, async (url, hits) => {
 			const { io, errors } = captureIO();
-			expect(await main(["effort", "set", "extreme", "--url", url], io)).toBe(1);
+			expect(await main(["effort", "set", "extreme", "--model", "m", "--url", url], io)).toBe(1);
 			expect(errors.join("\n")).toContain('Invalid effort "extreme"');
 			expect(hits).toEqual([]);
 		});
@@ -430,11 +429,12 @@ describe("boundctl effort", () => {
 		});
 	});
 
-	it("clear without --model PUTs default_effort: null", async () => {
-		await withDaemon(ok, async (url, hits, logs) => {
-			expect(await main(["effort", "clear", "--url", url], captureIO().io)).toBe(0);
-			expect(hits).toEqual([{ method: "PUT", body: { default_effort: null } }]);
-			expect(logs).toEqual(["Cluster default effort: cleared"]);
+	it("clear without --model fails before any request", async () => {
+		await withDaemon(ok, async (url, hits) => {
+			const { io, errors } = captureIO();
+			expect(await main(["effort", "clear", "--url", url], io)).toBe(1);
+			expect(errors.join("\n")).toContain("--model <logical-model> is required");
+			expect(hits).toEqual([]);
 		});
 	});
 

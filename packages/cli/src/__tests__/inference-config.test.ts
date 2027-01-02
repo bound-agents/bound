@@ -209,7 +209,7 @@ describe("toRouterConfig", () => {
 		);
 	});
 
-	it("applies top-level `defaults.effort` to a backend that sets no effort", () => {
+	it("ignores top-level `defaults.effort`: a backend without its own effort gets none", () => {
 		const cfg: SharedModelBackendsConfig = {
 			backends: [
 				{ id: "a", provider: "bedrock", model: "m", region: "us-east-1", context_window: 200000 },
@@ -217,11 +217,12 @@ describe("toRouterConfig", () => {
 			default: "a",
 			defaults: { effort: "medium" },
 		};
-		const router = createModelRouter(toRouterConfig(cfg));
-		expect(router.getEffort("a")).toBe("medium");
+		const routerConfig = toRouterConfig(cfg);
+		expect(routerConfig.backends[0].effort).toBeUndefined();
+		expect(createModelRouter(routerConfig).getEffort("a")).toBeUndefined();
 	});
 
-	it("lets a per-backend effort win over `defaults.effort` (requirement 3: per-backend wins)", () => {
+	it("keeps a per-backend effort when `defaults.effort` is present", () => {
 		const cfg: SharedModelBackendsConfig = {
 			backends: [
 				{

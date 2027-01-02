@@ -96,9 +96,9 @@ A backend's reasoning request comes from its own config first. When a backend se
 advertises no reasoning gets none, and a model that advertises a toggle, an effort ladder, or
 adaptive thinking gets that mode enabled.
 
-An `effort` level, whether set on the backend or inherited from the top-level `defaults`
-block, is adjusted to the nearest value the model lists. A cluster-wide effort preference
-therefore doesn't error on a model that lacks that exact level.
+A backend's `effort` level is adjusted to the nearest value the model lists, so a level doesn't
+error on a model that lacks that exact value. There is no cluster-wide effort default: a backend
+with no `effort` and no per-model runtime setting sends none, and the provider's default applies.
 
 ### Route failures and model refusals
 

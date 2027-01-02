@@ -5098,8 +5098,8 @@ export class RelayProcessor {
 			const effectiveThinking =
 				payload.thinking ?? this.modelRouter.getThinkingConfig(resolvedModelId);
 			// Effort resolves HERE, on the executing host (§5.6): an invocation-level
-			// payload.effort wins, then this host's replica of routing.model_efforts
-			// / routing.default_effort, then the static backend config. The router's
+			// payload.effort wins, then this host's replica of routing.model_efforts,
+			// then the static backend config. The router's
 			// reasoning gates apply to whichever level won.
 			const effectiveEffort = resolveRuntimeEffort(this.db, this.modelRouter, resolvedModelId, {
 				...(payload.effort !== undefined && { explicit: payload.effort }),

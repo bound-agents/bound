@@ -90,6 +90,30 @@ describe("route modality", () => {
 	});
 });
 
+describe("GET /models reasoning", () => {
+	it("merges chat routes' reasoning per logical model and omits it when unknown", async () => {
+		seedHost(siteId, "hub", [
+			{ id: "a", logical_model: "m", reasoning: { supported: true, effort_values: ["high"] } },
+			{ id: "legacy" },
+		]);
+		seedHost("peer", "peer", [
+			{ id: "b", logical_model: "m", reasoning: { supported: true, effort_values: ["low"] } },
+			{
+				id: "judge",
+				logical_model: "m",
+				reasoning: { supported: true, effort_values: ["max"] },
+				capabilities: { modality: "decision" },
+			},
+		]);
+		const app = createRoutingRoutes(db, siteId, null);
+		const { models } = await (await app.request("/models")).json();
+		const find = (id: string) =>
+			models.find((m: { logical_model: string }) => m.logical_model === id);
+		expect(find("m").reasoning).toEqual({ supported: true, effort_values: ["low", "high"] });
+		expect(find("legacy")).not.toHaveProperty("reasoning");
+	});
+});
+
 describe("GET /models — Settings › Models assembly", () => {
 	it("groups advertised routes under their logical model with supply fields", async () => {
 		seedHost(siteId, "hub", [
@@ -1282,8 +1306,10 @@ describe("runtime effort controls on /cluster-defaults (§5.6)", () => {
 			}),
 		);
 	const get = async (app: ReturnType<typeof createRoutingRoutes>) =>
-		(await (await app.fetch(new Request("http://localhost/cluster-defaults"))).json()) as {
-			default_effort: string | null;
+		(await (await app.fetch(new Request("http://localhost/cluster-defaults"))).json()) as Record<
+			string,
+			unknown
+		> & {
 			model_efforts: Record<string, string>;
 		};
 	const row = (key: string) =>
@@ -1292,46 +1318,54 @@ describe("runtime effort controls on /cluster-defaults (§5.6)", () => {
 			deleted: number;
 		} | null;
 
-	it("reports unset controls as null / {}", async () => {
+	it("reports unset per-model controls as {} and has no default_effort field", async () => {
 		const app = createRoutingRoutes(db, siteId, null);
-		expect(await get(app)).toMatchObject({ default_effort: null, model_efforts: {} });
+		const body = await get(app);
+		expect(body).toMatchObject({ model_efforts: {} });
+		expect(body).not.toHaveProperty("default_effort");
 	});
 
-	it("sets, patches, and clears the default and per-model rows through the outbox", async () => {
+	it("ignores a stored routing.default_effort row on GET", async () => {
+		db.prepare(
+			"INSERT INTO cluster_config (key, value, modified_at, deleted) VALUES ('routing.default_effort', '\"high\"', ?, 0)",
+		).run(new Date().toISOString());
 		const app = createRoutingRoutes(db, siteId, null);
-		expect(
-			(await put(app, { default_effort: "high", model_efforts: { opus: "low" } })).status,
-		).toBe(200);
-		expect(JSON.parse(row("routing.default_effort")?.value ?? "null")).toBe("high");
+		const body = await get(app);
+		expect(body).not.toHaveProperty("default_effort");
+		expect(body.model_efforts).toEqual({});
+	});
+
+	it("sets, patches, and clears per-model rows through the outbox", async () => {
+		const app = createRoutingRoutes(db, siteId, null);
+		expect((await put(app, { model_efforts: { opus: "low" } })).status).toBe(200);
 		// A patch adds one entry and keeps the other.
 		expect((await put(app, { model_efforts: { haiku: "minimal" } })).status).toBe(200);
-		expect(await get(app)).toMatchObject({
-			default_effort: "high",
-			model_efforts: { opus: "low", haiku: "minimal" },
-		});
-		// null clears one entry, and the default row soft-deletes.
-		expect((await put(app, { default_effort: null, model_efforts: { opus: null } })).status).toBe(
-			200,
-		);
-		expect(row("routing.default_effort")?.deleted).toBe(1);
-		expect(await get(app)).toMatchObject({
-			default_effort: null,
-			model_efforts: { haiku: "minimal" },
-		});
+		expect(await get(app)).toMatchObject({ model_efforts: { opus: "low", haiku: "minimal" } });
+		// null clears one entry.
+		expect((await put(app, { model_efforts: { opus: null } })).status).toBe(200);
+		expect(await get(app)).toMatchObject({ model_efforts: { haiku: "minimal" } });
 		const logged = db
 			.prepare("SELECT COUNT(*) AS n FROM change_log WHERE table_name = 'cluster_config'")
 			.get() as { n: number };
 		expect(logged.n).toBeGreaterThan(0);
 	});
 
+	it("rejects default_effort with 400 naming model_efforts, and writes nothing", async () => {
+		const app = createRoutingRoutes(db, siteId, null);
+		for (const value of ["high", null, "turbo"]) {
+			const res = await put(app, { default_effort: value, model_efforts: { opus: "low" } });
+			expect(res.status).toBe(400);
+			expect(((await res.json()) as { error: string }).error).toContain("model_efforts");
+		}
+		expect(row("routing.default_effort")).toBeNull();
+		expect(row("routing.model_efforts")).toBeNull();
+	});
+
 	it("rejects invalid levels and shapes with 400", async () => {
 		const app = createRoutingRoutes(db, siteId, null);
-		expect((await put(app, { default_effort: "turbo" })).status).toBe(400);
-		expect((await put(app, { default_effort: 3 })).status).toBe(400);
 		expect((await put(app, { model_efforts: ["opus"] })).status).toBe(400);
 		expect((await put(app, { model_efforts: { opus: "HIGH" } })).status).toBe(400);
 		expect((await put(app, { model_efforts: { "": "high" } })).status).toBe(400);
-		expect(row("routing.default_effort")).toBeNull();
 		expect(row("routing.model_efforts")).toBeNull();
 	});
 
@@ -1339,22 +1373,6 @@ describe("runtime effort controls on /cluster-defaults (§5.6)", () => {
 		const app = createRoutingRoutes(db, siteId, null);
 		expect((await put(app, { model_efforts: { ghost: "high" } })).status).toBe(422);
 		expect(row("routing.model_efforts")).toBeNull();
-	});
-
-	it("revives a tombstoned default_effort row on set → clear → set", async () => {
-		const app = createRoutingRoutes(db, siteId, null);
-		expect((await put(app, { default_effort: "high" })).status).toBe(200);
-		expect((await put(app, { default_effort: null })).status).toBe(200);
-		expect(row("routing.default_effort")?.deleted).toBe(1);
-		expect((await put(app, { default_effort: "low" })).status).toBe(200);
-		const revived = row("routing.default_effort");
-		expect(revived?.deleted).toBe(0);
-		expect(JSON.parse(revived?.value ?? "null")).toBe("low");
-		const count = db
-			.prepare("SELECT COUNT(*) AS n FROM cluster_config WHERE key = 'routing.default_effort'")
-			.get() as { n: number };
-		expect(count.n).toBe(1);
-		expect(await get(app)).toMatchObject({ default_effort: "low" });
 	});
 
 	it("rejects a non-object body (null, array, primitive) with 400 and writes nothing", async () => {

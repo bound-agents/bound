@@ -205,12 +205,12 @@ OPTIONS:
     Force a conditional models.dev refresh and re-run the model readiness gate.
 
   boundctl effort show [--url <url>]
-  boundctl effort set <level> [--model <logical-model>] [--url <url>]
-  boundctl effort clear [--model <logical-model>] [--url <url>]
-    Edit the synced routing.default_effort / routing.model_efforts rows.
+  boundctl effort set <level> --model <logical-model> [--url <url>]
+  boundctl effort clear --model <logical-model> [--url <url>]
+    Edit the synced routing.model_efforts row (one effort per logical model).
     Levels: none, minimal, low, medium, high, xhigh, max. The executing host
-    reads them on every inference; no restart. Precedence: explicit invocation
-    > per-model > cluster default > model_backends effort.
+    reads it on every inference; no restart. Precedence: explicit invocation
+    > per-model > model_backends effort > provider default.
 
   boundctl drain <new-hub> [--timeout <seconds>]
     Pause scheduling, wait for running tasks (default timeout: 120s), set the
@@ -351,7 +351,8 @@ const FAMILY_USAGE = {
 	check: "Usage: boundctl check {create|list|show|update|delete|run}",
 	task: "Usage: boundctl task update <id> [--no-history|--history] [--model <id>] [--alert-threshold <n>]",
 	db: "Usage: boundctl db {vacuum|build-indexes [--list]}",
-	effort: "Usage: boundctl effort {show|set <level>|clear} [--model <logical-model>]",
+	effort:
+		"Usage: boundctl effort {show|set <level> --model <logical-model>|clear --model <logical-model>}",
 	rollout: "Usage: boundctl rollout {status|set <version>|clear|resume}",
 	workspool: "Usage: boundctl workspool {list|redrive|purge} [--data-dir DIR]",
 	"guest-layer": "Usage: boundctl guest-layer {list|remove <distro|key> --yes} [--config-dir DIR]",
@@ -694,10 +695,7 @@ const catalogRefreshCommand = buildCommand({
 });
 
 const effortUrlFlag = stringFlag("Local bound web URL (default http://localhost:3001)", "url");
-const effortModelFlag = stringFlag(
-	"Logical model to target (omit for the cluster default)",
-	"logical-model",
-);
+const effortModelFlag = stringFlag("Logical model to target (required)", "logical-model");
 
 const effortRoutes = buildRouteMap({
 	docs: {
@@ -707,14 +705,14 @@ const effortRoutes = buildRouteMap({
 	defaultCommand: UNKNOWN_ROUTE,
 	routes: {
 		show: buildCommand({
-			docs: { brief: "Show the cluster default and per-model efforts" },
+			docs: { brief: "Show the per-model efforts" },
 			parameters: { flags: { url: effortUrlFlag } },
 			async func(this: CliContext, flags: { url?: string }) {
 				exitWith(this, await guarded(this.io, "effort show", () => runEffortShow(flags)));
 			},
 		}),
 		set: buildCommand({
-			docs: { brief: "Set the cluster default effort, or one model's effort with --model" },
+			docs: { brief: "Set one logical model's effort (--model required)" },
 			parameters: {
 				flags: { url: effortUrlFlag, model: effortModelFlag },
 				positional: optionalPositional("level", "none|minimal|low|medium|high|xhigh|max"),
@@ -729,7 +727,7 @@ const effortRoutes = buildRouteMap({
 			},
 		}),
 		clear: buildCommand({
-			docs: { brief: "Clear the cluster default effort, or one model's effort with --model" },
+			docs: { brief: "Clear one logical model's effort (--model required)" },
 			parameters: { flags: { url: effortUrlFlag, model: effortModelFlag } },
 			async func(this: CliContext, flags: { url?: string; model?: string }) {
 				exitWith(this, await guarded(this.io, "effort clear", () => runEffortClear(flags)));

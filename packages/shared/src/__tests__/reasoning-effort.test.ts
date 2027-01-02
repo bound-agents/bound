@@ -18,48 +18,47 @@ describe("isReasoningEffortLevel", () => {
 });
 
 describe("parseClusterEffortConfig", () => {
-	it("parses both rows", () => {
-		expect(parseClusterEffortConfig('"high"', '{"opus":"low","ergo-1-0":"max"}')).toEqual({
-			defaultEffort: "high",
+	it("parses the per-model row", () => {
+		expect(parseClusterEffortConfig('{"opus":"low","ergo-1-0":"max"}')).toEqual({
 			modelEfforts: { opus: "low", "ergo-1-0": "max" },
 		});
 	});
 
-	it("treats missing rows as unset", () => {
-		expect(parseClusterEffortConfig(undefined, null)).toEqual({ modelEfforts: {} });
+	it("treats a missing row as unset", () => {
+		expect(parseClusterEffortConfig(null)).toEqual({ modelEfforts: {} });
+		expect(parseClusterEffortConfig(undefined)).toEqual({ modelEfforts: {} });
 	});
 
 	it("drops malformed JSON, wrong shapes, and out-of-vocabulary values", () => {
-		expect(parseClusterEffortConfig("not json", "[1,2]")).toEqual({ modelEfforts: {} });
-		expect(parseClusterEffortConfig('"turbo"', '"high"')).toEqual({ modelEfforts: {} });
-		expect(parseClusterEffortConfig("7", '{"a":"high","b":"turbo","c":1,"":"low"}')).toEqual({
+		expect(parseClusterEffortConfig("[1,2]")).toEqual({ modelEfforts: {} });
+		expect(parseClusterEffortConfig('"high"')).toEqual({ modelEfforts: {} });
+		expect(parseClusterEffortConfig("not json")).toEqual({ modelEfforts: {} });
+		expect(parseClusterEffortConfig('{"a":"high","b":"turbo","c":1,"":"low"}')).toEqual({
 			modelEfforts: { a: "high" },
 		});
 	});
 });
 
 describe("resolveRequestedEffort precedence", () => {
-	const cluster = parseClusterEffortConfig('"low"', '{"opus":"medium"}');
+	const cluster = parseClusterEffortConfig('{"opus":"medium"}');
 
-	it("explicit beats the per-model and cluster rows", () => {
+	it("explicit beats the per-model row", () => {
 		expect(resolveRequestedEffort({ explicit: "max", logicalModel: "opus", cluster })).toEqual({
 			effort: "max",
 			source: "explicit",
 		});
 	});
 
-	it("per-model beats the cluster default", () => {
+	it("uses the per-model row when no explicit value is given", () => {
 		expect(resolveRequestedEffort({ logicalModel: "opus", cluster })).toEqual({
 			effort: "medium",
 			source: "model",
 		});
 	});
 
-	it("falls to the cluster default for a model without an entry", () => {
-		expect(resolveRequestedEffort({ logicalModel: "sonnet", cluster })).toEqual({
-			effort: "low",
-			source: "cluster-default",
-		});
+	it("returns undefined for a model without an entry: there is no cross-model default", () => {
+		expect(resolveRequestedEffort({ logicalModel: "sonnet", cluster })).toBeUndefined();
+		expect(resolveRequestedEffort({ cluster })).toBeUndefined();
 	});
 
 	it("returns undefined when nothing is set so the static config applies", () => {

@@ -44,7 +44,7 @@ export interface StatusBarProps {
 	servingModel?: string | null;
 	/** Host serving the turn after a failover to a backup host; null → hidden. */
 	failoverHost?: string | null;
-	/** Effective reasoning effort for the requested model; null → hidden. */
+	/** Reasoning effort segment for the requested model (override or `default`); null → hidden. */
 	effort?: string | null;
 }
 
@@ -160,28 +160,31 @@ export function StatusBar({
 					</Text>
 				</Box>
 			)}
+			{/* Identity row: exactly one physical line. The full thread ID never
+			    shrinks (copyable by design); the model segment truncates instead. */}
 			<Box flexDirection="row" width="100%">
-				<Box flexDirection="row">
+				<Box flexDirection="row" flexShrink={0}>
 					<Badge status={badgeStatus} />
 					<Text> </Text>
 					<Text dimColor>{threadId}</Text>
 					{sep}
-					<Text color={tokens.modelName}>{model || "default"}</Text>
-					{servingModel && servingModel !== model && (
-						<Text color={tokens.warningNotice}> → {servingModel} serving</Text>
-					)}
-					{failoverHost && <Text color={tokens.warningNotice}> via {failoverHost}</Text>}
-					{effort && <Text dimColor> · effort {effort}</Text>}
-					{mcpServerCount > 0 && (
-						<>
-							{sep}
-							<Text dimColor>{mcpServerCount} MCP</Text>
-						</>
-					)}
+				</Box>
+				<Box flexShrink={1} minWidth={0}>
+					<Text wrap="truncate-end">
+						<Text color={tokens.modelName}>{model || "default"}</Text>
+						{servingModel && servingModel !== model && (
+							<Text color={tokens.warningNotice}> → {servingModel} serving</Text>
+						)}
+						{failoverHost && <Text color={tokens.warningNotice}> via {failoverHost}</Text>}
+						{effort && <Text dimColor> · effort {effort}</Text>}
+						{mcpServerCount > 0 && <Text dimColor> · {mcpServerCount} MCP</Text>}
+					</Text>
 				</Box>
 				<Box flexGrow={1} />
-				<Box>
-					<Text dimColor>{shortCwd(cwd)}</Text>
+				<Box flexShrink={1} minWidth={0} paddingLeft={1}>
+					<Text dimColor wrap="truncate-start">
+						{shortCwd(cwd)}
+					</Text>
 				</Box>
 			</Box>
 		</Box>

@@ -195,4 +195,49 @@ test.describe("model selector", () => {
 		await expect(trigger(page)).not.toHaveAttribute("data-value", "kimi-k3");
 		await expect(page.locator(".trigger-label")).toHaveText("GPT-6 Sol");
 	});
+
+	test("effort selector sits in the input bar, saves per model, and hides for non-reasoning models", async ({
+		page,
+	}, testInfo) => {
+		const routing = routingFixture().map((m) => ({
+			...m,
+			reasoning:
+				m.logical_model === "kimi-k3"
+					? { supported: false }
+					: { supported: true, effort_values: ["low", "medium", "high"] },
+		}));
+		const saved: unknown[] = [];
+		await mountThread(page, { modelHint: "gpt-6-luna" });
+		// Later routes win, so these replace the plain fixtures on reload.
+		await page.route("**/api/routing/models", (r) => json(r, { models: routing }));
+		await page.route("**/api/routing/cluster-defaults", (r) => {
+			if (r.request().method() === "PUT") {
+				saved.push(r.request().postDataJSON());
+				return json(r, { ok: true });
+			}
+			return json(r, { ...clusterDefaults(), roles: {}, model_efforts: {} });
+		});
+		await page.reload();
+
+		const effort = page.locator(".effort-selector");
+		const select = effort.locator("select");
+		await expect(select).toHaveValue("");
+		await assertInViewport(effort);
+		await assertNotClipped(effort);
+		await page
+			.locator(".input-wrap")
+			.screenshot({ path: testInfo.outputPath("effort-default.png") });
+
+		await assertNoLayoutShift(page.locator(".input-wrap"), async () => {
+			await select.selectOption("high");
+			await expect(select).toBeEnabled();
+		});
+		await expect(select).toHaveValue("high");
+		expect(saved).toEqual([{ model_efforts: { "gpt-6-luna": "high" } }]);
+		await page.locator(".input-wrap").screenshot({ path: testInfo.outputPath("effort-high.png") });
+
+		await trigger(page).click();
+		await page.locator(".option", { hasText: "Kimi K3" }).click();
+		await expect(effort).toHaveCount(0);
+	});
 });

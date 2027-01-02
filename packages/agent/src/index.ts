@@ -180,7 +180,11 @@ export {
 	type PinnedMemoryLimits,
 	setCuratedMemory,
 } from "./memory-curation";
-export { loadModelBackendsConfig } from "./model-backends-config";
+export {
+	collectModelBackendsConfigWarnings,
+	IGNORED_DEFAULTS_EFFORT_WARNING,
+	loadModelBackendsConfig,
+} from "./model-backends-config";
 export {
 	openRouteRequest,
 	resolveDefaultModelId,

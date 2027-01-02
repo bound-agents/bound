@@ -72,6 +72,7 @@ export type {
 	MemorySetResult,
 	MetricsTokenTotals,
 	ModelGroupInfo,
+	ModelReasoningInfo,
 	ModelReferenceReportInfo,
 	ModelRoutingInfo,
 	ModelsResponse,

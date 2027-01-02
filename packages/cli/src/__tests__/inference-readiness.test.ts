@@ -821,7 +821,8 @@ describe("expanded backends get a full router config", () => {
 				},
 			],
 			default: "explicit",
-			// Top-level defaults fill fields neither the namespace nor an override sets.
+			// Top-level defaults fill cache_ttl where neither the namespace nor an
+			// override sets it. `defaults.effort` is ignored.
 			defaults: { effort: "minimal", cache_ttl: "1h" },
 		};
 		const routerConfig = toRouterConfig(shared as never);
@@ -976,8 +977,8 @@ describe("expanded backends get a full router config", () => {
 		const sol = "copilot-gpt-6.2-sol";
 		expect(router.tryGetBackend(opus)).not.toBeNull();
 
-		// Defaults fill effort + cache_ttl where nothing more specific is set.
-		expect(router.getEffort(sol)).toBe("medium");
+		// `defaults.effort` is ignored: cache_ttl still fills, effort does not.
+		expect(router.getEffort(sol)).toBeUndefined();
 		expect(router.getCacheTtl(sol)).toBe("1h");
 		// Namespace thinking inherited by every expanded model.
 		expect(router.getThinkingConfig(sol)).toEqual({ type: "adaptive", display: "summarized" });

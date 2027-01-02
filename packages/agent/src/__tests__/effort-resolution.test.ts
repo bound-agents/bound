@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { beforeEach, describe, expect, it } from "bun:test";
 import { applyMetricsSchema, applySchema, insertRow, softDelete, updateRow } from "@bound/core";
 import { ModelRouter } from "@bound/llm";
-import { ROUTING_DEFAULT_EFFORT_KEY, ROUTING_MODEL_EFFORTS_KEY } from "@bound/shared";
+import { ROUTING_MODEL_EFFORTS_KEY } from "@bound/shared";
 import { resolveRuntimeEffort } from "../effort-resolution";
 import { resolveModel } from "../model-resolution";
 
@@ -78,23 +78,23 @@ describe("runtime effort precedence (§5.6)", () => {
 		expect(localEffort("sonnet")).toBeUndefined();
 	});
 
-	it("cluster default beats static config", () => {
-		setRow(ROUTING_DEFAULT_EFFORT_KEY, "low");
-		expect(localEffort("opus")).toBe("low");
-		expect(localEffort("sonnet")).toBe("low");
+	it("a stored routing.default_effort row has no effect", () => {
+		setRow("routing.default_effort", "low");
+		expect(localEffort("opus")).toBe("medium");
+		expect(localEffort("sonnet")).toBeUndefined();
+		expect(resolveRuntimeEffort(db, router, "sonnet")).toBeUndefined();
 	});
 
-	it("per-logical-model beats the cluster default", () => {
-		setRow(ROUTING_DEFAULT_EFFORT_KEY, "low");
+	it("per-logical-model beats static config and leaves other models alone", () => {
 		setRow(ROUTING_MODEL_EFFORTS_KEY, { opus: "high" });
 		expect(localEffort("opus")).toBe("high");
-		expect(localEffort("sonnet")).toBe("low");
+		expect(localEffort("sonnet")).toBeUndefined();
 	});
 
-	it("explicit invocation beats every cluster row", () => {
-		setRow(ROUTING_DEFAULT_EFFORT_KEY, "low");
+	it("explicit invocation beats the per-model row", () => {
 		setRow(ROUTING_MODEL_EFFORTS_KEY, { opus: "high" });
 		expect(localEffort("opus", "max")).toBe("max");
+		expect(localEffort("sonnet", "low")).toBe("low");
 	});
 
 	it("picks up a live config change on the next resolution without a restart", () => {
@@ -105,18 +105,18 @@ describe("runtime effort precedence (§5.6)", () => {
 		expect(localEffort("opus")).toBe("medium");
 	});
 
-	it("a cleared (soft-deleted) default falls back to the static config", () => {
-		setRow(ROUTING_DEFAULT_EFFORT_KEY, "low");
+	it("a cleared (soft-deleted) per-model row falls back to the static config", () => {
+		setRow(ROUTING_MODEL_EFFORTS_KEY, { opus: "low" });
 		expect(localEffort("opus")).toBe("low");
-		softDelete(db, "cluster_config", ROUTING_DEFAULT_EFFORT_KEY, SITE);
+		softDelete(db, "cluster_config", ROUTING_MODEL_EFFORTS_KEY, SITE);
 		expect(localEffort("opus")).toBe("medium");
 	});
 
 	it("ignores invalid stored values and falls through", () => {
-		setRow(ROUTING_DEFAULT_EFFORT_KEY, "turbo");
 		setRow(ROUTING_MODEL_EFFORTS_KEY, { opus: 7 });
 		expect(localEffort("opus")).toBe("medium");
-		updateRow(db, "cluster_config", ROUTING_DEFAULT_EFFORT_KEY, { value: "{not json" }, SITE);
+		updateRow(db, "cluster_config", ROUTING_MODEL_EFFORTS_KEY, { value: "{not json" }, SITE);
+		expect(localEffort("opus")).toBe("medium");
 		expect(localEffort("sonnet")).toBeUndefined();
 	});
 

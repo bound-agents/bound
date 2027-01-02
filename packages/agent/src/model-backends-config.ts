@@ -20,6 +20,21 @@ let quickJS: Promise<QuickJSWASMModule> | undefined;
 
 export type LoadedModelBackendsConfig = ModelBackendsConfig;
 
+/** Warning text for a top-level `defaults.effort` key, which is accepted and ignored. */
+export const IGNORED_DEFAULTS_EFFORT_WARNING =
+	'model backends config: top-level "defaults.effort" is ignored; there is no cross-model effort default. Set "effort" on each backend (or in a namespace entry\'s model_overrides), or per logical model with `boundctl effort set <level> --model <logical-model>`.';
+
+/**
+ * Warnings for accepted-but-ignored keys in a loaded model backends config.
+ * Callers log each one once per config load (startup and SIGHUP reload).
+ */
+export function collectModelBackendsConfigWarnings(config: ModelBackendsConfig): string[] {
+	const defaults = config.defaults as Record<string, unknown> | undefined;
+	return defaults !== undefined && Object.hasOwn(defaults, "effort")
+		? [IGNORED_DEFAULTS_EFFORT_WARNING]
+		: [];
+}
+
 /** Per-backend result of the pricing-policy walk: whether the top-level
  * `price` is a function, and which `model_overrides` keys carry a `price`. */
 type WalkedPricing = Array<{ hasPrice: boolean; overridePriceKeys: string[] }>;

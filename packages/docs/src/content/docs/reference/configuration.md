@@ -17,7 +17,7 @@ replicates or belongs to a single request or thread.
 | Scope | Meaning | Entries on this page |
 | --- | --- | --- |
 | **Host-local file** | Read from one host's configuration directory. Values and secrets stay on that host. | `allowlist.js` / `allowlist.json`, `model_backends.js` / `model_backends.json`, `network.js` / `network.json`, `platforms.js` / `platforms.json`, `sync.js` / `sync.json`, `keyring.js` / `keyring.json`, `psk.js` / `psk.json`, `mcp.js` / `mcp.json`, `memory.js` / `memory.json`, `service.js` / `service.json` |
-| **Replicated control state** | Stored outside the configuration-file set and replicated to hosts. | [`persona`](#persona), [`agent_name`](#agent_name), [`routing.model_roles`](#routingmodel_roles), [`routing.model_groups` and `routing.prompt_additions`](#routingmodel_groups-and-routingprompt_additions), [`routing.default_effort` and `routing.model_efforts`](#routingdefault_effort-and-routingmodel_efforts), [`routing.default_fallback_models`](#routingdefault_fallback_models) |
+| **Replicated control state** | Stored outside the configuration-file set and replicated to hosts. | [`persona`](#persona), [`agent_name`](#agent_name), [`routing.model_roles`](#routingmodel_roles), [`routing.model_groups` and `routing.prompt_additions`](#routingmodel_groups-and-routingprompt_additions), [`routing.model_efforts`](#routingmodel_efforts), [`routing.default_fallback_models`](#routingdefault_fallback_models) |
 | **Per-thread or client-local concept** | Selected or derived for a single thread, turn, or client. | Per-thread backend cache windows and per-call model effort |
 
 Unless a field description explicitly says otherwise, a file entry configures the host that
@@ -162,7 +162,7 @@ An empty `backends` array is valid for a hub-only node that relays all inference
 | `price` | function | absent | Optional `price(turn)` callback in `model_backends.js` returning the turn's USD cost. Highest-precedence pricing source; see [Price callback](#price-callback). |
 | `capabilities` | capabilities override | absent | Force capability flags (see below). |
 | `thinking` | thinking config | absent | Extended-thinking / reasoning config (see below). |
-| `effort` | string (non-empty) | absent | Reasoning depth (for example, `low`, `medium`, `high`, `xhigh`, or `max`). Inherits `defaults.effort` when unset and is overridden by runtime effort settings. |
+| `effort` | string (non-empty) | absent | Reasoning depth (for example, `low`, `medium`, `high`, `xhigh`, or `max`). When unset, and no runtime override applies, Bound sends no effort and the provider's default applies. Overridden by runtime effort settings. |
 | `max_output_tokens` | int > 0 | absent | Optional override of the per-backend output-token cap. Resolved from provider discovery and `models.dev` when omitted. |
 | `system_prompt_suffix` | string | absent | Text appended to the system prompt only when this backend serves the turn. |
 | `cache_ttl` | enum `5m`\|`1h` | absent (`5m`) | Prompt-cache TTL hint. Unsupported `1h` hints fall back to `5m`. |
@@ -174,7 +174,7 @@ Notes on backend fields:
 
 - Create an OAuth token bundle with `bound login --chatgpt` or `bound login --copilot`, passing `--token-store-path` for any non-default file. Backends that share a `token_store_path` share one account; assign separate paths to run multiple accounts on one host.
 - When `price_per_m_cache_write_1h` is set and the provider reports a per-lifetime split, the 1h portion bills at `price_per_m_cache_write_1h` and the remainder at `price_per_m_cache_write`. When a provider reports no split, the full cache-write total bills at the default-lifetime rate as an estimate.
-- An `effort` value unlisted for a model clamps to the nearest supported value on that model's reasoning ladder; without a resolved ladder, the value passes through to the driver. Runtime [`routing.model_efforts` and `routing.default_effort`](#routingdefault_effort-and-routingmodel_efforts) take precedence over static `effort`, and an explicit per-invocation effort takes precedence over both.
+- An `effort` value unlisted for a model clamps to the nearest supported value on that model's reasoning ladder; without a resolved ladder, the value passes through to the driver. A runtime [`routing.model_efforts`](#routingmodel_efforts) entry takes precedence over static `effort`, and an explicit per-invocation effort takes precedence over both.
 - A resolved (non-override) `max_output_tokens` larger than 25% of the resolved context window is capped at 25% so context management preserves input headroom; an explicit override is always respected.
 
 **Capabilities override** (`capabilities`) — all fields optional booleans except
@@ -307,13 +307,15 @@ A capture failure produces a content-free warning and leaves refusal handling un
 
 **Defaults block** (`defaults`) — top-level operator-preference defaults applied to
 every backend that does not set the same field itself. A per-backend value always wins.
-This lets an operator state a cluster-wide preference once instead of copying it onto each
-entry.
 
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
-| `effort` | string (non-empty) | absent | Default reasoning depth for backends that set no `effort`. Clamped per-model to the nearest listed value, same as a per-backend `effort`. At runtime the [`routing.model_efforts` and `routing.default_effort`](#routingdefault_effort-and-routingmodel_efforts) rows take precedence over this value, and an explicit per-invocation effort takes precedence over both; the winning value still passes the reasoning gates and ladder clamp. |
 | `cache_ttl` | enum `5m`\|`1h` | absent | Default prompt-cache TTL hint for backends that set no `cache_ttl`. |
+
+There is no cross-model effort default, because one effort level means different things on
+different models. Set `effort` on each backend, in a namespace entry's `model_overrides`, or per
+logical model in [`routing.model_efforts`](#routingmodel_efforts). A `defaults.effort` key is
+accepted and ignored, and Bound logs a warning each time it loads the config.
 
 `thinking` is deliberately not a `defaults` field: the `thinking` shapes are
 provider-specific (adaptive reasoning is Anthropic-only; a generic `enabled` would be wrong
@@ -815,24 +817,23 @@ group that contains it, join the system prompt after the route's
 addition reachable by more than one path appears once. Edits take effect on the next turn on every
 host, with no restart.
 
-### `routing.default_effort` and `routing.model_efforts`
+### `routing.model_efforts`
 
-Two replicated, cluster-wide rows change reasoning effort at runtime, with no `model_backends` edit
-and no restart:
-
-- `routing.default_effort` is a JSON string, the cluster default effort.
-- `routing.model_efforts` is a JSON object mapping logical model to effort, for example
-  `{ "ergo-1-0": "low", "claude-opus-5-5": "high" }`.
+A replicated, cluster-wide row that changes a model's reasoning effort at runtime, with no
+`model_backends` edit and no restart. It is a JSON object mapping logical model to effort, for
+example `{ "ergo-1-0": "low", "claude-opus-5-5": "high" }`. There is no cluster-wide default: an
+effort level means different things on different models, so each entry names one logical model.
 
 Accepted levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. The host that
-executes the provider request reads both rows from its own replica on every inference and picks one
+executes the provider request reads the row from its own replica on every inference and picks one
 requested effort:
 
 1. An explicit per-invocation effort (aux `invoke` `effort`, Yard `infer()` `effort`, or the
    `effort` field a remote inference request carries).
 2. The `routing.model_efforts` entry for the logical model the executing backend serves.
-3. `routing.default_effort`.
-4. The static `model_backends` `effort` (the backend's own value, else `defaults.effort`).
+3. The static `model_backends` `effort`: the backend's own value, a namespace entry's `effort`, or
+   its `model_overrides` entry.
+4. Nothing. Bound sends no effort and the provider's default applies.
 
 The winning value then passes the same per-backend gates a static `effort` does: `thinking: { type:
 "tool" }` suppresses it, a model the catalog marks non-reasoning drops it unless the backend sets
@@ -840,10 +841,10 @@ The winning value then passes the same per-backend gates a static `effort` does:
 remote route forwards only an explicit invocation effort; the executing host resolves the other
 levels from its own replica, and each destination host applies its own gates.
 
-The rows are edited through `PUT /api/routing/cluster-defaults` (`default_effort`: a level sets it,
-`null` clears it; `model_efforts`: a patch where a level sets one entry, `null` removes it, and absent
-keys keep their stored value). A new `model_efforts` key must name an advertised logical model, else
-the route answers `422`. `boundctl effort show|set|clear` wraps the route; see
+The row is edited through `PUT /api/routing/cluster-defaults` (`model_efforts`: a patch where a
+level sets one entry, `null` removes it, and absent keys keep their stored value). A new
+`model_efforts` key must name an advertised logical model, else the route answers `422`.
+`boundctl effort show|set|clear` wraps the route; see
 [CLI & Operations](/bound/operations/cli/#change-reasoning-effort-at-runtime).
 
 ### `routing.default_fallback_models`

@@ -361,4 +361,24 @@ describe("model_backends.js startup configuration", () => {
 			await cleanupTmpDir(configDir);
 		}
 	});
+
+	it("loads a config with deprecated defaults.effort and warns once at startup", async () => {
+		const { loadStartupModelBackends } = await import("../commands/start/bootstrap");
+		const configDir = mkdtempSync(join(tmpdir(), "startup-model-backends-"));
+		try {
+			await Bun.write(
+				join(configDir, "model_backends.js"),
+				`export default { default: "local", defaults: { effort: "medium", cache_ttl: "1h" }, backends: [{ id: "local", provider: "openai-compatible", base_url: "http://localhost:11434/v1", model: "qwen", context_window: 8192 }] };`,
+			);
+			const warnings: string[] = [];
+			const config = await loadStartupModelBackends(configDir, {
+				warn: (message: string) => warnings.push(message),
+			});
+			expect(config.default).toBe("local");
+			expect(warnings).toHaveLength(1);
+			expect(warnings[0]).toContain('"defaults.effort" is ignored');
+		} finally {
+			await cleanupTmpDir(configDir);
+		}
+	});
 });

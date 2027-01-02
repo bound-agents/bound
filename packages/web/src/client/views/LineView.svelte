@@ -19,6 +19,7 @@
 	import { onDestroy, onMount, tick, untrack } from "svelte";
 	import Btn from "../components/Btn.svelte";
 	import ContextDebugPanel from "../components/ContextDebugPanel.svelte";
+	import EffortSelector from "../components/EffortSelector.svelte";
 	import LineBadge from "../components/LineBadge.svelte";
 	import McpAppPanel from "../components/McpAppPanel.svelte";
 	import MessageList from "../components/MessageList.svelte";
@@ -1355,6 +1356,7 @@
 							pickedModel = id;
 						}}
 					/>
+					<EffortSelector model={activeModel} />
 					<label class="attach">
 						<Paperclip size={11} />
 						Attach

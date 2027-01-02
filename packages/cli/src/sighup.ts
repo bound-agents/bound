@@ -1,4 +1,4 @@
-import { loadModelBackendsConfig } from "@bound/agent";
+import { collectModelBackendsConfigWarnings, loadModelBackendsConfig } from "@bound/agent";
 import type { AppContext, OptionalConfigMap } from "@bound/core";
 import {
 	clearSyncRecoveryPeer,
@@ -231,6 +231,9 @@ export async function reloadConfigs(
 			try {
 				const newModelBackends = await loadModelBackendsConfig(configDir);
 				if (signal?.aborted) return;
+				for (const warning of collectModelBackendsConfigWarnings(newModelBackends)) {
+					logger.warn(warning);
+				}
 				if (JSON.stringify(oldModelBackends) !== JSON.stringify(newModelBackends)) {
 					if (onModelBackendsChanged) {
 						await onModelBackendsChanged(oldModelBackends, newModelBackends);

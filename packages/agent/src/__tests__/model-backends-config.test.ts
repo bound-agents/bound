@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupTmpDir } from "@bound/shared/test-utils";
 import { calculateDynamicPrice } from "../dynamic-pricing";
-import { loadModelBackendsConfig } from "../model-backends-config";
+import {
+	collectModelBackendsConfigWarnings,
+	IGNORED_DEFAULTS_EFFORT_WARNING,
+	loadModelBackendsConfig,
+} from "../model-backends-config";
 
 describe("model_backends.js loader", () => {
 	let configDir: string;
@@ -17,6 +21,52 @@ describe("model_backends.js loader", () => {
 
 	afterEach(async () => {
 		await cleanupTmpDir(configDir);
+	});
+
+	it("accepts a deprecated defaults.effort, reports it once, and still rejects unknown defaults keys", async () => {
+		const backend = {
+			id: "json",
+			provider: "openai-compatible",
+			model: "x",
+			context_window: 8192,
+			base_url: "http://localhost:11434/v1",
+		};
+		const file = join(configDir, "model_backends.json");
+		writeFileSync(
+			file,
+			JSON.stringify({
+				backends: [backend],
+				default: "json",
+				defaults: { effort: "medium", cache_ttl: "1h" },
+			}),
+		);
+		const config = await loadModelBackendsConfig(configDir);
+		expect(config.defaults?.cache_ttl).toBe("1h");
+		const warnings = collectModelBackendsConfigWarnings(config);
+		expect(warnings).toEqual([IGNORED_DEFAULTS_EFFORT_WARNING]);
+		expect(warnings[0]).toContain("ignored");
+		expect(warnings[0]).toContain("boundctl effort set");
+
+		// Any value is accepted: the key is unused.
+		writeFileSync(
+			file,
+			JSON.stringify({ backends: [backend], default: "json", defaults: { effort: 3 } }),
+		);
+		await expect(loadModelBackendsConfig(configDir)).resolves.toBeDefined();
+
+		writeFileSync(
+			file,
+			JSON.stringify({ backends: [backend], default: "json", defaults: { cache_ttl: "1h" } }),
+		);
+		expect(collectModelBackendsConfigWarnings(await loadModelBackendsConfig(configDir))).toEqual(
+			[],
+		);
+
+		writeFileSync(
+			file,
+			JSON.stringify({ backends: [backend], default: "json", defaults: { bogus: 1 } }),
+		);
+		await expect(loadModelBackendsConfig(configDir)).rejects.toThrow();
 	});
 
 	it("falls back to model_backends.json when no JavaScript config exists", async () => {

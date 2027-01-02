@@ -28,7 +28,6 @@
 import type { Database } from "bun:sqlite";
 import {
 	analyzeModelReferences,
-	findClusterConfigKeyByKey,
 	findClusterConfigKeyByKeyIncludingDeleted,
 	findClusterConfigValueByKey,
 	findModelAliasIncludingDeleted,
@@ -61,7 +60,6 @@ import {
 	parseClusterEffortConfig,
 	promptAdditionSchema,
 	REASONING_EFFORT_LEVELS,
-	ROUTING_DEFAULT_EFFORT_KEY,
 	ROUTING_DEFAULT_FALLBACK_MODELS_KEY,
 	ROUTING_MODEL_EFFORTS_KEY,
 	ROUTING_MODEL_ROLES_KEY,
@@ -71,6 +69,7 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { modelRoleModality, routeMatchesModality } from "../../lib/model-modality";
 import {
+	collectReasoning,
 	collectSupply,
 	disambiguateDisplayNames,
 	type RouteHealthUnknownReason,
@@ -121,6 +120,8 @@ interface ModelSettings {
 	fallback_policy: ModelFallbackPolicy;
 	routes: RouteSupply[];
 	stale_routes: StaleRoute[];
+	/** Reasoning surface merged across chat routes; absent when no route advertises one. */
+	reasoning?: { supported: boolean; effort_values?: string[] };
 }
 
 /**
@@ -552,6 +553,7 @@ export function createRoutingRoutes(
 		.get("/models", async (c) => {
 			try {
 				const supply = collectSupply(db);
+				const reasoningByModel = collectReasoning(db);
 				const peers = await collectPeerHealth(supply);
 				const localSite = resolveSiteId();
 				const drainRows = new Map(listRouteDrains(db).map((d) => [d.route_id, d]));
@@ -615,6 +617,7 @@ export function createRoutingRoutes(
 						if (aLocal !== bLocal) return aLocal - bLocal;
 						return a.route_id < b.route_id ? -1 : a.route_id > b.route_id ? 1 : 0;
 					});
+					const reasoning = reasoningByModel.get(logical);
 					out.push({
 						logical_model: logical,
 						display_name: resolveModelDisplayName(logical, routes),
@@ -622,6 +625,7 @@ export function createRoutingRoutes(
 						fallback_policy: parseFallbackPolicy(rule?.fallback_policy ?? null),
 						routes,
 						stale_routes: staleByModel.get(logical) ?? [],
+						...(reasoning ? { reasoning } : {}),
 					});
 				}
 				disambiguateDisplayNames(out);
@@ -858,21 +862,21 @@ export function createRoutingRoutes(
 			}
 			const fallback = (body as { default_fallback_models?: unknown }).default_fallback_models;
 			const roles = (body as { roles?: unknown }).roles;
-			// Runtime effort controls (§5.6). `default_effort`: a level sets it, null
-			// clears it. `model_efforts`: a patch keyed by logical model — a level sets
-			// that entry, null clears it, absent keys keep their stored value.
-			const defaultEffort = (body as { default_effort?: unknown }).default_effort;
-			const modelEfforts = (body as { model_efforts?: unknown }).model_efforts;
-			if (defaultEffort !== undefined && defaultEffort !== null) {
-				if (!isReasoningEffortLevel(defaultEffort)) {
-					return c.json(
-						{
-							error: `default_effort must be null or one of: ${REASONING_EFFORT_LEVELS.join(", ")}`,
-						},
-						400,
-					);
-				}
+			// There is no cross-model effort default. Reject the retired field so an
+			// old client does not get a silent success.
+			if (Object.hasOwn(body, "default_effort")) {
+				return c.json(
+					{
+						error:
+							"default_effort is not supported: effort is set per logical model. Use model_efforts instead.",
+					},
+					400,
+				);
 			}
+			// Runtime effort controls (§5.6). `model_efforts`: a patch keyed by logical
+			// model — a level sets that entry, null clears it, absent keys keep their
+			// stored value.
+			const modelEfforts = (body as { model_efforts?: unknown }).model_efforts;
 			if (modelEfforts !== undefined) {
 				if (
 					typeof modelEfforts !== "object" ||
@@ -969,7 +973,6 @@ export function createRoutingRoutes(
 			let nextModelEfforts: Record<string, string> | undefined;
 			if (modelEfforts !== undefined) {
 				const stored = parseClusterEffortConfig(
-					null,
 					findClusterConfigValueByKey(db, ROUTING_MODEL_EFFORTS_KEY)?.value,
 				).modelEfforts;
 				const supplied = collectSupply(db);
@@ -990,15 +993,6 @@ export function createRoutingRoutes(
 			try {
 				if (fallback !== undefined) {
 					upsertClusterConfig(ROUTING_DEFAULT_FALLBACK_MODELS_KEY, fallback);
-				}
-				if (defaultEffort !== undefined) {
-					if (defaultEffort === null) {
-						if (findClusterConfigKeyByKey(db, ROUTING_DEFAULT_EFFORT_KEY)) {
-							softDelete(db, "cluster_config", ROUTING_DEFAULT_EFFORT_KEY, resolveSiteId());
-						}
-					} else {
-						upsertClusterConfig(ROUTING_DEFAULT_EFFORT_KEY, defaultEffort);
-					}
 				}
 				if (nextModelEfforts !== undefined) {
 					upsertClusterConfig(ROUTING_MODEL_EFFORTS_KEY, nextModelEfforts);
@@ -1027,13 +1021,11 @@ export function createRoutingRoutes(
 					}
 				};
 				const efforts = parseClusterEffortConfig(
-					findClusterConfigValueByKey(db, ROUTING_DEFAULT_EFFORT_KEY)?.value,
 					findClusterConfigValueByKey(db, ROUTING_MODEL_EFFORTS_KEY)?.value,
 				);
 				return c.json({
 					default_fallback_models: parse(fbRow?.value) ?? [],
 					roles: parse(rolesRow?.value) ?? {},
-					default_effort: efforts.defaultEffort ?? null,
 					model_efforts: efforts.modelEfforts,
 					aliases: listModelAliases(db).map((a) => ({
 						provider_key: a.provider_key,

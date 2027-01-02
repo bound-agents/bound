@@ -1,21 +1,21 @@
 /**
  * Runtime reasoning-effort controls (2026-11-21-model-routing.md §5.6).
  *
- * Two synced `cluster_config` rows let an operator change reasoning effort
- * cluster-wide without editing `model_backends` or restarting a daemon:
+ * One synced `cluster_config` row lets an operator change a model's reasoning
+ * effort without editing `model_backends` or restarting a daemon:
  *
- * - `routing.default_effort` — JSON string, the cluster default effort.
  * - `routing.model_efforts` — JSON object, logical model → effort.
  *
- * The executing host reads both rows at inference time and resolves one
+ * There is no cross-model default: an effort level means different things on
+ * different models, so a model without an entry runs at its static backend
+ * effort, or at the provider's default when that is unset too.
+ *
+ * The executing host reads the row at inference time and resolves one
  * requested effort under a fixed precedence (see {@link resolveRequestedEffort}).
  * The router then applies its per-backend reasoning gates (tool-thinking
  * suppression, non-reasoning suppression, ladder clamp) to whichever value won,
  * exactly as it does to the static `model_backends` value.
  */
-
-/** `cluster_config` key holding the cluster default effort (JSON string). */
-export const ROUTING_DEFAULT_EFFORT_KEY = "routing.default_effort";
 
 /** `cluster_config` key holding the logical model → effort map (JSON object). */
 export const ROUTING_MODEL_EFFORTS_KEY = "routing.model_efforts";
@@ -43,9 +43,8 @@ export function isReasoningEffortLevel(value: unknown): value is ReasoningEffort
 	);
 }
 
-/** The parsed runtime effort rows. Invalid stored values are dropped, never thrown. */
+/** The parsed runtime effort row. Invalid stored values are dropped, never thrown. */
 export interface ClusterEffortConfig {
-	defaultEffort?: ReasoningEffortLevel;
 	modelEfforts: Record<string, ReasoningEffortLevel>;
 }
 
@@ -59,18 +58,15 @@ function parseJson(raw: string | null | undefined): unknown {
 }
 
 /**
- * Parse the raw `cluster_config.value` text of the two effort rows. A missing
- * row, malformed JSON, a non-string default, a non-object map, or an entry
- * outside the vocabulary contributes nothing, so a bad write can never wedge
+ * Parse the raw `cluster_config.value` text of the `routing.model_efforts`
+ * row. A missing row, malformed JSON, a non-object map, or an entry outside
+ * the vocabulary contributes nothing, so a bad write can never wedge
  * inference: resolution falls through to the next precedence level.
  */
 export function parseClusterEffortConfig(
-	defaultRaw: string | null | undefined,
 	modelEffortsRaw: string | null | undefined,
 ): ClusterEffortConfig {
 	const config: ClusterEffortConfig = { modelEfforts: Object.create(null) };
-	const parsedDefault = parseJson(defaultRaw);
-	if (isReasoningEffortLevel(parsedDefault)) config.defaultEffort = parsedDefault;
 	const parsedMap = parseJson(modelEffortsRaw);
 	if (parsedMap && typeof parsedMap === "object" && !Array.isArray(parsedMap)) {
 		for (const [model, effort] of Object.entries(parsedMap as Record<string, unknown>)) {
@@ -81,7 +77,7 @@ export function parseClusterEffortConfig(
 }
 
 /** Which precedence level supplied the requested effort. */
-export type RequestedEffortSource = "explicit" | "model" | "cluster-default";
+export type RequestedEffortSource = "explicit" | "model";
 
 export interface RequestedEffortInputs {
 	/** Per-invocation effort (aux invoke `effort`, Yard `infer()` `effort`, a relay payload). */
@@ -93,10 +89,11 @@ export interface RequestedEffortInputs {
 
 /**
  * Resolve the requested effort under the runtime precedence:
- * explicit invocation > logical-model override > cluster default. Returns
- * undefined when no level is set, so the caller falls back to the static
- * `model_backends` effort. An explicit value outside the vocabulary is skipped
- * here; callers reject it at their own input boundary first.
+ * explicit invocation > logical-model override. Returns undefined when
+ * neither is set, so the caller falls back to the static `model_backends`
+ * effort, and sends nothing when that is unset too. An explicit value outside
+ * the vocabulary is skipped here; callers reject it at their own input
+ * boundary first.
  *
  * There is no persistent aux-identity or thread level: neither `agents` nor
  * `threads` has a compatible field, and the precedence deliberately adds no
@@ -115,9 +112,6 @@ export function resolveRequestedEffort(
 			? inputs.cluster.modelEfforts[inputs.logicalModel]
 			: undefined;
 	if (modelEffort !== undefined) return { effort: modelEffort, source: "model" };
-	if (inputs.cluster.defaultEffort !== undefined) {
-		return { effort: inputs.cluster.defaultEffort, source: "cluster-default" };
-	}
 	return undefined;
 }
 

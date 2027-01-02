@@ -437,9 +437,9 @@ export interface ResolveModelPrefs {
 	 */
 	claimTrial?: boolean;
 	/**
-	 * Effort inputs above the synced cluster rows (§5.6). A local resolution's
+	 * Effort inputs above the synced cluster row (§5.6). A local resolution's
 	 * `effort` is resolved on this host from these, `routing.model_efforts`,
-	 * `routing.default_effort`, then the static backend config.
+	 * then the static backend config.
 	 */
 	effort?: EffortRequest;
 	/**

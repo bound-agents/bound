@@ -6,7 +6,7 @@ import type {
 } from "@bound/client";
 import type { ContentBlock } from "@bound/llm";
 import type { Message } from "@bound/shared";
-import { isReasoningEffortLevel, REASONING_EFFORT_LEVELS } from "@bound/shared";
+import { effortChoices } from "@bound/shared/reasoning-ladder";
 import { Box, type DOMElement, useBoxMetrics } from "ink";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
@@ -44,6 +44,14 @@ import { useMessages } from "./hooks/useMessages";
 import { useStreamingToolInputs } from "./hooks/useStreamingToolInputs";
 import { useTerminalSize } from "./hooks/useTerminalSize";
 import { localAbortControllers, useToolCalls } from "./hooks/useToolCalls";
+import {
+	effortSavedMessage,
+	effortShowMessage,
+	effortUnknownMessage,
+	effortUnsupportedMessage,
+	modelReasoningFor,
+	statusEffortLabel,
+} from "./util/effort";
 import {
 	annotateMessagesWithProvenance,
 	availabilityLabel,
@@ -665,19 +673,15 @@ export function App({
 		toLogicalModel(servingRaw, logicalIndex) !== toLogicalModel(state.model, logicalIndex);
 	const servingDisplay = servingDiffers && servingRaw ? displayModel(servingRaw) : null;
 
-	// Effective reasoning effort for the requested model (#392): the cluster's
-	// per-model effort, else the cluster default. Server-owned; `/effort` edits it.
+	// Reasoning effort for the requested model (#392): the cluster's per-model
+	// override (`routing.model_efforts`). Server-owned; `/effort` edits it.
 	const [effortConfig, setEffortConfig] = useState<{
-		default_effort: string | null;
 		model_efforts: Record<string, string>;
 	} | null>(null);
 	const loadEffortConfig = useCallback(async () => {
 		if (!client || typeof client.getClusterDefaults !== "function") return null;
 		const res = await client.getClusterDefaults();
-		const next = {
-			default_effort: res.default_effort ?? null,
-			model_efforts: res.model_efforts ?? {},
-		};
+		const next = { model_efforts: res.model_efforts ?? {} };
 		setEffortConfig(next);
 		return next;
 	}, [client]);
@@ -687,9 +691,15 @@ export function App({
 		});
 	}, [loadEffortConfig]);
 	const requestedLogical = state.model ? toLogicalModel(state.model, logicalIndex) : null;
-	const effectiveEffort = effortConfig
-		? ((requestedLogical ? effortConfig.model_efforts[requestedLogical] : undefined) ??
-			effortConfig.default_effort)
+	const requestedReasoning = requestedLogical
+		? modelReasoningFor(requestedLogical, catalogModels, routingModels)
+		: undefined;
+	const effortOverride =
+		requestedLogical && effortConfig
+			? (effortConfig.model_efforts[requestedLogical] ?? null)
+			: null;
+	const statusEffort = requestedLogical
+		? statusEffortLabel(requestedReasoning, effortOverride)
 		: null;
 	// Banners stay one line: a long display name must not grow the frame past
 	// stdout.rows (Ink then full-clears the terminal).
@@ -905,46 +915,37 @@ export function App({
 
 	// `/effort [level|clear]` (#392). There is no per-thread effort API, so the
 	// knob is the cluster's per-model effort (`routing.model_efforts`) for the
-	// requested logical model â it applies to every thread using that model.
+	// requested logical model; it applies to every thread using that model.
 	const handleEffort = async (arg: string) => {
 		if (!client) return;
 		const level = arg.toLowerCase();
 		const target = requestedLogical;
+		const reasoning = requestedReasoning;
+		// The model's own ladder when published, else the whole vocabulary.
+		const levels = effortChoices(reasoning);
 		try {
+			if (target && reasoning?.supported === false) {
+				handleSetBanner(effortUnsupportedMessage(displayModel(target)), level ? "error" : "info");
+				return;
+			}
 			if (!level) {
 				const cfg = (await loadEffortConfig()) ?? effortConfig;
 				const perModel = target ? cfg?.model_efforts[target] : undefined;
-				const effective = perModel ?? cfg?.default_effort ?? null;
-				const source = perModel ? "per-model" : cfg?.default_effort ? "cluster default" : "";
-				handleSetBanner(
-					effective
-						? `Effort: ${effective} (${source}${target ? ` for ${bannerModel(target)}` : ""}). Levels: ${REASONING_EFFORT_LEVELS.join(", ")}`
-						: `Effort: provider default (none configured). Levels: ${REASONING_EFFORT_LEVELS.join(", ")}`,
-					"info",
-				);
+				handleSetBanner(effortShowMessage(perModel ?? null, levels), "info");
 				return;
 			}
 			if (!target) {
 				handleSetBanner("/effort needs a selected model: run /model first.", "error");
 				return;
 			}
-			if (level !== "clear" && !isReasoningEffortLevel(level)) {
-				handleSetBanner(
-					`Unknown effort: ${arg}. Use one of: ${REASONING_EFFORT_LEVELS.join(", ")}, or clear`,
-					"error",
-				);
+			if (level !== "clear" && !levels.includes(level)) {
+				handleSetBanner(effortUnknownMessage(levels), "error");
 				return;
 			}
-			await client.setClusterDefaults({
-				model_efforts: { [target]: level === "clear" ? null : level },
-			});
+			const next = level === "clear" ? null : level;
+			await client.setClusterDefaults({ model_efforts: { [target]: next } });
 			await loadEffortConfig().catch(() => null);
-			handleSetBanner(
-				level === "clear"
-					? `Effort for ${bannerModel(target)} cleared (cluster-wide)`
-					: `Effort for ${bannerModel(target)} set to ${level} (cluster-wide)`,
-				"info",
-			);
+			handleSetBanner(effortSavedMessage(displayModel(target), next), "info");
 		} catch (error) {
 			const errorMsg = error instanceof Error ? error.message : String(error);
 			handleSetBanner(`/effort failed: ${errorMsg}`, "error");
@@ -1162,7 +1163,7 @@ export function App({
 				statusExtras={{
 					servingModel: servingDisplay,
 					failoverHost: latestProvenance?.failoverHost ?? null,
-					effort: effectiveEffort,
+					effort: statusEffort,
 				}}
 				onModelPicker={() => handleSetView("picker", "model")}
 				onAttachThread={() => handleSetView("picker", "thread")}

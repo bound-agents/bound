@@ -1063,8 +1063,8 @@ export class ModelRouter {
 	 * Returns the `effort` level to send for a backend, or undefined if unset.
 	 *
 	 * `requested` is a runtime effort resolved above the static config
-	 * (explicit invocation, aux-thread override, `routing.model_efforts`,
-	 * `routing.default_effort`). When supplied it replaces the backend's static
+	 * (explicit invocation, aux-thread override, `routing.model_efforts`).
+	 * When supplied it replaces the backend's static
 	 * `effort`; either way the same reasoning gates apply. Tool-thinking mode
 	 * deliberately suppresses it: absence is not a disable request on several
 	 * providers, but the explicit disabled thinking config from
@@ -1076,8 +1076,8 @@ export class ModelRouter {
 		if (!config) return undefined;
 		// When the catalog explicitly marks a model as non-reasoning and the
 		// operator didn't explicitly enable thinking on this backend, suppress
-		// effort (e.g. inherited from top-level `defaults.effort` or a cluster
-		// runtime default) so drivers don't send reasoning parameters to models
+		// effort (e.g. a namespace entry's `effort` or a per-model runtime
+		// override) so drivers don't send reasoning parameters to models
 		// that reject them.
 		const resolved = this.resolvedReasoning.get(backendId)?.reasoning;
 		if (resolved?.supported === false && config.thinking === undefined) return undefined;

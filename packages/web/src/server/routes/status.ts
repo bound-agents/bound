@@ -27,6 +27,7 @@ import {
 	parseJsonSafe,
 	type TypedEventEmitter,
 } from "@bound/shared";
+import type { ModelReasoning } from "@bound/shared/reasoning-ladder";
 import { Hono } from "hono";
 import { z } from "zod";
 import { traceApiStep } from "../lib/api-tracing";
@@ -42,6 +43,7 @@ import type {
 	RequestConsistency,
 } from "../lib/handler-types";
 import {
+	collectReasoning,
 	collectSupply,
 	disambiguateDisplayNames,
 	resolveModelDisplayName,
@@ -71,6 +73,8 @@ interface ClusterModelInfo {
 	status: "local" | "online" | "offline?";
 	/** True when every advertised route of this logical model is drained by an operator. */
 	drained: boolean;
+	/** Reasoning surface merged across the logical model's routes; absent when no route advertises one. */
+	reasoning?: ModelReasoning;
 }
 
 export interface ModelsConfig {
@@ -260,6 +264,11 @@ export function createStatusRoutes(
 				localById.set(entry.id, entries);
 			}
 			const supply = traceApiStep("web.api.status.models.supply", () => collectSupply(db));
+			const reasoningByModel = collectReasoning(db);
+			const withReasoning = (logical: string) => {
+				const reasoning = reasoningByModel.get(logical);
+				return reasoning ? { reasoning } : {};
+			};
 			const drainedIds = new Set(listDrainedRouteIds(db));
 			const named = [...supply].flatMap(([logical, routes]) => {
 				const chatRoutes = routes.filter((r) => r.modality === "chat");
@@ -293,6 +302,7 @@ export function createStatusRoutes(
 					via: "local",
 					status: "local",
 					drained: isDrained(logical),
+					...withReasoning(logical),
 				});
 			};
 			const configured = resolved?.models ?? [];
@@ -354,6 +364,7 @@ export function createStatusRoutes(
 						via: "relay" as const,
 						status: isStale ? ("offline?" as const) : ("online" as const),
 						drained: isDrained(logical),
+						...withReasoning(logical),
 					});
 				}
 			}

@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { listHostSiteIdNameAndModels } from "@bound/core";
 import { type HostModelEntry, hostModelsSchema, parseJsonSafe } from "@bound/shared";
+import { type ModelReasoning, mergeRouteReasoning } from "@bound/shared/reasoning-ladder";
 
 /** One advertised route for a logical model, with supply + drain + health. */
 export interface RouteSupply {
@@ -179,4 +180,31 @@ export function collectSupply(db: Database): Map<string, RouteSupply[]> {
 		}
 	}
 	return byModel;
+}
+
+/**
+ * Each logical model's reasoning surface, merged across every host's chat
+ * routes with {@link mergeRouteReasoning}. A model whose routes advertise no
+ * reasoning (older hosts) has no entry: support is unknown.
+ */
+export function collectReasoning(db: Database): Map<string, ModelReasoning> {
+	const routesByModel = new Map<string, HostModelEntry[]>();
+	for (const host of listHostSiteIdNameAndModels(db)) {
+		if (host.models === null) continue;
+		const parsed = parseJsonSafe(hostModelsSchema, host.models, "host.models");
+		if (!parsed.ok) continue;
+		for (const raw of parsed.value) {
+			if (typeof raw === "string" || raw.capabilities?.modality === "decision") continue;
+			const logical = raw.logical_model ?? raw.id;
+			const list = routesByModel.get(logical) ?? [];
+			list.push(raw);
+			routesByModel.set(logical, list);
+		}
+	}
+	const out = new Map<string, ModelReasoning>();
+	for (const [logical, routes] of routesByModel) {
+		const reasoning = mergeRouteReasoning(routes);
+		if (reasoning) out.set(logical, reasoning);
+	}
+	return out;
 }
