@@ -17,6 +17,11 @@ export {
 
 export type {
 	AdvisoryCount,
+	AntigravityProviderInfo,
+	AntigravitySignInStart,
+	AntigravitySignInStatus,
+	AntigravitySignInView,
+	AntigravitySignOutResult,
 	ApiErrorBody,
 	BmsMcpBundleInspection,
 	BmsMcpBundleManifest,

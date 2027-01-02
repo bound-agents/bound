@@ -1,14 +1,17 @@
 <script lang="ts">
-	import type {
-		OAuthCaptureHost,
-		OAuthLoginSession,
-		OAuthLoginStart,
-		OAuthProviderInfo,
-		OAuthProviderKind,
+	import {
+		type AntigravityProviderInfo,
+		type AntigravitySignInView,
+		BoundApiError,
+		type OAuthCaptureHost,
+		type OAuthLoginSession,
+		type OAuthLoginStart,
+		type OAuthProviderInfo,
+		type OAuthProviderKind,
 	} from "@bound/client";
 	import { onMount } from "svelte";
 	import { client } from "../lib/bound";
-	import { fetchCached, peekCache } from "../lib/swr-cache";
+	import { fetchCached, invalidateCache, peekCache } from "../lib/swr-cache";
 	import Btn from "./Btn.svelte";
 	import Select from "./Select.svelte";
 	import TextInput from "./TextInput.svelte";
@@ -20,6 +23,10 @@
 	// browser runs on, which relays the callback back — and a paste fallback.
 	// Backends declared on an online peer are listed too (#448): the peer runs
 	// the login against its own token store, relayed from this server.
+	// Antigravity (2026-12-29-antigravity-external-turns.md R-ET24, R-ET67-R-ET69)
+	// is no declared backend: the Antigravity leader lists it once, and its row
+	// runs `agy login` there — paste the one-time code, confirm the account
+	// `agy login --status` names, and only then is the login written.
 
 	const POLL_MS = 2_000;
 
@@ -79,8 +86,25 @@
 	});
 
 	type OAuthListResp = Awaited<ReturnType<typeof client.listOAuthProviders>>;
+	type ListedProvider = OAuthListResp["providers"][number];
+	const isAntigravity = (p: ListedProvider): p is AntigravityProviderInfo =>
+		p.provider === "antigravity";
+	const declaredOf = (list: ListedProvider[]): OAuthProviderInfo[] =>
+		list.filter((p): p is OAuthProviderInfo => !isAntigravity(p));
 	const cachedOAuth = peekCache<OAuthListResp>("oauth:providers");
-	let providers = $state<OAuthProviderInfo[]>(cachedOAuth?.providers ?? []);
+	let providers = $state<OAuthProviderInfo[]>(declaredOf(cachedOAuth?.providers ?? []));
+	let agy = $state<AntigravityProviderInfo | null>(
+		cachedOAuth?.providers.find(isAntigravity) ?? null,
+	);
+	/** The Antigravity sign-in this page drives or resumed from the listing. */
+	let agySession = $state<AntigravitySignInView | null>(agy?.session ?? null);
+	/** The pasted one-time code. Cleared the moment it is submitted; never logged. */
+	let agyCode = $state("");
+	let agyBusy = $state(false);
+	let agyError = $state<string | null>(null);
+	const agyInProgress = $derived(
+		agySession?.status === "awaiting_code" || agySession?.status === "awaiting_confirmation",
+	);
 	let available = $state(cachedOAuth?.available ?? false);
 	let loaded = $state(cachedOAuth !== undefined);
 	let error = $state<string | null>(null);
@@ -131,7 +155,9 @@
 				force,
 			});
 			available = res.available;
-			providers = res.providers;
+			providers = declaredOf(res.providers);
+			agy = res.providers.find(isAntigravity) ?? null;
+			reconcileAgySession(agy);
 			captureHosts = res.captureHosts ?? [];
 			unreachable = res.unreachableHosts ?? [];
 			if (
@@ -141,7 +167,7 @@
 			) {
 				captureChoice = "auto";
 			}
-			for (const p of res.providers) {
+			for (const p of declaredOf(res.providers)) {
 				const k = keyOf(p);
 				if (p.session && !sessions[k]) {
 					sessions[k] = p.session;
@@ -153,6 +179,7 @@
 			// An older daemon has no route; render nothing rather than an error.
 			available = false;
 			providers = [];
+			agy = null;
 			error = null;
 			void e;
 		} finally {
@@ -247,6 +274,150 @@
 		const d = new Date(iso);
 		return Number.isNaN(d.getTime()) ? null : d.toLocaleString();
 	}
+
+	const messageOf = (e: unknown, fallback: string): string =>
+		e instanceof Error ? e.message : fallback;
+
+	/** The leader no longer holds the session: drop it so Sign in is offered again. */
+	const isGone = (e: unknown): boolean => e instanceof BoundApiError && e.status === 404;
+
+	/** A sign-in link is rendered only for https: (defense in depth for `href`). */
+	function httpsUrl(url: string | undefined): string | null {
+		if (!url) return null;
+		try {
+			return new URL(url).protocol === "https:" ? url : null;
+		} catch {
+			return null;
+		}
+	}
+
+	/**
+	 * Align the local sign-in with the listing. A different session on the leader
+	 * replaces ours; ours is kept only while its sessionId matches. With no listed
+	 * session, an in-progress one is re-read (a 404 clears it) and a finished
+	 * banner survives only while it agrees with `authenticated`.
+	 */
+	function reconcileAgySession(info: AntigravityProviderInfo | null): void {
+		const listed = info?.session ?? null;
+		const local = agySession;
+		if (listed) {
+			if (listed.sessionId !== local?.sessionId) agySession = listed;
+			return;
+		}
+		if (!local) return;
+		if (local.status === "awaiting_code" || local.status === "awaiting_confirmation") {
+			void refreshAgySession();
+			return;
+		}
+		const authenticated = info?.authenticated ?? false;
+		if ((local.status === "signed_in") !== authenticated) agySession = null;
+	}
+
+	/** After a failed action, show the phase the leader actually holds. */
+	async function refreshAgySession(): Promise<void> {
+		const s = agySession;
+		if (!s) return;
+		try {
+			const next = await client.getAntigravitySignInStatus(s.sessionId);
+			if (agySession?.sessionId === s.sessionId) agySession = next;
+		} catch (e) {
+			if (isGone(e) && agySession?.sessionId === s.sessionId) agySession = null;
+			/* otherwise keep the last phase */
+		}
+	}
+
+	/** A failed action: clear a session the leader no longer has, else re-read it. */
+	async function afterAgyFailure(e: unknown): Promise<void> {
+		if (isGone(e)) agySession = null;
+		else await refreshAgySession();
+	}
+
+	async function agyStart(): Promise<void> {
+		agyBusy = true;
+		agyError = null;
+		agyCode = "";
+		try {
+			const res = await client.startAntigravitySignIn();
+			invalidateCache("oauth:providers");
+			agySession = {
+				sessionId: res.sessionId,
+				backendId: agy?.id ?? "antigravity",
+				flow: res.flow,
+				status: "awaiting_code",
+				url: res.url,
+				notice: res.notice,
+			};
+		} catch (e) {
+			agyError = messageOf(e, "Could not start sign-in");
+		} finally {
+			agyBusy = false;
+		}
+	}
+
+	async function agySubmitCode(): Promise<void> {
+		const s = agySession;
+		const code = agyCode.trim();
+		// Out of component state before the request leaves, whatever it answers.
+		agyCode = "";
+		if (!s || !code) return;
+		agyBusy = true;
+		agyError = null;
+		try {
+			agySession = await client.completeAntigravitySignIn(s.sessionId, code);
+		} catch (e) {
+			agyError = messageOf(e, "Could not submit the code");
+			await afterAgyFailure(e);
+		} finally {
+			agyBusy = false;
+		}
+	}
+
+	async function agyConfirm(): Promise<void> {
+		const s = agySession;
+		if (!s || s.status !== "awaiting_confirmation" || !s.account) return;
+		agyBusy = true;
+		agyError = null;
+		try {
+			agySession = await client.confirmAntigravitySignIn(s.sessionId, s.account);
+			await load(true);
+		} catch (e) {
+			agyError = messageOf(e, "Could not confirm the account");
+			await afterAgyFailure(e);
+		} finally {
+			agyBusy = false;
+		}
+	}
+
+	async function agyCancel(): Promise<void> {
+		const s = agySession;
+		agyCode = "";
+		if (!s) return;
+		agyBusy = true;
+		agyError = null;
+		try {
+			agySession = await client.cancelAntigravitySignIn(s.sessionId);
+			invalidateCache("oauth:providers");
+		} catch (e) {
+			agyError = messageOf(e, "Could not cancel");
+			if (isGone(e)) agySession = null;
+		} finally {
+			agyBusy = false;
+		}
+	}
+
+	async function agySignOut(): Promise<void> {
+		agyBusy = true;
+		agyError = null;
+		try {
+			await client.signOutAntigravity();
+			agySession = null;
+			await load(true);
+		} catch (e) {
+			agyError = messageOf(e, "Could not sign out");
+		} finally {
+			agyBusy = false;
+		}
+	}
 </script>
 
 {#if loaded && available}
@@ -279,7 +450,7 @@
 				Could not list OAuth backends on {h.hostName}: {h.error}
 			</p>
 		{/each}
-		{#if groupedProviders.length === 0}
+		{#if groupedProviders.length === 0 && !agy}
 			<p class="muted empty">
 				No github-copilot or chatgpt-oauth backends are declared on this host or its online peers.
 			</p>
@@ -436,6 +607,100 @@
 					{/if}
 				</li>
 			{/each}
+			{#if agy}
+				{@const s = agySession}
+				<li
+					class="provider agy"
+					data-provider="antigravity"
+					data-backend={agy.id}
+					data-host={agy.host?.siteId}
+				>
+					<div class="row">
+						<div class="provider-meta">
+							<span class="kind">Antigravity</span>
+							{#if agy.host?.remote}
+								<span class="host-pill" title="Antigravity leader {agy.host.hostName}"
+									>on {agy.host.hostName}</span
+								>
+							{/if}
+						</div>
+						<div class="provider-status">
+							<span class="auth" class:ok={agy.authenticated}>
+								{agy.authenticated ? "Signed in" : "Not signed in"}
+							</span>
+						</div>
+						<span class="actions">
+							{#if agyInProgress}
+								<Btn size="sm" variant="ghost" disabled={agyBusy} onclick={agyCancel}>Cancel</Btn>
+							{:else if agy.authenticated}
+								<Btn size="sm" disabled={agyBusy} onclick={agySignOut}>Sign out</Btn>
+							{:else}
+								<Btn size="sm" variant="primary" disabled={agyBusy} onclick={agyStart}>Sign in</Btn>
+							{/if}
+						</span>
+					</div>
+					<p class="muted small agy-notice">{s?.notice ?? agy.notice}</p>
+
+					{#if s?.status === "awaiting_code"}
+						{@const signInUrl = httpsUrl(s.url)}
+						<div class="flow agy-code">
+							{#if signInUrl}
+								<p>
+									1. Open
+									<a href={signInUrl} target="_blank" rel="noopener noreferrer"
+										>the Antigravity sign-in page</a
+									>
+									and sign in.
+								</p>
+							{:else}
+								<p class="error small agy-bad-url" role="alert">
+									The sign-in link agy returned is not an https:// URL, so it is not shown.
+								</p>
+							{/if}
+							<p>2. Paste the one-time code it shows.</p>
+							<div class="paste-row">
+								<TextInput
+									size="sm"
+									mono
+									fullWidth
+									inputClass="agy-code-input"
+									placeholder="Sign-in code"
+									ariaLabel="Antigravity sign-in code"
+									bind:value={agyCode}
+								/>
+								<Btn
+									size="sm"
+									variant="primary"
+									disabled={agyBusy || !agyCode.trim()}
+									onclick={agySubmitCode}>Submit code</Btn
+								>
+							</div>
+						</div>
+					{:else if s?.status === "awaiting_confirmation"}
+						<div class="flow agy-confirm">
+							<p>
+								Antigravity signed in as <code class="agy-account">{s.account}</code>. Bound saves
+								the login only once this account is confirmed.
+							</p>
+							<Btn size="sm" variant="primary" disabled={agyBusy} onclick={agyConfirm}
+								>Confirm account</Btn
+							>
+						</div>
+					{:else if s?.status === "signed_in"}
+						<p class="result ok small">Signed in as {s.account}.</p>
+						{#if s.warning}
+							<p class="result warn small">{s.warning}</p>
+						{/if}
+					{:else if s?.status === "failed" && s.error !== agyError}
+						<p class="result error small" role="alert">{s.error ?? "Sign-in failed."}</p>
+					{:else if s?.status === "cancelled"}
+						<p class="result muted small">Sign-in cancelled.</p>
+					{/if}
+					{#if agyError}
+						<p class="result error small" role="alert">{agyError}</p>
+					{/if}
+				</li>
+			{/if}
 		</ul>
 
 		<details class="snippet" bind:open={snippetOpen}>

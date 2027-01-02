@@ -44,6 +44,9 @@ import { z } from "zod";
 import { type ClientTracingSession, createClientTracingSession } from "./tracing.js";
 import type {
 	AdvisoryCount,
+	AntigravitySignInStart,
+	AntigravitySignInView,
+	AntigravitySignOutResult,
 	ApiErrorBody,
 	BmsMcpBundleInspection,
 	BmsMcpBundleUploadInput,
@@ -1736,6 +1739,42 @@ export class BoundClient {
 		return this.json(oauthProviderPath(backendId, "cancel", host), "POST", { sessionId });
 	}
 
+	// Antigravity sign-in (R-ET67-R-ET69). Never host-scoped: the routes run the
+	// action on the Antigravity leader, forwarding there from any host.
+
+	/** Start `agy login --no-browser` on the leader; answers the sign-in link. */
+	async startAntigravitySignIn(): Promise<AntigravitySignInStart> {
+		return this.json(antigravityPath("start"), "POST", {});
+	}
+
+	/** Hand the pasted one-time code to `agy login`; answers the account to confirm. */
+	async completeAntigravitySignIn(sessionId: string, code: string): Promise<AntigravitySignInView> {
+		return this.json(antigravityPath("complete"), "POST", { sessionId, code });
+	}
+
+	/** Confirm the account shown; the login is written only after this (R-ET68). */
+	async confirmAntigravitySignIn(
+		sessionId: string,
+		account: string,
+	): Promise<AntigravitySignInView> {
+		return this.json(antigravityPath("confirm"), "POST", { sessionId, account });
+	}
+
+	async getAntigravitySignInStatus(sessionId: string): Promise<AntigravitySignInView> {
+		return this.fetchJson(
+			`${antigravityPath("status")}?sessionId=${encodeURIComponent(sessionId)}`,
+		);
+	}
+
+	async cancelAntigravitySignIn(sessionId: string): Promise<AntigravitySignInView> {
+		return this.json(antigravityPath("cancel"), "POST", { sessionId });
+	}
+
+	/** Tombstone the Antigravity login; every host deletes its copies (R-ET69). */
+	async signOutAntigravity(): Promise<AntigravitySignOutResult> {
+		return this.json(antigravityPath("sign_out"), "POST", {});
+	}
+
 	async getModelReferences(): Promise<ModelReferenceReportInfo> {
 		return this.fetchJson("/api/routing/references");
 	}
@@ -2085,4 +2124,9 @@ function memoryQuery(params: Record<string, string | number | undefined>): strin
 function oauthProviderPath(backendId: string, action: string, host?: string): string {
 	const path = `/api/oauth/providers/${encodeURIComponent(backendId)}/${action}`;
 	return host ? `${path}?host=${encodeURIComponent(host)}` : path;
+}
+
+/** `/api/oauth/providers/antigravity/:action`. */
+function antigravityPath(action: string): string {
+	return `/api/oauth/providers/antigravity/${action}`;
 }

@@ -1194,7 +1194,8 @@ export interface OAuthProviderInfo {
 export interface OAuthProvidersResponse {
 	/** False when the host runs no OAuth login support. */
 	available: boolean;
-	providers: OAuthProviderInfo[];
+	/** Declared backends, then Antigravity when the Antigravity leader lists it. */
+	providers: Array<OAuthProviderInfo | AntigravityProviderInfo>;
 	/** Where a ChatGPT callback can be caught: the serving host first, then online peers. */
 	captureHosts?: OAuthCaptureHost[];
 	/** Online peers whose OAuth backends could not be listed (#448). */
@@ -1234,3 +1235,53 @@ export interface OAuthLoginStartOptions {
 }
 
 export type OAuthLoginStart = OAuthDeviceCodeStart | OAuthPkceStart;
+
+// --- Antigravity sign-in (2026-12-29-antigravity-external-turns.md R-ET24, R-ET67-R-ET69) ---
+
+/** Phase of the one Antigravity sign-in on the leader. */
+export type AntigravitySignInStatus =
+	"idle" | "awaiting_code" | "awaiting_confirmation" | "signed_in" | "failed" | "cancelled";
+
+/** `GET /api/oauth/providers/antigravity/status` and the other sign-in actions. */
+export interface AntigravitySignInView {
+	sessionId: string;
+	backendId: string;
+	flow: "agy_login";
+	status: AntigravitySignInStatus;
+	/** The `agy login --no-browser` sign-in link, while `awaiting_code`. */
+	url?: string;
+	/** The R-ET24 telemetry notice, while signing in. */
+	notice?: string;
+	/** The account `agy login --status` names (R-ET68). */
+	account?: string;
+	/** Signed in, but the sign-in layer was not deleted. */
+	warning?: string;
+	error?: string;
+}
+
+/** The Antigravity entry in `GET /api/oauth/providers`, listed once, by the leader. */
+export interface AntigravityProviderInfo {
+	id: string;
+	provider: "antigravity";
+	authenticated: boolean;
+	/** Bound cannot change the account's Enable Telemetry setting (R-ET24). */
+	notice: string;
+	loopback: boolean;
+	session: AntigravitySignInView | null;
+	/** The leader that listed it. */
+	host?: OAuthCaptureHost;
+}
+
+/** `POST /api/oauth/providers/antigravity/start`. */
+export interface AntigravitySignInStart {
+	flow: "agy_login";
+	sessionId: string;
+	url: string;
+	notice: string;
+}
+
+/** `POST /api/oauth/providers/antigravity/sign_out`. */
+export interface AntigravitySignOutResult {
+	backendId: string;
+	authenticated: false;
+}

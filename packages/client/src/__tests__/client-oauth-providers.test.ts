@@ -87,6 +87,57 @@ describe("BoundClient OAuth provider methods", () => {
 		expect(JSON.parse(init?.body as string)).toEqual({ sessionId: "s-1" });
 	});
 
+	describe("Antigravity sign-in (R-ET67-R-ET69)", () => {
+		const P = `${baseUrl}/api/oauth/providers/antigravity`;
+
+		it("startAntigravitySignIn POSTs the antigravity start route with no host scope", async () => {
+			body = { flow: "agy_login", sessionId: "agy-1", url: "https://x.invalid", notice: "n" };
+			const result = await new BoundClient(baseUrl).startAntigravitySignIn();
+			expect(result.sessionId).toBe("agy-1");
+			const [url, init] = call();
+			expect(url).toBe(`${P}/start`);
+			expect(init?.method).toBe("POST");
+		});
+
+		it("completeAntigravitySignIn POSTs the session id and the code", async () => {
+			await new BoundClient(baseUrl).completeAntigravitySignIn("agy-1", "4/code");
+			const [url, init] = call();
+			expect(url).toBe(`${P}/complete`);
+			expect(JSON.parse(init?.body as string)).toEqual({ sessionId: "agy-1", code: "4/code" });
+		});
+
+		it("confirmAntigravitySignIn POSTs the session id and the account", async () => {
+			await new BoundClient(baseUrl).confirmAntigravitySignIn("agy-1", "ada@example.com");
+			const [url, init] = call();
+			expect(url).toBe(`${P}/confirm`);
+			expect(JSON.parse(init?.body as string)).toEqual({
+				sessionId: "agy-1",
+				account: "ada@example.com",
+			});
+		});
+
+		it("getAntigravitySignInStatus GETs the status route with the session id", async () => {
+			await new BoundClient(baseUrl).getAntigravitySignInStatus("agy 1");
+			expect(call()[0]).toBe(`${P}/status?sessionId=agy%201`);
+		});
+
+		it("cancelAntigravitySignIn POSTs the session id", async () => {
+			await new BoundClient(baseUrl).cancelAntigravitySignIn("agy-1");
+			const [url, init] = call();
+			expect(url).toBe(`${P}/cancel`);
+			expect(JSON.parse(init?.body as string)).toEqual({ sessionId: "agy-1" });
+		});
+
+		it("signOutAntigravity POSTs the sign_out route", async () => {
+			body = { backendId: "antigravity", authenticated: false };
+			const result = await new BoundClient(baseUrl).signOutAntigravity();
+			expect(result.authenticated).toBe(false);
+			const [url, init] = call();
+			expect(url).toBe(`${P}/sign_out`);
+			expect(init?.method).toBe("POST");
+		});
+	});
+
 	it("surfaces the server's error message", async () => {
 		mockFetch.mockImplementation(() =>
 			Promise.resolve(
