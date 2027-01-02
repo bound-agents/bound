@@ -4918,6 +4918,26 @@ export class RelayProcessor {
 		// caching." See docs/design/sync-protocol.md for the capability flow.
 		messages = stripCacheMarkersIfUnsupported(messages, backendCaps);
 
+		// R-ET14, beside R-ET21: an external route serves no one-off call with an image. The
+		// same request-scoped rejection code: it backs off no route and is never retried here.
+		if (
+			router.getTurnMode(resolvedModelId) === "external" &&
+			messages.some(
+				(m) => typeof m.content !== "string" && m.content.some((b) => b.type === "image"),
+			)
+		) {
+			this.writeResponse(
+				entry,
+				"error",
+				JSON.stringify({
+					error: `Model "${payload.model}" on this host runs whole turns in an external harness and does not serve a call with an image (backend "${resolvedModelId}")`,
+					retriable: false,
+					code: "inference_modality_mismatch",
+				} satisfies ErrorPayload),
+			);
+			return;
+		}
+
 		// AC4.3: Record relay cycle for inference request receipt
 		try {
 			recordRelayCycle(this.db, {

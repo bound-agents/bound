@@ -1021,7 +1021,7 @@ function resolveModelRoute(
 		}
 		if (servedOnlyByExcludedExternalRoutes(effectiveModelId, modelRouter, db, requirements)) {
 			return externalTurnMismatch(
-				`Model "${effectiveModelId}" is served only by routes that run whole turns in an external harness; they serve neither requests whose caller runs the tools nor decision calls`,
+				`Model "${effectiveModelId}" is served only by routes that run whole turns in an external harness; ${externalExclusionReason(requirements, "they")}`,
 				requirements,
 			);
 		}
@@ -1317,9 +1317,37 @@ function externalTurnMismatch(
 		kind: "error",
 		error,
 		reason: "capability-mismatch",
-		unmetCapabilities: [requirements.modality === "decision" ? "decision" : "tool_use"],
+		unmetCapabilities:
+			requirements.modality === "decision"
+				? ["decision"]
+				: loopTurnWithoutTools(requirements)
+					? []
+					: ["tool_use"],
 		alternatives: [],
 	};
+}
+
+/**
+ * A loop turn whose caller runs no tools: it lacks no capability, it just is not asking
+ * for the whole turn an external route serves (R-ET20).
+ */
+function loopTurnWithoutTools(requirements: CapabilityRequirements): boolean {
+	const callerTools = requirements.caller_runs_tools === true || requirements.tool_use === true;
+	return requirements.agent_loop === true && !callerTools && requirements.modality !== "decision";
+}
+
+/**
+ * Why an external route cannot serve this request (R-ET20): a loop turn without tools
+ * is excluded because it is not asking for a whole turn, not because its caller runs tools.
+ */
+function externalExclusionReason(
+	requirements: CapabilityRequirements,
+	subject: "it" | "they",
+): string {
+	if (loopTurnWithoutTools(requirements)) {
+		return "a loop turn without tools cannot use external routes, which serve a loop only as a whole turn with its tools";
+	}
+	return `${subject} serve${subject === "it" ? "s" : ""} neither requests whose caller runs the tools nor decision calls`;
 }
 
 /**
@@ -1528,7 +1556,7 @@ function resolvePinnedRoute(
 		}
 		if (turnModeExcludes(modelRouter.getTurnMode(id), requirements)) {
 			return externalTurnMismatch(
-				`Pinned route "${routeId}" runs whole turns in an external harness; it serves neither requests whose caller runs the tools nor decision calls`,
+				`Pinned route "${routeId}" runs whole turns in an external harness; ${externalExclusionReason(requirements, "it")}`,
 				requirements,
 			);
 		}
@@ -1562,7 +1590,7 @@ function resolvePinnedRoute(
 		// The pinned lookup filters on modality only, so apply R-ET20 here.
 		if (host && turnModeExcludes(host.turnMode, requirements)) {
 			return externalTurnMismatch(
-				`Pinned route "${routeId}" runs whole turns in an external harness; it serves neither requests whose caller runs the tools nor decision calls`,
+				`Pinned route "${routeId}" runs whole turns in an external harness; ${externalExclusionReason(requirements, "it")}`,
 				requirements,
 			);
 		}

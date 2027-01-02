@@ -2,11 +2,14 @@ import { randomUUID } from "node:crypto";
 import type { AppContext } from "@bound/core";
 import {
 	acknowledgeDurableWork,
+	awaitSyncedFinalMessage,
 	claimLocalDurableWork,
 	countPendingIntakeDurableWork,
 	DEFAULT_MODEL_HINT,
 	deadLetterClaimedDurableWork,
 	deleteResumeWait,
+	EXTERNAL_WAKE_FINAL_MESSAGE_WAIT_MS,
+	type ExternalWakeFinalMessage,
 	failureText,
 	findClusterConfigValueByKey,
 	findMessageById,
@@ -247,6 +250,18 @@ function evictionThresholds(nowMs: number): [string, string, string] {
 		new Date(nowMs - HOST_OFFLINE_TIMEOUT).toISOString(),
 		new Date(nowMs - ORPHAN_HEARTBEAT_TIMEOUT).toISOString(),
 	];
+}
+
+/**
+ * #1085 R-ET172: the final message as the synced task record keeps it: its state and ID,
+ * never its text, which stays in `messages` where redaction and deletion reach it.
+ */
+function recordedFinalMessage(
+	message: ExternalWakeFinalMessage | null,
+): { state: ExternalWakeFinalMessage["state"]; id?: string } | null {
+	if (message === null) return null;
+	if (message.state === "none") return { state: "none" };
+	return { state: message.state, id: message.id };
 }
 
 /**
@@ -1216,6 +1231,13 @@ export interface SchedulerConfig {
 	 * mark names before that task is evicted. Absent: a marked task is evicted as before.
 	 */
 	externalWakeEvictionProbe?: ExternalWakeEvictionProbe;
+	/**
+	 * #1085 R-ET171, R-ET210: how long an `ended` probe finish waits for the turn's final
+	 * message to sync before it ends the occurrence interrupted. Default 10 minutes.
+	 */
+	externalWakeFinalMessageWaitMs?: number;
+	/** Poll interval of that wait; default 250 ms. */
+	externalWakeFinalMessagePollMs?: number;
 }
 
 /** Client-tool surface of a workspace session, as resolved for one thread (#697). */
@@ -1269,6 +1291,8 @@ export class Scheduler {
 	private heldResumes = new Set<string>();
 	/** #1085 R-ET203: eviction questions in flight, by task id. */
 	private externalWakeProbes = new Map<string, Promise<void>>();
+	/** Aborted by stop(): a final-message wait then writes nothing (the next pass asks again). */
+	private externalWakeWaitAbort = new AbortController();
 	/** #1085 R-ET185: tasks held under R-ET184 whose hold was already reported. */
 	private externalWakeHeld = new Set<string>();
 	/** Time waited per held resume, and when its thread row was first seen. */
@@ -1310,6 +1334,8 @@ export class Scheduler {
 		}
 
 		this.running = true;
+		if (this.externalWakeWaitAbort.signal.aborted)
+			this.externalWakeWaitAbort = new AbortController();
 		this.lastUserInteractionAt = new Date();
 		// #1032: a cancel made on this host stops a run here at once.
 		this.unregisterAborter = registerTaskRunAborter(this.ctx.siteId, (taskId, reason) =>
@@ -1403,6 +1429,7 @@ export class Scheduler {
 		}
 
 		this.running = false;
+		this.externalWakeWaitAbort.abort();
 		this.unregisterAborter?.();
 		this.unregisterAborter = null;
 		// #1085 R-ET187: a stop releases every external turn here (it keeps running on its
@@ -1884,7 +1911,7 @@ export class Scheduler {
 				decision = { kind: "hold", reason: `probe failed: ${formatError(error)}` };
 			}
 			try {
-				this.applyEvictionDecision(task.id, mark, markRaw, decision);
+				await this.applyEvictionDecision(task.id, mark, markRaw, decision);
 			} catch (error) {
 				this.ctx.logger.error("[scheduler] Applying an external wake eviction answer failed", {
 					taskId: task.id,
@@ -1895,12 +1922,12 @@ export class Scheduler {
 		this.externalWakeProbes.set(task.id, question);
 	}
 
-	private applyEvictionDecision(
+	private async applyEvictionDecision(
 		taskId: string,
 		mark: TaskExternalWakeMark,
 		markRaw: string,
 		decision: ExternalWakeEvictionDecision,
-	): void {
+	): Promise<void> {
 		const { db, logger } = this.ctx;
 		const current = findTaskById(db, taskId);
 		// R-ET186, R-ET197: a task cancelled, deleted, ended or re-marked meanwhile is left alone.
@@ -1942,25 +1969,48 @@ export class Scheduler {
 			this.evictTask(current, Date.now(), markRaw);
 			return;
 		}
-		this.finishEndedExternalTurn(current, markRaw, decision);
+		await this.finishEndedExternalTurn(current, markRaw, decision);
 	}
 
 	/**
 	 * #1085 R-ET183, R-ET197, R-ET198, R-ET210, R-ET211: the wake's turn ended, so the
 	 * occurrence is finished (never run again) in the one write that clears the mark, only
-	 * while this host's copy still carries it. The result records the turn's ID, status and
-	 * final message ID.
+	 * while this host's copy still carries it. The result records the turn's ID, status,
+	 * final message ID and the final message's state as it arrived by sync (R-ET171): present,
+	 * redacted or deleted, with its ID. Its text is never copied into the synced task record,
+	 * which a later redaction would not reach (R-ET172). A final message that never arrives within the wait ends the
+	 * occurrence interrupted (R-ET173). A stop during the wait writes nothing; the task stays
+	 * running with its mark and the next eviction pass asks again.
 	 */
-	private finishEndedExternalTurn(
-		task: Task,
+	private async finishEndedExternalTurn(
+		answered: Task,
 		markRaw: string,
 		turn: { turnId: string | null; turnStatus: string | null; finalMessageId: string | null },
-	): void {
-		const succeeded = turn.turnStatus === "ok" || turn.turnStatus === "completed";
+	): Promise<void> {
+		let finalMessage: ExternalWakeFinalMessage | null = { state: "none" };
+		let turnStatus = turn.turnStatus;
+		if (turn.finalMessageId !== null) {
+			const signal = this.externalWakeWaitAbort.signal;
+			finalMessage = await awaitSyncedFinalMessage(this.ctx.db, turn.finalMessageId, {
+				waitMs: this.config.externalWakeFinalMessageWaitMs ?? EXTERNAL_WAKE_FINAL_MESSAGE_WAIT_MS,
+				pollMs: this.config.externalWakeFinalMessagePollMs ?? 250,
+				signal,
+			});
+			if (!finalMessage && signal.aborted) return;
+			// R-ET173: never arrived, so the run is interrupted and not started again.
+			if (!finalMessage) turnStatus = "interrupted";
+		}
+		// The wait may have been long: read the copy again for the counters the write carries.
+		const task = findTaskById(this.ctx.db, answered.id) ?? answered;
+		const succeeded = turnStatus === "ok" || turnStatus === "completed";
 		const failures = succeeded ? 0 : (task.consecutive_failures ?? 0) + 1;
 		const nowMs = Date.now();
 		const deferred = task.type === "deferred";
-		const error = succeeded ? null : `external turn ended: ${turn.turnStatus ?? "unknown"}`;
+		const error = succeeded
+			? null
+			: finalMessage === null
+				? `external turn interrupted: its final message ${turn.finalMessageId} did not arrive`
+				: `external turn ended: ${turnStatus ?? "unknown"}`;
 		// R-ET211: an event listener re-arms as a native completion or failure does.
 		const nextRunAt = () =>
 			deferred
@@ -1981,8 +2031,9 @@ export class Scheduler {
 						result: JSON.stringify({
 							external_turn: {
 								turn_id: turn.turnId,
-								status: turn.turnStatus,
+								status: turnStatus,
 								final_message_id: turn.finalMessageId,
+								final_message: recordedFinalMessage(finalMessage),
 							},
 						}),
 						error,
@@ -2003,7 +2054,7 @@ export class Scheduler {
 		this.ctx.logger.info("[scheduler] Finished a task whose external turn ended elsewhere", {
 			taskId: task.id,
 			turnId: turn.turnId,
-			turnStatus: turn.turnStatus,
+			turnStatus,
 			committed,
 		});
 		if (committed && error && failures === task.alert_threshold) {

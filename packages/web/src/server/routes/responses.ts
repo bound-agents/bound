@@ -181,8 +181,20 @@ export function createResponsesRoutes(
 
 		// resolveModel checks local backends first, then remote hosts.
 		// Handles "default"/undefined → default model, same as the agent loop.
-		// The API's caller runs its own tools, which an external route cannot serve (R-ET20).
-		const requirements = tools?.length ? { caller_runs_tools: true } : undefined;
+		// The API's caller runs its own tools, which an external route cannot serve (R-ET20):
+		// a `tools` array, or tool calls and results in the history without one.
+		const callerRunsTools = (tools?.length ?? 0) > 0 || hasToolHistory(body.input);
+		// An image needs a route that can see it; an external route never can (R-ET14).
+		const vision = messages.some(
+			(m) => typeof m.content !== "string" && m.content.some((b) => b.type === "image"),
+		);
+		const requirements =
+			callerRunsTools || vision
+				? {
+						...(callerRunsTools && { caller_runs_tools: true }),
+						...(vision && { vision: true }),
+					}
+				: undefined;
 		const resolution = resolveModel(
 			body.model || undefined,
 			modelRouter,
@@ -569,6 +581,14 @@ export function createResponsesRoutes(
 	});
 
 	return app;
+}
+
+/** True when the input carries tool calls or tool results: its caller runs the tools (R-ET20). */
+function hasToolHistory(input: ResponsesInput | undefined): boolean {
+	return (
+		Array.isArray(input) &&
+		input.some((item) => item?.type === "function_call" || item?.type === "function_call_output")
+	);
 }
 
 interface ResponsesRequestBody {

@@ -327,6 +327,49 @@ describe("relay executor refusal (R-ET21)", () => {
 		expect(seen).toHaveLength(1);
 	});
 
+	it("refuses a relayed one-off call with an image for an external route, without a route failure (R-ET14)", async () => {
+		const seen: ChatParams[] = [];
+		const r = router([{ id: "ext", turnMode: "external" }], seen);
+		const { processor, failures } = processorFor(r);
+		const id = randomUUID();
+		insertWork(
+			id,
+			randomUUID(),
+			JSON.stringify({
+				threadId: "t1",
+				model: "ext",
+				segments: [
+					{
+						kind: "inline",
+						message: {
+							role: "user",
+							content: [
+								{ type: "text", text: "what is this" },
+								{ type: "image", source: { type: "base64", media_type: "image/png", data: "x" } },
+							],
+						},
+					},
+				],
+				nowMs: 0,
+				timeout_ms: 5_000,
+			}),
+		);
+		const handle = processor.start(10);
+		await waitFor(() => errorRows(id).length > 0, { message: "no refusal written" });
+		handle.stop();
+
+		const payload = JSON.parse(errorRows(id)[0]?.payload ?? "{}") as {
+			error: string;
+			retriable: boolean;
+			code?: string;
+		};
+		expect(payload.retriable).toBe(false);
+		expect(payload.code).toBe("inference_modality_mismatch");
+		expect(payload.error).toContain("image");
+		expect(seen).toHaveLength(0);
+		expect(failures).toEqual([]);
+	});
+
 	it("serves tool definitions on a native route as before", async () => {
 		const seen: ChatParams[] = [];
 		const r = router([{ id: "plain" }], seen);
@@ -469,6 +512,42 @@ describe("errors name an external-only model truthfully (R-ET20)", () => {
 		const res = resolveModel("m", router([]), db, "local-site", { tool_use: true });
 		expect(res.kind === "error" && res.reason).toBe("transient-unavailable");
 		if (res.kind === "error") expect(res.error).not.toContain("external harness");
+	});
+
+	it("a loop turn without tools is told it cannot use an external route, not that it runs its own tools", () => {
+		const r = router([{ id: "ext", turnMode: "external" }]);
+		const local = resolveModel("ext", r, db, "local-site", { agent_loop: true });
+		expect(local.kind === "error" && local.reason).toBe("capability-mismatch");
+		if (local.kind === "error") {
+			expect(local.error).toContain("loop turn without tools cannot use external routes");
+			expect(local.error).not.toContain("caller runs the tools");
+			// The request lacks no capability: it asks for a loop turn, not a whole turn.
+			expect(local.unmetCapabilities).toEqual([]);
+		}
+		const pinned = resolveModel(
+			"ext",
+			r,
+			db,
+			"local-site",
+			{ agent_loop: true },
+			{ pin: { routeId: "local-site:test:ext" } },
+		);
+		expect(pinned.kind === "error" && pinned.reason).toBe("capability-mismatch");
+		if (pinned.kind === "error") {
+			expect(pinned.error).toContain("loop turn without tools cannot use external routes");
+			expect(pinned.error).not.toContain("caller runs the tools");
+			expect(pinned.unmetCapabilities).toEqual([]);
+		}
+	});
+
+	it("a tool-running caller keeps the caller-runs-tools reason", () => {
+		const r = router([{ id: "ext", turnMode: "external" }]);
+		const res = resolveModel("ext", r, db, "local-site", { tool_use: true, agent_loop: true });
+		if (res.kind === "error") {
+			expect(res.error).toContain("caller runs the tools");
+			expect(res.error).not.toContain("loop turn without tools");
+		}
+		expect(res.kind).toBe("error");
 	});
 });
 

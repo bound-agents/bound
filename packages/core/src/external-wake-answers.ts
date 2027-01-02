@@ -442,12 +442,12 @@ async function awaitFinalMessage(
 	// R-ET171: the window runs from the answer's acceptance (the record's last write), so a
 	// waiter started again (after the run's limit aborted the first one) never gets a new one.
 	const acceptedAt = Date.parse(entry.modified_at);
-	const deadline = (Number.isFinite(acceptedAt) ? acceptedAt : Date.now()) + messageWaitMs;
-	let message = readFinalMessage(db, entry.final_message_id);
-	while (!message && Date.now() < deadline && !signal?.aborted) {
-		await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())), signal);
-		message = readFinalMessage(db, entry.final_message_id);
-	}
+	const message = await awaitSyncedFinalMessage(db, entry.final_message_id, {
+		...(Number.isFinite(acceptedAt) && { fromMs: acceptedAt }),
+		waitMs: messageWaitMs,
+		pollMs,
+		signal,
+	});
 	if (!message && signal?.aborted) return { outcome: "aborted" };
 	if (!message) return { outcome: "interrupted" };
 	return {
@@ -456,6 +456,39 @@ async function awaitFinalMessage(
 		status: entry.answer_status,
 		message,
 	};
+}
+
+export interface SyncedFinalMessageWaitOptions {
+	/** Start of the window (epoch ms); now by default. */
+	fromMs?: number;
+	/** Length of the window (R-ET171); 10 minutes by default. */
+	waitMs?: number;
+	pollMs?: number;
+	signal?: AbortSignal;
+}
+
+/**
+ * R-ET171, R-ET172: wait for the final message `id` to arrive by sync, at most `waitMs`
+ * from `fromMs`. Returns it as read at arrival: its text, or its erased state (redacted
+ * or deleted), never text from another source. No ID is `{ state: "none" }` at once.
+ * Null when it never arrived in the window or the signal aborted the wait; the caller
+ * then treats the run as interrupted (R-ET173) or, on abort, leaves it for later.
+ */
+export async function awaitSyncedFinalMessage(
+	db: Database,
+	id: string | null,
+	options: SyncedFinalMessageWaitOptions = {},
+): Promise<ExternalWakeFinalMessage | null> {
+	const pollMs = options.pollMs ?? 250;
+	const deadline =
+		(options.fromMs ?? Date.now()) + (options.waitMs ?? EXTERNAL_WAKE_FINAL_MESSAGE_WAIT_MS);
+	const { signal } = options;
+	let message = readFinalMessage(db, id);
+	while (!message && Date.now() < deadline && !signal?.aborted) {
+		await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())), signal);
+		message = readFinalMessage(db, id);
+	}
+	return message;
 }
 
 /**

@@ -249,6 +249,7 @@ export {
 export {
 	awaitExternalWakeOutcome,
 	awaitExternalWakeRun,
+	awaitSyncedFinalMessage,
 	consumeExternalWakeAnswers,
 	createExternalWakeStopRequest,
 	createExternalWakeUnstartedProbe,
@@ -262,6 +263,7 @@ export {
 	type ExternalWakeUnstartedProbe,
 	type ExternalWakeWaitOptions,
 	type ExternalWakeWaitOutcome,
+	type SyncedFinalMessageWaitOptions,
 } from "./external-wake-answers";
 export {
 	drainExternalWakeErasures,

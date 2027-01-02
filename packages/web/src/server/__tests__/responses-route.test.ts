@@ -741,6 +741,75 @@ describe("POST /v1/responses — route that cannot serve the model (#651)", () =
 			expect([unavailable.calls, external.calls]).toEqual([1, 0]);
 		});
 
+		const postBody = (app: ReturnType<typeof createResponsesRoutes>, body: unknown) =>
+			app.request("/", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(body),
+			});
+		// Tool history without a `tools` array: the caller still runs the tools (R-ET20).
+		const toolHistory = {
+			model: "m1",
+			input: [
+				{ role: "user", content: "hi" },
+				{ type: "function_call", call_id: "c1", name: "t", arguments: "{}" },
+				{ type: "function_call_output", call_id: "c1", output: "42" },
+			],
+		};
+		const withImage = {
+			model: "m1",
+			input: [
+				{
+					role: "user",
+					content: [
+						{ type: "input_text", text: "what is this" },
+						{ type: "input_image", image_url: "data:image/png;base64,iVBORw0KGgo=" },
+					],
+				},
+			],
+		};
+
+		it("treats tool history without tools as caller-run tools and uses a native route", async () => {
+			const external = ok();
+			const native = ok();
+			const router = modeRouter([
+				{ id: "route-a", backend: external, turnMode: "external" },
+				{ id: "route-b", backend: native },
+			]);
+			const res = await postBody(createResponsesRoutes(db, router, bus, SITE_ID), toolHistory);
+			expect(res.status).toBe(200);
+			expect([external.calls, native.calls]).toEqual([0, 1]);
+		});
+
+		it("refuses tool history without tools when only an external route serves the model", async () => {
+			const external = ok();
+			const router = modeRouter([{ id: "route-a", backend: external, turnMode: "external" }]);
+			const res = await postBody(createResponsesRoutes(db, router, bus, SITE_ID), toolHistory);
+			expect(res.status).toBe(400);
+			expect(await res.text()).toContain("external harness");
+			expect(external.calls).toBe(0);
+		});
+
+		it("a call with an image skips an external route without vision for a native one (R-ET14)", async () => {
+			const external = ok();
+			const native = ok();
+			const router = modeRouter([
+				{ id: "route-a", backend: external, turnMode: "external" },
+				{ id: "route-b", backend: native, caps: { ...CAPS, vision: true } },
+			]);
+			const res = await postBody(createResponsesRoutes(db, router, bus, SITE_ID), withImage);
+			expect(res.status).toBe(200);
+			expect([external.calls, native.calls]).toEqual([0, 1]);
+		});
+
+		it("a call with an image is refused when only an external route serves the model (R-ET14)", async () => {
+			const external = ok();
+			const router = modeRouter([{ id: "route-a", backend: external, turnMode: "external" }]);
+			const res = await postBody(createResponsesRoutes(db, router, bus, SITE_ID), withImage);
+			expect(res.status).toBe(400);
+			expect(external.calls).toBe(0);
+		});
+
 		it("still reaches a native route that does not claim tool support", async () => {
 			const native = ok();
 			const router = modeRouter([

@@ -63,18 +63,25 @@ function staleTask(extra: Record<string, unknown> = {}, id = "task-1"): { id: st
 type Row = Record<string, unknown>;
 const row = (id = "task-1") => db.query("SELECT * FROM tasks WHERE id = ?").get(id) as Row;
 
-function scheduler(decide: () => Promise<ExternalWakeEvictionDecision>, calls: string[] = []) {
+function scheduler(
+	decide: () => Promise<ExternalWakeEvictionDecision>,
+	calls: string[] = [],
+	finalMessageWaitMs = 200,
+) {
 	const s = new Scheduler(ctx, undefined as never, {
 		externalWakeEvictionProbe: async ({ taskId }) => {
 			calls.push(taskId);
 			return decide();
 		},
+		externalWakeFinalMessageWaitMs: finalMessageWaitMs,
+		externalWakeFinalMessagePollMs: 5,
 	});
 	const internals = s as unknown as {
 		phase0Eviction(): void;
 		externalWakeProbes: Map<string, Promise<void>>;
 	};
 	return {
+		scheduler: s,
 		evict: () => internals.phase0Eviction(),
 		settle: async () => {
 			await Promise.all([...internals.externalWakeProbes.values()]);
@@ -93,6 +100,25 @@ const openAdvisories = () =>
 			)
 			.get() as { n: number }
 	).n;
+
+function insertMessage(id: string, content = "the answer", deleted = 0): void {
+	const now = new Date().toISOString();
+	insertRow(
+		db,
+		"messages",
+		{
+			id,
+			thread_id: "th1",
+			role: "assistant",
+			content,
+			created_at: now,
+			modified_at: now,
+			host_origin: "route",
+			deleted,
+		} as never,
+		"route",
+	);
+}
 
 function pendingIntake(threadId = "th1"): void {
 	const now = new Date();
@@ -154,6 +180,7 @@ describe("eviction of a task with an external wake mark", () => {
 
 	it("a successful finish after a hold closes the hold advisory (R-ET185)", async () => {
 		staleTask();
+		insertMessage("m");
 		let decision: ExternalWakeEvictionDecision = { kind: "hold", reason: "not answered: timeout" };
 		const s = scheduler(async () => decision);
 		s.evict();
@@ -186,6 +213,7 @@ describe("eviction of a task with an external wake mark", () => {
 
 	it("an ended turn finishes the occurrence with its turn and final message, clearing the mark (R-ET197, R-ET198, R-ET210)", async () => {
 		staleTask();
+		insertMessage("m-9");
 		const s = scheduler(async () => ({
 			kind: "finish",
 			turnId: "turn-1",
@@ -203,9 +231,134 @@ describe("eviction of a task with an external wake mark", () => {
 			consecutive_failures: 0,
 			run_count: 1,
 		});
-		expect(JSON.parse(String(r.result))).toEqual({
-			external_turn: { turn_id: "turn-1", status: "ok", final_message_id: "m-9" },
+		const result = String(r.result);
+		expect(JSON.parse(result)).toEqual({
+			external_turn: {
+				turn_id: "turn-1",
+				status: "ok",
+				final_message_id: "m-9",
+				final_message: { state: "present", id: "m-9" },
+			},
 		});
+		// R-ET172: the text stays in messages, where a later redaction reaches it.
+		expect(result).not.toContain("the answer");
+	});
+
+	it("waits for a final message that syncs after the answer (R-ET171, R-ET210)", async () => {
+		staleTask();
+		const s = scheduler(
+			async () => ({
+				kind: "finish",
+				turnId: "turn-1",
+				turnStatus: "ok",
+				finalMessageId: "m-late",
+			}),
+			[],
+			5_000,
+		);
+		s.evict();
+		await new Promise((r) => setTimeout(r, 40));
+		// Nothing is written while the message is awaited.
+		expect(row()).toMatchObject({ status: "running", external_wake: MARK });
+		insertMessage("m-late", "late text");
+		await s.settle();
+		const r = row();
+		expect(r.status).toBe("completed");
+		const result = String(r.result);
+		expect(JSON.parse(result).external_turn.final_message).toEqual({
+			state: "present",
+			id: "m-late",
+		});
+		expect(result).not.toContain("late text");
+	});
+
+	it("a stop during the final-message wait writes nothing, and the next pass asks again", async () => {
+		staleTask();
+		const calls: string[] = [];
+		const s = scheduler(
+			async () => ({
+				kind: "finish",
+				turnId: "turn-1",
+				turnStatus: "ok",
+				finalMessageId: "m-wait",
+			}),
+			calls,
+			5_000,
+		);
+		const handle = s.scheduler.start(3_600_000);
+		s.evict();
+		await new Promise((r) => setTimeout(r, 40));
+		handle.stop();
+		await s.settle();
+		expect(row()).toMatchObject({ status: "running", external_wake: MARK, run_count: 0 });
+		expect(row().result ?? null).toBeNull();
+		const again = s.scheduler.start(3_600_000);
+		try {
+			s.evict();
+			expect(calls).toEqual(["task-1", "task-1"]);
+			insertMessage("m-wait");
+			await s.settle();
+			expect(row().status).toBe("completed");
+		} finally {
+			again.stop();
+		}
+	});
+
+	it("records an erased final message in its erased state, never other text (R-ET172, R-ET210)", async () => {
+		for (const [id, content, deleted, state] of [
+			["task-del", "secret", 1, "deleted"],
+			["task-red", "[redacted]", 0, "redacted"],
+		] as const) {
+			staleTask({}, id);
+			insertMessage(`m-${id}`, content, deleted);
+			const s = scheduler(async () => ({
+				kind: "finish",
+				turnId: "turn-1",
+				turnStatus: "ok",
+				finalMessageId: `m-${id}`,
+			}));
+			s.evict();
+			await s.settle();
+			const r = row(id);
+			expect(r.status).toBe("completed");
+			const result = String(r.result);
+			expect(JSON.parse(result).external_turn.final_message).toEqual({ state, id: `m-${id}` });
+			expect(result).not.toContain("secret");
+		}
+	});
+
+	it("a final message that never arrives ends the occurrence interrupted, not run again (R-ET173, R-ET210)", async () => {
+		staleTask();
+		const calls: string[] = [];
+		const s = scheduler(
+			async () => ({
+				kind: "finish",
+				turnId: "turn-1",
+				turnStatus: "ok",
+				finalMessageId: "m-never",
+			}),
+			calls,
+			30,
+		);
+		s.evict();
+		await s.settle();
+		const r = row();
+		expect(r).toMatchObject({
+			status: "failed",
+			external_wake: null,
+			claimed_by: null,
+			consecutive_failures: 1,
+			run_count: 1,
+		});
+		expect(String(r.error)).toContain("interrupted");
+		expect(JSON.parse(String(r.result)).external_turn).toMatchObject({
+			status: "interrupted",
+			final_message_id: "m-never",
+			final_message: null,
+		});
+		s.evict();
+		await s.settle();
+		expect(calls).toEqual(["task-1"]);
 	});
 
 	it("an ended turn that failed records a failure", async () => {
@@ -224,6 +377,7 @@ describe("eviction of a task with an external wake mark", () => {
 	it("an event task with pending intake re-arms immediately when its ended turn succeeded (R-ET211)", async () => {
 		staleTask({ type: "event", trigger_spec: JSON.stringify({ event: "x" }) });
 		pendingIntake();
+		insertMessage("m");
 		const before = Date.now();
 		const s = scheduler(async () => ({
 			kind: "finish",
@@ -259,6 +413,7 @@ describe("eviction of a task with an external wake mark", () => {
 
 	it("the finish and the eviction write only while the copy still carries the same mark (R-ET197)", async () => {
 		staleTask();
+		insertMessage("m");
 		let release: () => void = () => {};
 		const gate = new Promise<void>((r) => {
 			release = r;
