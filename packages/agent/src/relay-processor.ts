@@ -41,6 +41,7 @@ import {
 	getClientToolCallStatus,
 	getDurableWork,
 	getMcpDisabledTools,
+	type HeldWork,
 	hasDurableCancelForRequest,
 	INTAKE_AWAITING_SYNC_LAST_ERROR,
 	INTAKE_MAX_AGE_MS,
@@ -103,6 +104,7 @@ import type {
 	CredentialRefreshPayload,
 	CredentialRefreshResponse,
 	ErrorPayload,
+	ExternalNotifyWakeupPayload,
 	Logger,
 	PlatformRequestPayload,
 	PromptInvokePayload,
@@ -498,11 +500,32 @@ export interface OAuthCallbackConsumer {
 /**
  * Step 7 (R-ET73): the external-turn provider's stop for one running turn. Resolves true
  * only once the turn has stopped and will write nothing more; anything else leaves the
- * turn running and the stop unconfirmed. No provider exists yet, so nothing sets it.
+ * turn running and the stop unconfirmed.
  */
 export interface ExternalTurnStopper {
 	stop(target: { wakeId: string; turnId: string }): Promise<boolean>;
 }
+
+/**
+ * #1085 piece 14f: the route host's external-turn provider. `start` receives a wake that
+ * passed every receiver check, with the claim on its queued work; it acknowledges that work
+ * and writes the `open` record through `openExternalTurn(db, held, ...)`, runs the turn, and
+ * ends it through `endExternalTurn`. It settles once the turn is over. A wake whose turn never
+ * opened is then refused and its work consumed; a turn still open is settled interrupted.
+ * When `openExternalTurn` returns null (the claim was lost or the wake already settled),
+ * `start` must return without running the harness. `stop` may arrive between
+ * `openExternalTurn` and the harness becoming ready, and must still stop the turn.
+ */
+export interface ExternalTurnProvider extends ExternalTurnStopper {
+	start(wake: {
+		wakeId: string;
+		payload: ExternalNotifyWakeupPayload;
+		held: HeldWork[];
+	}): Promise<void>;
+}
+
+/** The answer of a wake whose provider settled before its turn opened. No harness detail. */
+const EXTERNAL_TURN_NOT_STARTED_ERROR = "external wake refused: the external turn did not start";
 
 export interface ThreadCancelConsumer {
 	cancel(request: {
@@ -603,6 +626,9 @@ export class RelayProcessor {
 	// own ack for these (and the stream acks after its terminal response), so the
 	// request stays recoverable until a response exists.
 	private readonly deferredInferenceAcks = new Set<string>();
+	// External wakes handed to the provider (#1085 piece 14f). openExternalTurn consumes the
+	// row with the turn record, or the settle path consumes it, so the lane skips its ack.
+	private readonly ownedExternalWakeAcks = new Set<string>();
 	// When a multipart reassembly ABORTS (a concurrent
 	// claimant took a sibling), handleInferencePart releases the current part's claim
 	// back to `pending` and records its id here so the durable lane skips its normal
@@ -1229,6 +1255,9 @@ export class RelayProcessor {
 				if (this.deferredInferenceAcks.delete(claimed.id)) {
 					continue;
 				}
+				if (this.ownedExternalWakeAcks.delete(claimed.id)) {
+					continue;
+				}
 				if (
 					!claimed.claim_token ||
 					(!acknowledgeDurableWork(this.db, claimed.id, claimed.claim_token) &&
@@ -1240,6 +1269,7 @@ export class RelayProcessor {
 				}
 			} catch (error) {
 				this.deferredInferenceAcks.delete(claimed.id);
+				this.ownedExternalWakeAcks.delete(claimed.id);
 				// A typed routing failure means the response (or intake forward) could not
 				// be addressed — the target/requester no longer advertises capability.
 				// Consuming the
@@ -2420,13 +2450,31 @@ export class RelayProcessor {
 				: !erased && classified.form === "external"
 					? checkExternalWake(this.db, classified.value, this.logger)
 					: null;
+			// #1085 piece 14f: a wake that passed every check goes to this host's provider, with
+			// the claim that lets openExternalTurn acknowledge it. No answer is written here.
+			const provider = this.externalTurnProvider;
+			const accepted = provider && !erased && !check && classified.form === "external";
+			const claimToken = accepted
+				? this.db
+						.query<{ claim_token: string | null }, [string]>(
+							"SELECT claim_token FROM durable_work WHERE id = ? AND claim_state = 'processing'",
+						)
+						.get(entry.id)?.claim_token
+				: null;
+			if (accepted && claimToken) {
+				this.startExternalTurn(provider, entry, classified.value, claimToken);
+				return null;
+			}
 			const error = erased
 				? "external wake refused: its text was erased"
 				: check
 					? check.error
-					: classified.form === "external"
-						? "external wake unsupported: no external-turn provider on this host"
-						: `external wake refused: ${classified.error}`;
+					: accepted
+						? // Guards the legacy lane: a row accepted without a processing claim here.
+							"external wake refused: its work is not claimed on this host"
+						: classified.form === "external"
+							? "external wake unsupported: no external-turn provider on this host"
+							: `external wake refused: ${classified.error}`;
 			this.logger.warn("[relay] External wake refused", { entryId: entry.id, error });
 			const body = {
 				error,
@@ -2707,21 +2755,39 @@ export class RelayProcessor {
 			return { status: "applied", run_stopped: false, stopped: [], wake: "running" };
 		if (!this.externalTurnStopper)
 			return { status: "failed", error: `no external-turn provider on ${this.siteId}` };
-		let stopped = false;
+		// M1: settleStartedExternalWake waits for this stop, so a `start` that returns while the
+		// provider's stop is still resolving is not settled interrupted before the aborted end.
+		let release = () => {};
+		const pending = new Promise<void>((r) => {
+			release = r;
+		});
+		this.pendingExternalStops.set(wakeId, pending);
 		try {
-			stopped = (await this.externalTurnStopper.stop({ wakeId, turnId: result.turnId })) === true;
-		} catch (err) {
-			return { status: "failed", error: err instanceof Error ? err.message : String(err) };
+			let stopped = false;
+			try {
+				stopped = (await this.externalTurnStopper.stop({ wakeId, turnId: result.turnId })) === true;
+			} catch (err) {
+				return { status: "failed", error: err instanceof Error ? err.message : String(err) };
+			}
+			if (!stopped)
+				return { status: "failed", error: `turn ${result.turnId} did not confirm a stop` };
+			// The provider confirmed the turn stopped: end it through the one end path. A turn that
+			// ended meanwhile keeps its own end (endExternalTurn returns false and writes nothing).
+			endExternalTurn(this.db, result.turnId, { status: "aborted", prompts: [] }, this.siteId);
+			return confirmed;
+		} finally {
+			if (this.pendingExternalStops.get(wakeId) === pending)
+				this.pendingExternalStops.delete(wakeId);
+			release();
 		}
-		if (!stopped)
-			return { status: "failed", error: `turn ${result.turnId} did not confirm a stop` };
-		// The provider confirmed the turn stopped: end it through the one end path. A turn that
-		// ended meanwhile keeps its own end (endExternalTurn returns false and writes nothing).
-		endExternalTurn(this.db, result.turnId, { status: "aborted", prompts: [] }, this.siteId);
-		return confirmed;
 	}
 
 	private externalTurnStopper: ExternalTurnStopper | null = null;
+
+	/** M1: running-turn stops in flight, by wake ID; a settling `start` waits for its wake's. */
+	private readonly pendingExternalStops = new Map<string, Promise<void>>();
+
+	private externalTurnProvider: ExternalTurnProvider | null = null;
 
 	private externalWakeUnstartedProbe: ExternalWakeUnstartedProbe | null = null;
 
@@ -2733,6 +2799,105 @@ export class RelayProcessor {
 	/** Step 7 (R-ET73): inject the provider's stop for a running external turn. */
 	setExternalTurnStopper(stopper: ExternalTurnStopper | null): void {
 		this.externalTurnStopper = stopper;
+	}
+
+	/**
+	 * #1085 piece 14f: inject this host's external-turn provider. It accepts wakes that pass the
+	 * receiver checks and serves their stops; null restores the unsupported refusal.
+	 */
+	setExternalTurnProvider(provider: ExternalTurnProvider | null): void {
+		this.externalTurnProvider = provider;
+		this.externalTurnStopper = provider;
+	}
+
+	/**
+	 * Piece 14f: hand an accepted wake to the provider without holding the relay lane for the
+	 * turn. The lane skips the row's ack: openExternalTurn consumes it with the turn record,
+	 * or {@link settleStartedExternalWake} does once `start` settles without a turn.
+	 */
+	private startExternalTurn(
+		provider: ExternalTurnProvider,
+		entry: RelayInboxEntry,
+		payload: ExternalNotifyWakeupPayload,
+		claimToken: string,
+	): void {
+		this.ownedExternalWakeAcks.add(entry.id);
+		let started: Promise<void>;
+		try {
+			started = provider.start({ wakeId: entry.id, payload, held: [{ id: entry.id, claimToken }] });
+		} catch (error) {
+			started = Promise.reject(error);
+		}
+		started.then(
+			() => this.settleStartedExternalWake(entry, claimToken, null),
+			(error: unknown) => this.settleStartedExternalWake(entry, claimToken, error),
+		);
+	}
+
+	/**
+	 * Piece 14f: `start` settled. A link still `claimed` never opened a turn: it is refused with
+	 * one answer and the wake's row consumed, in one transaction. A link still `open` whose turn
+	 * record is open or missing is settled interrupted (R-ET82); one whose turn ended is settled
+	 * from that record. A settled link keeps its answer; only an unconsumed row is consumed.
+	 * A stop in flight for the wake is waited for first, so its aborted end is what settles.
+	 */
+	private async settleStartedExternalWake(
+		entry: RelayInboxEntry,
+		claimToken: string,
+		failure: unknown,
+	): Promise<void> {
+		await this.pendingExternalStops.get(entry.id)?.catch(() => {});
+		if (failure !== null)
+			this.logger.warn("[relay] External turn provider failed", {
+				wakeId: entry.id,
+				error: failure instanceof Error ? failure.message : String(failure),
+			});
+		try {
+			const link = readExternalWakeTurn(this.db, entry.id);
+			if (link?.state === "open") {
+				const status = link.turn_id
+					? this.db
+							.query<{ status: string | null }, [string]>("SELECT status FROM turns WHERE id = ?")
+							.get(link.turn_id)?.status
+					: undefined;
+				if (!status || status === "open") interruptExternalWakeTurn(this.db, entry.id, this.siteId);
+				else this.settleEndedExternalWakeLink(entry, link.turn_id);
+				return;
+			}
+			const refused = withTx(
+				this.db,
+				() => {
+					const answered =
+						link?.state === "claimed"
+							? answerExternalWake(this.db, {
+									wakeId: entry.id,
+									state: "refused",
+									outcome: {
+										kind: "error",
+										body: {
+											error: EXTERNAL_TURN_NOT_STARTED_ERROR,
+											retriable: false,
+											code: "external_wake_refused",
+										},
+									},
+									siteId: this.siteId,
+									write: this.externalAnswerWriter(entry),
+								})
+							: null;
+					acknowledgeDurableWork(this.db, entry.id, claimToken);
+					return answered;
+				},
+				{ immediate: true },
+			);
+			if (refused?.reply) emitDurableWorkWritten([refused.reply]);
+		} catch (error) {
+			// Left unsettled: restart recovery reclaims the open turn or the claimed row.
+			if (this.stopped) return;
+			this.logger.error("[relay] Could not settle an external wake after its provider", {
+				wakeId: entry.id,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 
 	/** Directory `log_search` reads; defaults to the daemon's own `<cwd>/logs`. */
