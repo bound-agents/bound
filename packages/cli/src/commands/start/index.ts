@@ -1179,6 +1179,7 @@ async function bootNode(
 					serverResult.platformMcpRegistry,
 					serverResult.webServer?.wsRegistry,
 					resolveStartupHold(wsTransport, topologyRole === "spoke"),
+					"externalTurnDeps" in serverResult ? serverResult.externalTurnDeps : undefined,
 				),
 			)
 		: { schedulerHandle: null };

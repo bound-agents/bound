@@ -10,6 +10,7 @@ import {
 	failureText,
 	findClusterConfigValueByKey,
 	findMessageById,
+	findRunExternalWake,
 	findTaskById,
 	findTaskIdAndStatusById,
 	findTaskWorkspaceBinding,
@@ -46,6 +47,7 @@ import {
 	BOUND_NAMESPACE,
 	deterministicUUID,
 	formatError,
+	isUncancellableTaskType,
 	MODEL_UNRESOLVABLE_PARK_REASON,
 	parseJsonUntyped,
 	RESERVED_MODEL_ROLES,
@@ -76,8 +78,17 @@ import {
 	registerTaskRunAborter,
 	settleDeferredCancel,
 } from "./task-cancel";
+import {
+	createTaskExternalTurn,
+	type TaskExternalTurn,
+	type TaskExternalTurnDeps,
+} from "./task-external-turn";
 import { closeTaskFailureAdvisory, raiseTaskFailureAdvisory } from "./task-failure-advisory";
-import { resolveTaskExecutionOwnership, TASK_OWNERSHIP_PARK_REASON } from "./task-ownership";
+import {
+	resolveReadScope,
+	resolveTaskExecutionOwnership,
+	TASK_OWNERSHIP_PARK_REASON,
+} from "./task-ownership";
 import {
 	cancelExtraSystemTasks,
 	computeFiringKey,
@@ -1162,6 +1173,11 @@ export interface SchedulerConfig {
 	monotonicNow?: () => number;
 	/** Override base poll interval for getEffectivePollInterval (default 5000ms). Useful for tests. */
 	basePollIntervalMs?: number;
+	/**
+	 * #1085 S5e: the host's external-turn wiring. Each task run gets a hook owned by its
+	 * occurrence. Absent: task loops get no hook and run exactly as before.
+	 */
+	externalTurnDeps?: TaskExternalTurnDeps;
 }
 
 /** Client-tool surface of a workspace session, as resolved for one thread (#697). */
@@ -1182,7 +1198,17 @@ export class Scheduler {
 	private eventDepth = 0;
 	private runningTasks = new Map<
 		string,
-		{ leaseId: string; startedAt: Date; abort: AbortController; firing?: string | null }
+		{
+			leaseId: string;
+			startedAt: Date;
+			/** A user's cancel: the run's stop. */
+			abort: AbortController;
+			/** #1085 R-ET187: a lost lease or this scheduler stopping; never a stop. */
+			releaseAbort: AbortController;
+			firing?: string | null;
+			/** #1085: true while the run waits on, or runs, an external turn. */
+			external?: () => boolean;
+		}
 	>();
 	/** Firings whose run here stopped on a lost lease, by task id (#1076). */
 	private leaseLostFirings = new Map<string, string | null>();
@@ -1337,6 +1363,12 @@ export class Scheduler {
 		this.running = false;
 		this.unregisterAborter?.();
 		this.unregisterAborter = null;
+		// #1085 R-ET187: a stop releases every external turn here (it keeps running on its
+		// route host). A native run never reads this signal and ends as before.
+		for (const info of this.runningTasks.values()) {
+			if (!info.releaseAbort.signal.aborted)
+				info.releaseAbort.abort(new Error("scheduler stopped"));
+		}
 
 		if (this.intervalId) {
 			clearTimeout(this.intervalId);
@@ -1419,10 +1451,31 @@ export class Scheduler {
 		);
 		if (!updated) {
 			const info = this.runningTasks.get(taskId);
-			if (info && !info.abort.signal.aborted) {
+			const reason = `Task ${taskId} no longer runs under this lease`;
+			// #1085 R-ET209, R-ET196: a cancel or delete, here or synced from a peer, is a
+			// stop. Only an eviction or another host's lease releases the run.
+			const row = findTaskById(this.ctx.db, taskId);
+			const stopped =
+				!row ||
+				row.status === "cancelled" ||
+				(row.deleted === 1 &&
+					(row.lease_id === null || row.lease_id === leaseId) &&
+					(row.claimed_by === null || row.claimed_by === this.ctx.siteId));
+			if (stopped) {
+				this.abortRun(taskId, reason);
+				return updated;
+			}
+			// A released external turn keeps running on its route host: a re-claim resumes it,
+			// so the firing is not recorded as lost (#1076).
+			if (info && !info.abort.signal.aborted && info.external?.() !== true) {
 				this.leaseLostFirings.set(taskId, info.firing ?? null);
 			}
-			this.abortRun(taskId, `Task ${taskId} no longer runs under this lease`);
+			// #1085 R-ET187: released before the stop below, so an external turn sees a
+			// release, never a stop. A native run stops on the lost lease as before.
+			if (info && !info.releaseAbort.signal.aborted) {
+				info.releaseAbort.abort(new Error(reason));
+			}
+			this.abortRun(taskId, reason);
 		}
 		return updated;
 	}
@@ -2314,7 +2367,7 @@ export class Scheduler {
 		error: string,
 		outcome:
 			| { kind: "soft error"; result: string; completedAt: string; mayHaveRun?: boolean }
-			| { kind: "hard error" }
+			| { kind: "hard error"; mayHaveRun?: boolean }
 			| { kind: "model validation failure"; park: boolean },
 	): number | null {
 		const { db, logger, siteId } = this.ctx;
@@ -2333,7 +2386,9 @@ export class Scheduler {
 				const consecutiveFailures = (current.consecutive_failures ?? 0) + 1;
 				const park = outcome.kind === "model validation failure" && outcome.park;
 				// #1085: an external turn that may have run on its route host is never rerun.
-				const mayHaveRun = outcome.kind === "soft error" && outcome.mayHaveRun === true;
+				const mayHaveRun =
+					(outcome.kind === "soft error" || outcome.kind === "hard error") &&
+					outcome.mayHaveRun === true;
 				const retry =
 					park || mayHaveRun
 						? null
@@ -2445,10 +2500,12 @@ export class Scheduler {
 		}
 
 		const abort = new AbortController();
+		const releaseAbort = new AbortController();
 		this.runningTasks.set(task.id, {
 			leaseId,
 			startedAt: new Date(),
 			abort,
+			releaseAbort,
 			firing: task.next_run_at,
 		});
 
@@ -2475,6 +2532,10 @@ export class Scheduler {
 				);
 			}
 			let schedulerOutcome = "hard_failed";
+			// #1085 S5e: the run's external turn; every finish below goes through it.
+			let taskTurn: TaskExternalTurn | undefined;
+			const finishRun = <T>(end: Parameters<TaskExternalTurn["finish"]>[0], write: () => T) =>
+				taskTurn ? taskTurn.finish(end, write) : write();
 			let activeThreadId: string | undefined;
 			let releaseWakes: (() => void) | undefined;
 			let statusRun: ThreadRun | undefined;
@@ -2819,7 +2880,18 @@ export class Scheduler {
 							(id) => findMessageById(this.ctx.db, id) !== null,
 						)
 					: undefined;
-				if (existingFiringId !== undefined) {
+				// #1085 S5e: a re-claim of this firing whose external wake no run has taken yet
+				// waits on that wake (the loop's resume) instead of releasing the claim. Its
+				// wakeup row is already in the thread and is not written again.
+				const resumesWake =
+					existingFiringId !== undefined &&
+					firingKey !== null &&
+					task.type !== "event" &&
+					this.config.externalTurnDeps !== undefined &&
+					!isUncancellableTaskType(task.type) &&
+					findRunExternalWake(this.ctx.db, "task", firingKey) !== null;
+				if (resumesWake) this.leaseLostFirings.delete(task.id);
+				if (existingFiringId !== undefined && !resumesWake) {
 					const interrupted =
 						this.leaseLostFirings.has(task.id) &&
 						this.leaseLostFirings.get(task.id) === task.next_run_at;
@@ -2903,8 +2975,12 @@ export class Scheduler {
 					const db = this.ctx.db;
 					const siteId = this.ctx.siteId;
 					const foldThreadId = threadId;
+					let intakeFolded = false;
 					eventWakeup = {
+						// Once per run: the native frame or an external wake's assembly, whichever first.
 						fold: (budgetTokens: number) => {
+							if (intakeFolded) return { folded: 0 };
+							intakeFolded = true;
 							const folded = foldEventWakeup(db, task, siteId, {
 								messageId: wakeupMessageId,
 								threadId: foldThreadId,
@@ -2968,7 +3044,7 @@ export class Scheduler {
 					}
 				}
 
-				if (task.type !== "event") {
+				if (task.type !== "event" && !resumesWake) {
 					let taskContent: string;
 					if (heartbeatContent !== undefined) {
 						taskContent = heartbeatContent;
@@ -3103,9 +3179,45 @@ export class Scheduler {
 						if (abort.signal.aborted) return;
 						this.refreshRun(task.id, leaseId, new Date().toISOString());
 					},
-					// #1032: a cancel, here or synced from a peer, stops the run.
+					// #1032: a cancel, here or synced from a peer, stops the run. #1085: a release
+					// (lost lease, scheduler stop) reaches only the external turn's hook.
 					abortSignal: abort.signal,
 				};
+				// R-ET208: an uncancellable task type (heartbeat, consolidation) never takes an
+				// external route.
+				if (this.config.externalTurnDeps && !isUncancellableTaskType(task.type)) {
+					const wakeup = eventWakeup;
+					const scopeThreadId = threadId;
+					taskTurn = createTaskExternalTurn({
+						deps: this.config.externalTurnDeps,
+						db: this.ctx.db,
+						siteId: this.ctx.siteId,
+						logger: this.ctx.logger,
+						task,
+						ownerUserId: ownership.ownerUserId,
+						triggerMessageId: wakeupMessageId,
+						stopSignal: abort.signal,
+						releaseSignal: releaseAbort.signal,
+						// The native run's caller-fs scope (createCallerFs): thread, task, operator.
+						fileReadScope: () =>
+							resolveReadScope(this.ctx.db, {
+								threadId: scopeThreadId,
+								taskId: task.id,
+								operatorUserId: this.operatorUserId,
+							}),
+						// An external event turn carries its intake: folded (and its claims
+						// acknowledged) before the wake is assembled, so nothing replays it.
+						...(wakeup && {
+							beforeAssemble: () => {
+								wakeup.fold(Number.MAX_SAFE_INTEGER);
+							},
+						}),
+					});
+					loopConfig.externalTurn = taskTurn.hook;
+					const turn = taskTurn;
+					const info = this.runningTasks.get(task.id);
+					if (info) info.external = () => turn.external();
+				}
 
 				// Inject platform tools if resolver is available
 				if (this.config.platformToolResolver) {
@@ -3221,6 +3333,15 @@ export class Scheduler {
 					throw err;
 				}
 
+				// #1085 R-ET194: a released external turn writes nothing (no status, result,
+				// run_count or failure count); the occurrence that resumes it, or eviction, ends
+				// it. A native run ends exactly as before.
+				if (result.externalTurn?.kind === "released") {
+					schedulerOutcome = "released";
+					rootSpan.addEvent("bound.scheduler.outcome", { "scheduler.outcome": "released" });
+					return;
+				}
+
 				// Verify lease_id still matches
 				const currentTask = this.ctx.db
 					.query("SELECT lease_id FROM tasks WHERE id = ?")
@@ -3245,12 +3366,15 @@ export class Scheduler {
 							toolCallsMade: result.toolCallsMade,
 						});
 
-						const newConsecutiveFailures = this.persistTaskFailure(task, leaseId, error, {
-							kind: "soft error",
-							result: resultStr,
-							completedAt,
-							mayHaveRun: result.mayHaveRun === true,
-						});
+						const newConsecutiveFailures =
+							finishRun(result, () =>
+								this.persistTaskFailure(task, leaseId, error, {
+									kind: "soft error",
+									result: resultStr,
+									completedAt,
+									mayHaveRun: result.mayHaveRun === true,
+								}),
+							) ?? null;
 						if (newConsecutiveFailures === null) {
 							schedulerOutcome = "lease_lost";
 							rootSpan.addEvent("bound.scheduler.outcome", {
@@ -3310,7 +3434,11 @@ export class Scheduler {
 								},
 								{ immediate: true },
 							);
-						const wrote = await this.retryCompletionWrite(task.id, leaseId, writeCompletion);
+						const wrote = await this.retryCompletionWrite(
+							task.id,
+							leaseId,
+							() => finishRun(result, writeCompletion) ?? false,
+						);
 
 						if (!wrote) {
 							schedulerOutcome = "lease_lost";
@@ -3375,11 +3503,25 @@ export class Scheduler {
 					error: errorMsg,
 				});
 
+				// An external wake may have gone out: never rerun this occurrence.
+				const mayHaveRun =
+					taskTurn?.external() === true ||
+					(error as { mayHaveRun?: unknown } | null)?.mayHaveRun === true;
+				if (mayHaveRun && releaseAbort.signal.aborted) {
+					// #1085 R-ET194: an external turn released, so nothing is written.
+					schedulerOutcome = "released";
+					return;
+				}
 				let newConsecutiveFailures: number | null;
 				try {
-					newConsecutiveFailures = this.persistTaskFailure(task, leaseId, errorMsg, {
-						kind: "hard error",
-					});
+					// A wake may be live: mark nothing, retire nothing (as a hook that threw).
+					newConsecutiveFailures =
+						finishRun({ mayHaveRun }, () =>
+							this.persistTaskFailure(task, leaseId, errorMsg, {
+								kind: "hard error",
+								mayHaveRun,
+							}),
+						) ?? null;
 				} catch (persistError) {
 					// The row keeps this run's lease; eviction ends it once heartbeats stop.
 					this.ctx.logger.error("[scheduler] Task failure not recorded", {

@@ -19,6 +19,7 @@ import {
 } from "@bound/platforms";
 import { BOUND_NAMESPACE, deterministicUUID, formatError } from "@bound/shared";
 import type { AgentLoopFactory } from "./agent-factory.js";
+import type { ExternalTurnDeps } from "./external-turn-deps.js";
 import {
 	type ConnectorToolSource,
 	connectorTaskCancel,
@@ -89,6 +90,8 @@ export function initScheduler(
 	/** WS connection registry; workspace-bound task firings resolve session client tools through it (#697). */
 	wsRegistry?: ClientToolResolver | null,
 	startupHold?: StartupHold,
+	/** #1085 S5e: the host's external-turn wiring, handed to each task run. */
+	externalTurnDeps?: ExternalTurnDeps,
 ): SchedulerResult {
 	try {
 		seedHeartbeat(appContext.db, appContext.siteId);
@@ -185,6 +188,7 @@ export function initScheduler(
 			platformInstructionsResolver: resolvers.platformInstructionsResolver,
 			clientToolResolver: resolvers.clientToolResolver,
 			startupHold,
+			...(externalTurnDeps && { externalTurnDeps }),
 		});
 		schedulerHandle = scheduler.start(30_000);
 		appContext.logger.info("[scheduler] Scheduler started (30s poll interval)");
