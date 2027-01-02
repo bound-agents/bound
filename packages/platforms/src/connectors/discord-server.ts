@@ -38,6 +38,13 @@ type EventAttachment =
 			filename?: string;
 			source: { type: "base64"; media_type: string; data: string };
 	  }
+	| {
+			type: "file";
+			filename: string;
+			size: number;
+			media_type?: string;
+			source: { type: "base64"; data: string };
+	  }
 	| { type: "file_ref"; file_id: string; filename: string; size: number };
 
 /** Non-image attachments at or above this size are surfaced as metadata only. */
@@ -56,12 +63,14 @@ function base64EncodedLength(rawBytes: number): number {
  * Larger images are never persisted — Stage 5b would drop them at inference
  * time anyway, and a multi-MB `files` row risks oversized sync frames — so
  * they surface as metadata-only `file_ref` blocks, like large non-image
- * files. Small non-image files are dropped.
+ * files. A non-image file under `ATTACHMENT_FILE_REF_THRESHOLD` becomes an
+ * inline-base64 `file` block, which the registry likewise persists to `files`
+ * and rewrites to a block naming the file's id and workspace path (#1121).
  */
 function toEventAttachment(
-	attachment: { id: string; name: string; size: number },
+	attachment: { id: string; name: string; size: number; contentType?: string | null },
 	bytes: Uint8Array,
-): EventAttachment | null {
+): EventAttachment {
 	const mediaType = sniffImageMediaType(bytes);
 	if (mediaType && base64EncodedLength(bytes.byteLength) <= PROVIDER_IMAGE_BASE64_MAX_BYTES) {
 		return {
@@ -82,15 +91,24 @@ function toEventAttachment(
 			size: bytes.byteLength,
 		};
 	}
-	if (attachment.size >= ATTACHMENT_FILE_REF_THRESHOLD) {
+	if (
+		attachment.size >= ATTACHMENT_FILE_REF_THRESHOLD ||
+		bytes.byteLength >= ATTACHMENT_FILE_REF_THRESHOLD
+	) {
 		return {
 			type: "file_ref",
 			file_id: attachment.id,
 			filename: attachment.name,
-			size: attachment.size,
+			size: Math.max(attachment.size, bytes.byteLength),
 		};
 	}
-	return null;
+	return {
+		type: "file",
+		filename: attachment.name,
+		size: bytes.byteLength,
+		...(attachment.contentType ? { media_type: attachment.contentType } : {}),
+		source: { type: "base64", data: Buffer.from(bytes).toString("base64") },
+	};
 }
 
 /** Discord application command type for slash (CHAT_INPUT) commands. */
@@ -233,7 +251,7 @@ const EVENT_DESCRIPTORS: EventDescriptor[] = [
 				attachments: {
 					type: "array",
 					description:
-						"Images as image blocks (persisted to Bound files and delivered as file_ref); large non-image files as file_ref metadata",
+						"Images as image blocks (persisted to Bound files and delivered as file_ref); non-image files under 1 MiB as file blocks persisted to Bound files (file_id, path, filename, media_type, size); larger files as file_ref metadata",
 					items: { type: "object" },
 				},
 				message_id: { type: "string" },
@@ -336,7 +354,7 @@ export interface DiscordMcpServer extends McpServer {
  * - Lists event types via `events/list`, offering push (`events/stream`) and poll (`events/poll`)
  * - Exposes discord_send_message and discord_respond_interaction tools
  * - Filters by allowlist
- * - Handles attachments (images persisted as Bound files by the registry; large non-images as file_ref metadata)
+ * - Handles attachments (images and small non-image files persisted as Bound files by the registry; large files as file_ref metadata)
  */
 export function createDiscordServer(
 	config: PlatformConnectorConfig,
@@ -1018,8 +1036,7 @@ function setupDiscordListeners(
 						}
 
 						const bytes = await response.bytes();
-						const attachmentBlock = toEventAttachment(attachment, bytes);
-						if (attachmentBlock) attachments.push(attachmentBlock);
+						attachments.push(toEventAttachment(attachment, bytes));
 					} catch (err) {
 						logger.warn("[discord-server] Error processing attachment", {
 							attachmentId: attachment.id,
@@ -1174,8 +1191,7 @@ function setupDiscordListeners(
 								if (!response.ok) continue;
 
 								const bytes = await response.bytes();
-								const attachmentBlock = toEventAttachment(attachment, bytes);
-								if (attachmentBlock) targetAttachments.push(attachmentBlock);
+								targetAttachments.push(toEventAttachment(attachment, bytes));
 							} catch (err) {
 								logger.warn("[discord-server] Error processing interaction attachment", {
 									error: String(err),

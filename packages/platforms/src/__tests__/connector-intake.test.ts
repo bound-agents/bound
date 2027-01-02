@@ -255,6 +255,84 @@ describe("connector intake producer flip (deliverBatch, leader-local)", () => {
 			const count = db.query("SELECT COUNT(*) AS n FROM files").get() as { n: number };
 			expect(count.n).toBe(1);
 		});
+
+		it("#1121: persists inline-base64 file attachments to files with id, path and metadata", () => {
+			const sub = seedSubscription();
+			const deliver = registry as unknown as {
+				deliverBatch: (s: ActiveSubscription, events: McpEvent[]) => void;
+			};
+			const csv = Buffer.from("a,b\n1,2\n").toString("base64");
+			const img = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]).toString(
+				"base64",
+			);
+			const event: McpEvent = {
+				...makeEvent("evt-file", 1),
+				data: {
+					content: "data",
+					attachments: [
+						{
+							type: "image",
+							filename: "pic.png",
+							source: { type: "base64", media_type: "image/png", data: img },
+						},
+						{
+							type: "file",
+							filename: "data.csv",
+							size: 8,
+							media_type: "text/csv",
+							source: { type: "base64", data: csv },
+						},
+						{ type: "file_ref", file_id: "att-big", filename: "big.zip", size: 5_000_000 },
+					],
+				},
+			};
+
+			deliver.deliverBatch(sub, [event]);
+
+			const rows = durableRows();
+			expect(rows.length).toBe(1);
+			expect(rows[0].payload).not.toContain(csv);
+			const [data] = JSON.parse(rows[0].payload) as Array<{
+				attachments: Array<Record<string, unknown>>;
+			}>;
+			const [image, file, ref] = data.attachments;
+			expect((image.source as { type: string }).type).toBe("file_ref");
+			expect(ref).toEqual({
+				type: "file_ref",
+				file_id: "att-big",
+				filename: "big.zip",
+				size: 5_000_000,
+			});
+			const fileId = file.file_id as string;
+			expect(file).toEqual({
+				type: "file",
+				filename: "data.csv",
+				size: 8,
+				media_type: "text/csv",
+				file_id: fileId,
+				path: `/connector-attachment/${fileId}/data.csv`,
+			});
+			const row = db
+				.query("SELECT path, content, is_binary, created_by FROM files WHERE id = ?")
+				.get(fileId) as {
+				path: string;
+				content: string;
+				is_binary: number;
+				created_by: string | null;
+			} | null;
+			expect(row).toEqual({
+				path: `connector-attachment/${fileId}/data.csv`,
+				content: csv,
+				is_binary: 1,
+				created_by: "test-user",
+			});
+
+			// Replay maps onto the same ids: still exactly two files rows.
+			sub.deduplicationSet.clear();
+			deliver.deliverBatch(sub, [event]);
+			const count = db.query("SELECT COUNT(*) AS n FROM files").get() as { n: number };
+			expect(count.n).toBe(2);
+		});
 	});
 });
 

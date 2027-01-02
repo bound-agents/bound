@@ -35,7 +35,10 @@ interface MockDiscordMessage {
 	channelId: string;
 	guildId?: string | null;
 	channel: MockDiscordChannel;
-	attachments: Map<string, { id: string; name: string; size: number; url: string }>;
+	attachments: Map<
+		string,
+		{ id: string; name: string; size: number; url: string; contentType?: string | null }
+	>;
 }
 
 interface MockDiscordInteraction {
@@ -777,6 +780,85 @@ describe("Discord MCP Server", () => {
 			expect(attachment.size).toBe(rawSize);
 			expect(attachment.source).toBeUndefined();
 			expect(JSON.stringify(eventData).length).toBeLessThan(10_000);
+		} finally {
+			global.fetch = originalFetch;
+		}
+	});
+
+	it("#1121: small non-image attachments surface as inline file blocks, never dropped", async () => {
+		const config: PlatformConnectorConfig = { allowed_users: [] };
+		const { server: discordServer, client: mcpClient } = await setupMCPConnection(config);
+		server = discordServer;
+		client = mcpClient;
+
+		const originalFetch = global.fetch;
+		const bodies: Record<string, Uint8Array> = {
+			"https://example.com/report.pdf": new TextEncoder().encode("%PDF-1.7\n%fake pdf body\n"),
+			"https://example.com/data.csv": new TextEncoder().encode("a,b\n1,2\n"),
+			"https://example.com/run.log": new TextEncoder().encode("line one\nline two\n"),
+		};
+		try {
+			global.fetch = (async (url: string) =>
+				({ ok: true, bytes: async () => bodies[url] }) as unknown as Response) as typeof fetch;
+
+			await openStream(mcpClient, { name: "message.received", arguments: { channel_id: "ch-1" } });
+
+			const att = (id: string, name: string, contentType: string | null) => {
+				const url = `https://example.com/${name}`;
+				return [id, { id, name, size: bodies[url].byteLength, url, contentType }] as const;
+			};
+			await mockDiscordClient._triggerMessageCreate({
+				id: "msg-with-small-files",
+				author: { id: "user-1", username: "testuser", displayName: null, bot: false },
+				content: "see attached",
+				channelId: "ch-1",
+				channel: {
+					type: ChannelType.DM,
+					isDMBased: () => true,
+					sendTyping: async () => {},
+					send: async () => ({}),
+				},
+				attachments: new Map([
+					att("att-pdf", "report.pdf", "application/pdf"),
+					att("att-csv", "data.csv", "text/csv; charset=utf-8"),
+					att("att-log", "run.log", null),
+				]),
+			});
+			await new Promise((resolve) => setTimeout(resolve, 100));
+
+			const pollResult = await mcpClient.request(
+				{
+					method: "events/poll",
+					params: { cursor: "0", name: "message.received", arguments: { channel_id: "ch-1" } },
+				},
+				z.object({ events: z.array(z.unknown()), cursor: z.string(), nextPollMs: z.number() }),
+			);
+			expect(pollResult.events).toHaveLength(1);
+			const eventData = (pollResult.events[0] as { data: Record<string, unknown> }).data;
+			expect(eventData.content).toBe("see attached");
+			const b64 = (url: string) => Buffer.from(bodies[url]).toString("base64");
+			expect(eventData.attachments).toEqual([
+				{
+					type: "file",
+					filename: "report.pdf",
+					size: bodies["https://example.com/report.pdf"].byteLength,
+					media_type: "application/pdf",
+					source: { type: "base64", data: b64("https://example.com/report.pdf") },
+				},
+				{
+					type: "file",
+					filename: "data.csv",
+					size: bodies["https://example.com/data.csv"].byteLength,
+					media_type: "text/csv; charset=utf-8",
+					source: { type: "base64", data: b64("https://example.com/data.csv") },
+				},
+				{
+					type: "file",
+					filename: "run.log",
+					size: bodies["https://example.com/run.log"].byteLength,
+					source: { type: "base64", data: b64("https://example.com/run.log") },
+				},
+			]);
 		} finally {
 			global.fetch = originalFetch;
 		}

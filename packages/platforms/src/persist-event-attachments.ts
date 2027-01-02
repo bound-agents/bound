@@ -28,6 +28,27 @@ function isInlineImageBlock(value: unknown): value is InlineImageBlock {
 	if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
 	const v = value as Record<string, unknown>;
 	if (v.type !== "image") return false;
+	return hasInlineBase64Source(v);
+}
+
+/**
+ * #1121: a small non-image connector attachment (PDF, CSV, log, JSON, ...)
+ * carried inline as `{ type: "file", filename, size, media_type?, source: { type: "base64", data } }`.
+ */
+interface InlineFileBlock {
+	type: "file";
+	source: { type: "base64"; data: string };
+	[key: string]: unknown;
+}
+
+function isInlineFileBlock(value: unknown): value is InlineFileBlock {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+	const v = value as Record<string, unknown>;
+	if (v.type !== "file") return false;
+	return hasInlineBase64Source(v);
+}
+
+function hasInlineBase64Source(v: Record<string, unknown>): boolean {
 	const source = v.source as Record<string, unknown> | undefined;
 	return (
 		source !== undefined &&
@@ -57,8 +78,10 @@ export function deterministicId(scope: string, position: number): string {
 /**
  * Return a copy of `data` with every inline-base64 image block (at any depth —
  * `attachments`, `target_message.attachments`, …) replaced by a `file_ref`
- * image block whose bytes were written to `files`. Returns the original
- * reference when nothing needed rewriting.
+ * image block whose bytes were written to `files`, and every inline-base64
+ * `file` block (#1121) replaced by `{ type: "file", file_id, path, filename,
+ * media_type?, size }`, where `path` is where the workspace loads the row.
+ * Returns the original reference when nothing needed rewriting.
  *
  * `scope` must be stable per event (the intake idempotency key) so replays map
  * onto the same file ids. `createdBy` is the delivery thread's owner (#865).
@@ -72,6 +95,34 @@ export function persistEventImageAttachments<T>(
 ): T {
 	let position = 0;
 	let changed = false;
+
+	/** Write the bytes to `files` once per derived id; returns the id and stored path. */
+	const persist = (base64: string, filename: string): { fileId: string; path: string } => {
+		const fileId = deterministicId(scope, position++);
+		const path = `connector-attachment/${fileId}/${filename.slice(0, 200)}`;
+		if (!findFileById(db, fileId)) {
+			const now = new Date().toISOString();
+			insertRow(
+				db,
+				"files",
+				{
+					id: fileId,
+					path,
+					content: base64,
+					is_binary: 1,
+					size_bytes: base64.length,
+					created_at: now,
+					modified_at: now,
+					deleted: 0,
+					created_by: createdBy,
+					host_origin: siteId,
+				},
+				siteId,
+			);
+		}
+		changed = true;
+		return { fileId, path };
+	};
 
 	const walk = (value: unknown): unknown => {
 		if (Array.isArray(value)) {
@@ -87,29 +138,8 @@ export function persistEventImageAttachments<T>(
 
 		if (isInlineImageBlock(value)) {
 			const { source, ...rest } = value;
-			const fileId = deterministicId(scope, position++);
-			if (!findFileById(db, fileId)) {
-				const now = new Date().toISOString();
-				const filename = typeof rest.filename === "string" ? rest.filename : "image";
-				insertRow(
-					db,
-					"files",
-					{
-						id: fileId,
-						path: `connector-attachment/${fileId}/${filename.slice(0, 200)}`,
-						content: source.data,
-						is_binary: 1,
-						size_bytes: source.data.length,
-						created_at: now,
-						modified_at: now,
-						deleted: 0,
-						created_by: createdBy,
-						host_origin: siteId,
-					},
-					siteId,
-				);
-			}
-			changed = true;
+			const filename = typeof rest.filename === "string" ? rest.filename : "image";
+			const { fileId } = persist(source.data, filename);
 			return {
 				...rest,
 				type: "image",
@@ -118,6 +148,18 @@ export function persistEventImageAttachments<T>(
 					file_id: fileId,
 					media_type: source.media_type as ImageMediaType | undefined,
 				},
+			};
+		}
+
+		if (isInlineFileBlock(value)) {
+			const { source, ...rest } = value;
+			const filename = typeof rest.filename === "string" ? rest.filename : "attachment";
+			const { fileId, path } = persist(source.data, filename);
+			return {
+				...rest,
+				type: "file",
+				file_id: fileId,
+				path: `/${path}`,
 			};
 		}
 
