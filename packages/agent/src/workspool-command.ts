@@ -151,35 +151,45 @@ export function runWorkspoolOperator(
 		const rows = listDeadLetterDurableWork(ctx.db, args.kind);
 		ids.push(...rows.map((row) => row.id));
 	}
-	const outcomes = ids.map((id) => {
-		const row = getDurableWork(ctx.db, id);
-		if (!row || row.claim_state === "consumed")
-			return { id, outcome: "not found or already consumed" };
-		if (
-			(row.claim_state === "dead_letter" || row.claim_state === "transferring") &&
-			isIntakeTooOld(ctx.db, row)
-		)
-			return { id, outcome: "rejected: message is more than 15 minutes old and gets no turn" };
-		// A wedged spool transfer (ack never returned) is reclaimed to pending so
-		// the sender re-sends it; charging an attempt lets a poisoned row cap and,
-		// at the cap, dead-letter instead of looping. No registered-TTL gate: a
-		// transferring row already carries the RPC TTL its producer set, and an
-		// operator naming it has judged it stuck.
-		if (row.claim_state === "transferring")
-			return {
-				id,
-				outcome: redriveTransferringDurableWork(ctx.db, id, DURABLE_WORK_MAX_ATTEMPTS)
-					? "redriven"
-					: "not transferring",
-			};
-		if (ttlForKind(row.kind) === undefined)
-			return { id, outcome: "rejected: unknown kind has no registered TTL" };
-		return {
-			id,
-			outcome: redriveDeadLetterDurableWork(ctx.db, id, expiration(row.kind))
-				? "redriven"
-				: "not dead-lettered",
-		};
-	});
-	return result(JSON.stringify(outcomes, null, 2));
+	const outcomes = ids.map((id) => ({ id, outcome: redriveOne(ctx.db, id) }));
+	const json = JSON.stringify(outcomes, null, 2);
+	const failed = outcomes.filter(({ outcome }) => outcome !== REDRIVEN).length;
+	if (failed === 0) return result(json);
+	return {
+		stdout: `${json}\n`,
+		stderr: `${failed} of ${outcomes.length} rows were not redriven\n`,
+		exitCode: 1,
+	};
+}
+
+const REDRIVEN = "redriven";
+
+/**
+ * One row's redrive outcome: {@link REDRIVEN} when the row is back in `pending`,
+ * `dead-lettered: …` when a transfer hit its attempt cap instead, and
+ * `rejected: …` when the row was left untouched.
+ */
+function redriveOne(db: Parameters<typeof getDurableWork>[0], id: string): string {
+	const row = getDurableWork(db, id);
+	if (!row || row.claim_state === "consumed") return "rejected: not found or already consumed";
+	if (
+		(row.claim_state === "dead_letter" || row.claim_state === "transferring") &&
+		isIntakeTooOld(db, row)
+	)
+		return "rejected: message is more than 15 minutes old and gets no turn";
+	// A wedged spool transfer (ack never returned) is reclaimed to pending so
+	// the sender re-sends it; charging an attempt lets a poisoned row cap and,
+	// at the cap, dead-letter instead of looping. No registered-TTL gate: a
+	// transferring row already carries the RPC TTL its producer set, and an
+	// operator naming it has judged it stuck.
+	if (row.claim_state === "transferring") {
+		const outcome = redriveTransferringDurableWork(db, id, DURABLE_WORK_MAX_ATTEMPTS);
+		if (outcome === "requeued") return REDRIVEN;
+		if (outcome === "dead_lettered") return "dead-lettered: transfer attempts exhausted";
+		return "rejected: no longer transferring";
+	}
+	if (ttlForKind(row.kind) === undefined) return "rejected: unknown kind has no registered TTL";
+	return redriveDeadLetterDurableWork(db, id, expiration(row.kind))
+		? REDRIVEN
+		: "rejected: not dead-lettered";
 }

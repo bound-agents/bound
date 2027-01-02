@@ -35,6 +35,12 @@ it("lists previews, redrives, and purges via the local operator CLI", async () =
 		]);
 		expect(await run("redrive", "--id", "dead")).toBe(0);
 		expect(getDurableWork(db, "dead")?.claim_state).toBe("pending");
+		output.length = 0;
+		expect(await run("redrive", "--id", "dead")).toBe(1);
+		expect(output).toEqual([
+			JSON.stringify([{ id: "dead", outcome: "rejected: not dead-lettered" }], null, 2),
+			"1 of 1 rows were not redriven",
+		]);
 		expect(await run("purge", "--all-unclaimed")).toBe(0);
 		expect(getDurableWork(db, "dead")).not.toBeNull();
 		expect(await run("purge", "--all-unclaimed", "--force", "--kind", "client_tool")).toBe(0);

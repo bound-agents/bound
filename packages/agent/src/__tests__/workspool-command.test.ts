@@ -77,8 +77,11 @@ describe("workspool command", () => {
 		if (!claim?.claim_token) throw new Error("expected claim");
 		expect(acknowledgeDurableWork(db, claim.id, claim.claim_token)).toBe(true);
 		const result = runWorkspoolOperator({ action: "redrive", id: "consumed" }, context(db));
-		expect(result.exitCode).toBe(0);
-		expect(result.stdout).toContain("not found or already consumed");
+		expect(result.exitCode).toBe(1);
+		expect(JSON.parse(result.stdout)).toEqual([
+			{ id: "consumed", outcome: "rejected: not found or already consumed" },
+		]);
+		expect(result.stderr).toBe("1 of 1 rows were not redriven\n");
 		expect(claimLocalDurableWork(db, "local")).toBeNull();
 	});
 	it("redrives durable intake into the scheduler's pending fold order", () => {
@@ -211,6 +214,60 @@ describe("workspool command", () => {
 		expect(row.claim_state).toBe("pending");
 		expect(row.claim_token).toBeNull();
 		expect(row.attempt_count).toBe(1);
+	});
+
+	it("reports a transfer at its attempt cap as dead-lettered, not redriven, and fails (#1124)", () => {
+		const db = new Database(":memory:");
+		applySchema(db);
+		insertDurableWork(db, {
+			id: "spent",
+			target_site_id: "peer",
+			kind: "platform_request",
+			payload: "{}",
+			idempotency_key: "spent",
+			expires_at: "2027-01-01T00:00:00.000Z",
+		});
+		db.run(
+			"UPDATE durable_work SET claim_state = 'transferring', claim_token = 'tok', claimed_at = '2020-01-01T00:00:00.000Z', attempt_count = 99 WHERE id = 'spent'",
+		);
+
+		const result = runWorkspoolOperator({ action: "redrive", id: "spent" }, context(db));
+		expect(result.exitCode).toBe(1);
+		expect(JSON.parse(result.stdout)).toEqual([
+			{ id: "spent", outcome: "dead-lettered: transfer attempts exhausted" },
+		]);
+		expect(result.stderr).toBe("1 of 1 rows were not redriven\n");
+		expect(db.query("SELECT claim_state FROM durable_work WHERE id = 'spent'").get()).toEqual({
+			claim_state: "dead_letter",
+		});
+	});
+
+	it("fails a batch redrive when any row is rejected but still redrives the rest (#1124)", () => {
+		const db = new Database(":memory:");
+		applySchema(db);
+		insert(db, "ok");
+		insertDurableWork(db, {
+			id: "unknown",
+			target_site_id: "local",
+			kind: "future_kind",
+			payload: "{}",
+			idempotency_key: "unknown",
+		});
+		db.run("UPDATE durable_work SET claim_state = 'dead_letter' WHERE id = 'unknown'");
+
+		const single = runWorkspoolOperator({ action: "redrive", id: "unknown" }, context(db));
+		expect(single.exitCode).toBe(1);
+		expect(JSON.parse(single.stdout)[0].outcome).toBe(
+			"rejected: unknown kind has no registered TTL",
+		);
+
+		const batch = runWorkspoolOperator(
+			{ action: "redrive", kind: "client_tool", "all-dead-lettered": "true" },
+			context(db),
+		);
+		expect(batch.exitCode).toBe(0);
+		expect(batch.stderr).toBe("");
+		expect(JSON.parse(batch.stdout)).toEqual([{ id: "ok", outcome: "redriven" }]);
 	});
 
 	it("purges dead-letter rows of a kind", () => {

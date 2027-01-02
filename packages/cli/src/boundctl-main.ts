@@ -1741,8 +1741,11 @@ async function runLocalWorkspool(ctx: CliContext, dataDir: string, args: Record<
 		db.run("PRAGMA busy_timeout = 5000");
 		const result = runWorkspoolOperator(args, { db });
 		code = result.exitCode;
-		if (code === 0) ctx.io.log(result.stdout.trimEnd());
-		else ctx.io.error(result.stdout.trimEnd());
+		// A partial redrive still prints its per-row JSON on stdout for scripts;
+		// the summary goes to stderr alongside the non-zero exit.
+		if (code === 0 || result.stderr) ctx.io.log(result.stdout.trimEnd());
+		if (result.stderr) ctx.io.error(result.stderr.trimEnd());
+		else if (code !== 0) ctx.io.error(result.stdout.trimEnd());
 	});
 	exitWith(ctx, failed || code);
 }

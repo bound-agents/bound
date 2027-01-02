@@ -575,6 +575,8 @@ boundctl workspool purge [--kind KIND] --all-unclaimed [--older-than MS] [--forc
 
 - `list` shows dead letters and stale rows with payload excerpts. Treat the output as sensitive.
 - `redrive` puts an eligible row back in the queue after you fix the cause of failure. It does not wake an idle thread. Inspect the row before replaying work that could repeat an external action. It rejects a chat-platform message (`intake`) that is more than 15 minutes old, because such a message no longer gets a reply.
+
+  `redrive` prints one outcome per row: `redriven` when the row is back in the queue, `dead-lettered: ...` when a stuck transfer has used all its attempts and became a dead letter instead, or `rejected: ...` with the reason the row was left unchanged. It exits `1` if any selected row was not redriven.
 - `purge` permanently deletes matching rows. `--all-unclaimed` also includes eligible old local pending work. `--force` removes the pending age floor and includes work queued for offline peers.
 
 The sandbox command `workspool status` reports counts and ages only. It cannot show payloads, retry work, or delete rows.

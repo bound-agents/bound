@@ -1111,15 +1111,16 @@ export function deadLetterPendingDurableWork(
  * `last_error`) rather than re-pending, so a redrive cannot loop a poisoned row
  * past its budget; otherwise the row returns to `pending` with the attempt
  * charged. Requires the row to still be `transferring`; a row that raced to
- * `consumed`/`dead_letter` is a no-op. Returns true iff the named row was
- * transferring and was acted on (re-pended or dead-lettered).
+ * `consumed`/`dead_letter` is a no-op. Returns `"requeued"` when the row went
+ * back to `pending`, `"dead_lettered"` when it hit the attempt cap, and
+ * `"not_transferring"` when the row was untouched.
  */
 export function redriveTransferringDurableWork(
 	db: Database,
 	id: string,
 	maxAttempts: number,
 	now = new Date().toISOString(),
-): boolean {
+): "requeued" | "dead_lettered" | "not_transferring" {
 	return instrument("redrive-transferring", "unknown", () => {
 		if (
 			deadLetterDurableWorkRows(
@@ -1132,15 +1133,15 @@ export function redriveTransferringDurableWork(
 				maxAttempts,
 			) === 1
 		)
-			return true;
-		return (
+			return "dead_lettered";
+		const requeued =
 			db.run(
 				`UPDATE durable_work SET claim_state = 'pending', claim_token = NULL, claimed_at = NULL,
 		 attempt_count = attempt_count + 1
 		 WHERE id = ? AND claim_state = 'transferring' AND attempt_count < ?`,
 				[id, maxAttempts],
-			).changes === 1
-		);
+			).changes === 1;
+		return requeued ? "requeued" : "not_transferring";
 	});
 }
 

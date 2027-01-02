@@ -223,7 +223,7 @@ describe("hasConsumedDurableWork", () => {
 describe("redriveTransferringDurableWork", () => {
 	it("queues a stuck transfer again and charges the attempt", () => {
 		seed("stuck", { target: PEER, state: "transferring", attempts: 1 });
-		expect(redriveTransferringDurableWork(db, "stuck", 3, T2)).toBe(true);
+		expect(redriveTransferringDurableWork(db, "stuck", 3, T2)).toBe("requeued");
 		expect(getDurableWork(db, "stuck")).toMatchObject({
 			claim_state: "pending",
 			claim_token: null,
@@ -234,7 +234,7 @@ describe("redriveTransferringDurableWork", () => {
 
 	it("dead-letters a transfer that has used its attempts", () => {
 		seed("spent", { target: PEER, state: "transferring", attempts: 3 });
-		expect(redriveTransferringDurableWork(db, "spent", 3, T2)).toBe(true);
+		expect(redriveTransferringDurableWork(db, "spent", 3, T2)).toBe("dead_lettered");
 		expect(getDurableWork(db, "spent")).toMatchObject({
 			claim_state: "dead_letter",
 			last_error: TRANSFER_EXHAUSTED_LAST_ERROR,
@@ -245,7 +245,7 @@ describe("redriveTransferringDurableWork", () => {
 
 	it("does nothing to a row that is no longer transferring", () => {
 		seed("done", { target: PEER, state: "consumed", consumedAt: T1 });
-		expect(redriveTransferringDurableWork(db, "done", 3, T2)).toBe(false);
+		expect(redriveTransferringDurableWork(db, "done", 3, T2)).toBe("not_transferring");
 		expect(state("done")).toBe("consumed");
 	});
 });
