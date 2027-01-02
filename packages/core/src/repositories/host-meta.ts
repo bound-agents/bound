@@ -189,6 +189,27 @@ export function setDeferredIndexSkips(
 	]);
 }
 
+/** `host_meta` key holding the schema fingerprint of the binary that last migrated this database (#1116). */
+export const SCHEMA_MIGRATION_FINGERPRINT_KEY = "schema_migration_fingerprint";
+
+/** The recorded schema fingerprint, or null before any binary recorded one. */
+export function getSchemaMigrationFingerprint(db: Database): string | null {
+	return getHostMetaValue(db, SCHEMA_MIGRATION_FINGERPRINT_KEY);
+}
+
+/**
+ * Record the schema fingerprint the database was just migrated to. Skips the
+ * write when it is already recorded. `host_meta` is local and unsynced, so the
+ * write skips the outbox.
+ */
+export function recordSchemaMigrationFingerprint(db: Database, fingerprint: string): void {
+	if (getSchemaMigrationFingerprint(db) === fingerprint) return;
+	db.run("INSERT OR REPLACE INTO host_meta (key, value) VALUES (?, ?)", [
+		SCHEMA_MIGRATION_FINGERPRINT_KEY,
+		fingerprint,
+	]);
+}
+
 /** Returns the persisted `site_id`, minting and storing one on first boot. */
 export function ensureHostMetaSiteId(
 	db: Database,

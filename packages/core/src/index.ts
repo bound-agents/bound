@@ -1,4 +1,9 @@
-export { type AppContext, type CreateAppContextOptions, createAppContext } from "./app-context";
+export {
+	type AppContext,
+	type CreateAppContextOptions,
+	createAppContext,
+	loadAppContextRequiredConfig,
+} from "./app-context";
 export {
 	CONSISTENCY_TABLES,
 	createChangeLogEntry,
@@ -398,11 +403,13 @@ export {
 	installRowHashInvalidationTriggers,
 	listMissingDeferredIndexes,
 } from "./schema";
+export { SCHEMA_MIGRATION_FINGERPRINT } from "./schema-fingerprint";
 export {
 	type ColumnInfo,
 	getSyncedTableSchemas,
 	type TableSchemaInfo,
 } from "./schema-introspection";
+export { findPendingSchemaMigration } from "./schema-readiness";
 export {
 	isKeyedTaskMergeOn,
 	KEYED_TASK_MERGE_KEY,

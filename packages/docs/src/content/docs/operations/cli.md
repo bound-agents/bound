@@ -248,7 +248,7 @@ bound service stop
 bound service start [--config-dir DIR]
 bound service restart [--config-dir DIR] [--no-wait]
 bound service upgrade [--config-dir DIR] [--version TAG] [--repo OWNER/REPO] [--readiness-timeout MS] [--local PATH]
-bound service preflight [--config-dir DIR] --db-path FILE
+bound service preflight [--config-dir DIR] --db-path FILE [--read-only-live]
 ```
 
 | Command | Effect |
@@ -260,7 +260,7 @@ bound service preflight [--config-dir DIR] --db-path FILE
 | `start` | Starts the installed service, including one whose daemon failed to boot and left no PID for `restart` to signal. Exits `1` without starting anything when the daemon in `bound.pid`, the supervisor, or the service manager already reports it running. |
 | `restart` | Signals a supervised daemon to stop gracefully so the supervisor respawns it. Waits for the respawn unless `--no-wait` is set. |
 | `upgrade` | Downloads a release (or reads a local build with `--local`), verifies it against `SHA256SUMS`, preflights it on a copy of the database, swaps it in, and restarts the daemon. Restores the previous binaries and restarts again if the new daemon does not stay up. |
-| `preflight` | Loads `<data_dir>/service.env`, validates the configuration, and opens `--db-path` the way `bound start` does, including schema and startup migrations, then exits `0`, or `1` with the error. Starts no servers. |
+| `preflight` | Loads `<data_dir>/service.env`, validates the configuration, and opens `--db-path` the way `bound start` does, including schema and startup migrations, then exits `0`, or `1` with the error. Starts no servers. With `--read-only-live`, it validates the same configuration and only reads `--db-path`: exits `0` when opening it would migrate nothing, `2` when a full preflight against a copy is needed, and `1` when the configuration or `service.env` fails. |
 
 Notes on `install`:
 
@@ -306,7 +306,12 @@ Notes on `upgrade`:
 - It replaces each installed binary atomically so a running process keeps its original file, and
   retains the previous binaries as `<binary>.prev`. A successful upgrade removes older `.prev`
   copies and leftover `.next`, `.tmp`, `.failed`, and `*.old` files.
-- Before the swap, the new binary runs `bound service preflight` against a copy of
+- Before the swap, the new binary runs `bound service preflight --read-only-live` against the
+  live `<data_dir>/bound.db`. When the database is already at the new binary's schema, the
+  upgrade copies nothing and needs no free space for a copy. A configuration or `service.env`
+  failure exits `1` without copying.
+- When a schema migration is pending (or the new binary predates `--read-only-live`), the new
+  binary runs `bound service preflight` against a copy of
   `<data_dir>/bound.db` made in a scratch directory inside `<data_dir>`, so the copy uses the
   database's volume. A failed preflight cleans up the staged files and exits `1` without
   restarting. Scratch directories left by an upgrade that crashed are removed by the next one.
@@ -321,7 +326,7 @@ Notes on `upgrade`:
   exits `1`.
 
 `preflight` writes to the database it opens. Point `--db-path` at a copy, never the live
-`bound.db`.
+`bound.db`, unless `--read-only-live` is set.
 
 Unit locations:
 

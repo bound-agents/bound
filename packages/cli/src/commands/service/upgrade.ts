@@ -1021,12 +1021,20 @@ function sweepStalePreflightScratch(root: string, now: number): void {
 }
 
 /**
- * Runs `binary service preflight` against a VACUUM INTO copy of the live
- * database (a consistent read while the daemon keeps writing through WAL), in
- * a scratch dir that catches the binary's logs. The scratch dir sits inside
- * the data directory, on the same volume as `bound.db` (#1115); only while the
- * data directory does not exist yet does it fall back to tmpdir(). Scratch
- * dirs left by a crashed preflight are swept first. Before the copy, the free
+ * Runs `binary service preflight` for the upgrade. With a live database it
+ * first asks the staged binary for the read-only fast path (#1116):
+ * `--read-only-live` validates the config and only reads the live database,
+ * so when no schema migration is pending nothing is copied and no free space
+ * is needed. Exit 1 there is a config or service.env failure and aborts; exit
+ * 2, or an older binary that rejects the flag, falls through to the full
+ * preflight below.
+ *
+ * The full preflight runs against a VACUUM INTO copy of the live database (a
+ * consistent read while the daemon keeps writing through WAL), in a scratch
+ * dir that catches the binary's logs. The scratch dir sits inside the data
+ * directory, on the same volume as `bound.db` (#1115); only while the data
+ * directory does not exist yet does it fall back to tmpdir(). Scratch dirs
+ * left by a crashed preflight are swept first. Before the copy, the free
  * space on the scratch volume is checked against `copyRequirement` (#1081);
  * when it cannot be read the copy goes ahead unchecked. Without a database the
  * preflight still checks the config against a fresh one. The scratch dir is
@@ -1046,7 +1054,24 @@ export async function preflight(
 		writeFileSync(join(scratchDir, PREFLIGHT_OWNER_FILE), `${process.pid}\n`);
 		const scratchDb = join(scratchDir, "bound.db");
 		const liveDb = join(paths.dataDir, "bound.db");
+		const serviceEnv = readServiceEnvFile(paths.envFile);
+		if (!serviceEnv.ok) return err(serviceEnv.error);
+		const env: Record<string, string> = {};
+		for (const [key, value] of Object.entries(process.env)) {
+			if (value !== undefined) env[key] = value;
+		}
+		for (const [key, value] of serviceEnv.value) env[key] = value;
+		const baseArgv = [stagedBinary, "service", "preflight", "--config-dir", paths.configDir];
 		if (existsSync(liveDb)) {
+			const fast = await deps.runPreflight(
+				[...baseArgv, "--db-path", liveDb, READ_ONLY_LIVE_FLAG],
+				scratchDir,
+				env,
+			);
+			if (fast.code === 0) return ok(undefined);
+			if (fast.code === 1 && !rejectsReadOnlyLiveFlag(fast)) {
+				return err(`preflight of the new binary exited 1${preflightDetail(fast)}`);
+			}
 			const checkSpace = (pages: number, pageSize: number): Result<void, string> => {
 				const available = (deps.freeSpace ?? probeFreeSpace)(scratchRoot);
 				if (available === null) return ok(undefined);
@@ -1059,31 +1084,9 @@ export async function preflight(
 			const snapshot = snapshotDatabase(liveDb, scratchDb, checkSpace);
 			if (!snapshot.ok) return snapshot;
 		}
-		const serviceEnv = readServiceEnvFile(paths.envFile);
-		if (!serviceEnv.ok) return err(serviceEnv.error);
-		const env: Record<string, string> = {};
-		for (const [key, value] of Object.entries(process.env)) {
-			if (value !== undefined) env[key] = value;
-		}
-		for (const [key, value] of serviceEnv.value) env[key] = value;
-		const argv = [
-			stagedBinary,
-			"service",
-			"preflight",
-			"--config-dir",
-			paths.configDir,
-			"--db-path",
-			scratchDb,
-		];
-		const result = await deps.runPreflight(argv, scratchDir, env);
+		const result = await deps.runPreflight([...baseArgv, "--db-path", scratchDb], scratchDir, env);
 		if (result.code !== 0) {
-			const detail = (result.stderr.trim() || result.stdout.trim())
-				.split("\n")
-				.slice(-5)
-				.join("\n");
-			return err(
-				`preflight of the new binary exited ${result.code}${detail ? `:\n${detail}` : ""}`,
-			);
+			return err(`preflight of the new binary exited ${result.code}${preflightDetail(result)}`);
 		}
 		return ok(undefined);
 	} catch (error) {
@@ -1091,6 +1094,21 @@ export async function preflight(
 	} finally {
 		if (scratchDir !== null) rmSync(scratchDir, { recursive: true, force: true });
 	}
+}
+
+/** The staged binary's read-only fast-path flag (#1116). */
+const READ_ONLY_LIVE_FLAG = "--read-only-live";
+
+/** True when the preflight failed because the binary predates {@link READ_ONLY_LIVE_FLAG}. */
+function rejectsReadOnlyLiveFlag(result: CommandResult): boolean {
+	const output = `${result.stderr}\n${result.stdout}`;
+	return output.includes(`No flag registered for ${READ_ONLY_LIVE_FLAG}`);
+}
+
+/** The last lines of a failed preflight's output, prefixed for an error message. */
+function preflightDetail(result: CommandResult): string {
+	const detail = (result.stderr.trim() || result.stdout.trim()).split("\n").slice(-5).join("\n");
+	return detail ? `:\n${detail}` : "";
 }
 
 /**

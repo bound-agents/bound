@@ -111,6 +111,7 @@ let alive: Set<number>;
 let fetched: string[];
 let assets: Map<string, Uint8Array>;
 let preflightCalls: Array<{ argv: string[]; cwd: string }>;
+let fastCalls: Array<{ argv: string[]; cwd: string }>;
 let restarts: number;
 
 function sha(bytes: Uint8Array): string {
@@ -172,15 +173,23 @@ function fakeFetch(
 	};
 }
 
-/** Parses the staged binary's preflight argv and runs the real preflight in-process. */
+/**
+ * Parses the staged binary's preflight argv and runs the real preflight in-process.
+ * Full preflights land in `preflightCalls`; `--read-only-live` checks in `fastCalls`.
+ */
 async function inProcessPreflight(argv: string[], cwd: string): Promise<CommandResult> {
-	preflightCalls.push({ argv, cwd });
+	if (argv.includes("--read-only-live")) fastCalls.push({ argv, cwd });
+	else preflightCalls.push({ argv, cwd });
 	const configIndex = argv.indexOf("--config-dir");
 	const dbIndex = argv.indexOf("--db-path");
 	const out: string[] = [];
 	const err: string[] = [];
 	const code = await runServicePreflight(
-		{ configDir: argv[configIndex + 1] as string, dbPath: argv[dbIndex + 1] as string },
+		{
+			configDir: argv[configIndex + 1] as string,
+			dbPath: argv[dbIndex + 1] as string,
+			...(argv.includes("--read-only-live") ? { readOnlyLive: true } : {}),
+		},
 		{ io: { log: (m) => out.push(m), error: (m) => err.push(m) } },
 	);
 	return { code, stdout: out.join("\n"), stderr: err.join("\n") };
@@ -281,6 +290,7 @@ beforeEach(async () => {
 	fetched = [];
 	assets = new Map();
 	preflightCalls = [];
+	fastCalls = [];
 	restarts = 0;
 	publish(`bound-${TARGET}`, "new-bound");
 	publish(`boundctl-${TARGET}`, "new-boundctl");
@@ -2637,5 +2647,184 @@ describe("rollback recovery when the supervisor is gone (#617)", () => {
 		expect(code).toBe(1);
 		expect(calls).toBe(0);
 		expect(errors.join("\n")).toContain("the supervisor is still running");
+	});
+});
+
+describe("preflight read-only fast path (#1116)", () => {
+	const liveDbPath = () => join(dataDir, "bound.db");
+	const paths = (): ServicePaths =>
+		({ configDir, dataDir, envFile: join(dataDir, "service.env") }) as ServicePaths;
+
+	/** A live database migrated by this build, as `bound start` leaves it. */
+	async function migratedLiveDb(): Promise<void> {
+		expect(await runServicePreflight({ configDir, dbPath: liveDbPath() }, { io })).toBe(0);
+		logs.length = 0;
+	}
+
+	const tightSpace = () => 1024;
+
+	it("passes without copying the database, even when the volume cannot hold a copy", async () => {
+		await migratedLiveDb();
+		const before = statSync(liveDbPath()).mtimeMs;
+		const result = await preflight(
+			{ runPreflight: inProcessPreflight, freeSpace: tightSpace, sameVolume: () => true },
+			paths(),
+			"staged-bound",
+		);
+		expect(result).toEqual({ ok: true, value: undefined });
+		expect(fastCalls).toHaveLength(1);
+		expect(fastCalls[0]?.argv).toContain(liveDbPath());
+		expect(preflightCalls).toEqual([]);
+		expect(statSync(liveDbPath()).mtimeMs).toBe(before);
+		expect(readdirSync(dataDir).some((name) => name.startsWith(".bound-upgrade-preflight-"))).toBe(
+			false,
+		);
+	});
+
+	it("runServiceUpgrade swaps on the fast path with a tight data volume", async () => {
+		await migratedLiveDb();
+		const code = await runServiceUpgrade(
+			args(),
+			deps({ freeSpace: (dir) => (dir === binDir ? 1 << 30 : 1024) }),
+		);
+		expect(errors).toEqual([]);
+		expect(code).toBe(0);
+		expect(preflightCalls).toEqual([]);
+		expect(read(execPath)).toBe("new-bound");
+	});
+
+	for (const [name, mutate] of [
+		[
+			"a mismatched fingerprint",
+			(db: Database) =>
+				db.run("UPDATE host_meta SET value = 'old' WHERE key = 'schema_migration_fingerprint'"),
+		],
+		[
+			"a missing fingerprint",
+			(db: Database) => db.run("DELETE FROM host_meta WHERE key = 'schema_migration_fingerprint'"),
+		],
+		[
+			"a legacy relay_outbox table",
+			(db: Database) =>
+				db.run(
+					"CREATE TABLE relay_outbox (id TEXT PRIMARY KEY, target_site_id TEXT, kind TEXT, payload TEXT, created_at TEXT, expires_at TEXT, delivered INTEGER)",
+				),
+		],
+		[
+			"a dropped digest-bucket index",
+			(db: Database) => db.run("DROP INDEX idx_turns_digest_bucket"),
+		],
+		[
+			"a digest-bucket index missing its covering columns",
+			(db: Database) => {
+				const row = db
+					.query<{ sql: string }, []>(
+						"SELECT sql FROM sqlite_master WHERE name = 'idx_turns_digest_bucket'",
+					)
+					.get();
+				db.run("DROP INDEX idx_turns_digest_bucket");
+				db.run((row?.sql ?? "").replace(", modified_at)", ")"));
+			},
+		],
+		["a dropped tbd_inv trigger", (db: Database) => db.run("DROP TRIGGER tbd_inv_tasks_delete")],
+		["a dropped rsh_inv trigger", (db: Database) => db.run("DROP TRIGGER rsh_inv_threads_update")],
+		["a dropped rhe_inv trigger", (db: Database) => db.run("DROP TRIGGER rhe_inv_messages_delete")],
+	] as const) {
+		it(`falls back to the checked copy on ${name}`, async () => {
+			await migratedLiveDb();
+			const db = new Database(liveDbPath());
+			mutate(db);
+			db.close();
+
+			const direct = await runServicePreflight(
+				{ configDir, dbPath: liveDbPath(), readOnlyLive: true },
+				{ io },
+			);
+			expect(direct).toBe(2);
+			expect(logs.join("\n")).toContain("Full snapshot preflight required");
+
+			const tight = await preflight(
+				{ runPreflight: inProcessPreflight, freeSpace: tightSpace, sameVolume: () => false },
+				paths(),
+				"staged-bound",
+			);
+			expect(tight.ok).toBe(false);
+			expect(tight.ok ? "" : tight.error).toContain("not enough free space");
+			expect(preflightCalls).toEqual([]);
+
+			const roomy = await preflight(
+				{ runPreflight: inProcessPreflight, freeSpace: () => 1 << 30, sameVolume: () => false },
+				paths(),
+				"staged-bound",
+			);
+			expect(roomy).toEqual({ ok: true, value: undefined });
+			expect(preflightCalls).toHaveLength(1);
+			expect(preflightCalls[0]?.argv).not.toContain(liveDbPath());
+		});
+	}
+
+	it("reports auto_vacuum = 0 and a missing database as needing the full preflight", async () => {
+		const plain = new Database(liveDbPath());
+		plain.run("CREATE TABLE marker (v TEXT)");
+		plain.close();
+		expect(
+			await runServicePreflight({ configDir, dbPath: liveDbPath(), readOnlyLive: true }, { io }),
+		).toBe(2);
+		expect(logs.join("\n")).toContain("auto_vacuum is 0");
+		const missing = join(root, "missing.db");
+		expect(
+			await runServicePreflight({ configDir, dbPath: missing, readOnlyLive: true }, { io }),
+		).toBe(2);
+		expect(existsSync(missing)).toBe(false);
+	});
+
+	it("aborts on a config failure without copying the database", async () => {
+		await migratedLiveDb();
+		breakModelBackends();
+		const result = await preflight(
+			{ runPreflight: inProcessPreflight, freeSpace: () => 1 << 30 },
+			paths(),
+			"staged-bound",
+		);
+		expect(result.ok).toBe(false);
+		expect(result.ok ? "" : result.error).toContain("preflight of the new binary exited 1");
+		expect(fastCalls).toHaveLength(1);
+		expect(preflightCalls).toEqual([]);
+	});
+
+	it("aborts on a malformed service.env in the fast path", async () => {
+		await migratedLiveDb();
+		writeFileSync(join(dataDir, "service.env"), "BAD_LINE\n", { mode: 0o600 });
+		expect(
+			await runServicePreflight({ configDir, dbPath: liveDbPath(), readOnlyLive: true }, { io }),
+		).toBe(1);
+		expect(errors.pop()).toContain("expected KEY=VALUE");
+	});
+
+	it("falls back to the copy when an older binary rejects --read-only-live", async () => {
+		await migratedLiveDb();
+		const seen: string[][] = [];
+		const olderBinary: ServiceUpgradeDeps["runPreflight"] = async (argv, cwd) => {
+			seen.push(argv);
+			if (argv.includes("--read-only-live")) {
+				return { code: 1, stdout: "", stderr: "No flag registered for --read-only-live" };
+			}
+			return inProcessPreflight(argv, cwd);
+		};
+		const result = await preflight(
+			{ runPreflight: olderBinary, freeSpace: () => 1 << 30, sameVolume: () => false },
+			paths(),
+			"staged-bound",
+		);
+		expect(result).toEqual({ ok: true, value: undefined });
+		expect(seen).toHaveLength(2);
+		expect(preflightCalls).toHaveLength(1);
+
+		const tight = await preflight(
+			{ runPreflight: olderBinary, freeSpace: tightSpace, sameVolume: () => false },
+			paths(),
+			"staged-bound",
+		);
+		expect(tight.ok ? "" : tight.error).toContain("not enough free space");
 	});
 });

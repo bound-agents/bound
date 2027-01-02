@@ -14,8 +14,9 @@ import type { OptionalConfigMap, RequiredConfig } from "./config-loader";
 import { collectConfigWarnings, loadOptionalConfigs, loadRequiredConfigs } from "./config-loader";
 import { createDatabase } from "./database";
 import { applyMetricsSchema } from "./metrics-schema";
-import { ensureHostMetaSiteId } from "./repositories/host-meta";
+import { ensureHostMetaSiteId, recordSchemaMigrationFingerprint } from "./repositories/host-meta";
 import { applySchema } from "./schema";
+import { SCHEMA_MIGRATION_FINGERPRINT } from "./schema-fingerprint";
 import { InMemoryTurnStateStore, type TurnStateStore } from "./turn-state-store";
 
 export interface AppContext {
@@ -55,12 +56,16 @@ export interface CreateAppContextOptions {
 	deferLargeIndexes?: boolean;
 }
 
-export async function createAppContext(
+/**
+ * Loads and validates the required config sections exactly as
+ * {@link createAppContext} does, throwing the same error when one fails.
+ * `bound service preflight --read-only-live` calls it to validate the config
+ * without opening the database for writing.
+ */
+export async function loadAppContextRequiredConfig(
 	configDir: string,
-	dbPath: string,
 	modelBackends?: ModelBackendsConfig,
-	options: CreateAppContextOptions = {},
-): Promise<AppContext> {
+): Promise<RequiredConfig> {
 	const configResult = await loadRequiredConfigs(
 		configDir,
 		allowlistSchema,
@@ -71,6 +76,16 @@ export async function createAppContext(
 		const errors = configResult.error.map((e) => `${e.filename}: ${e.message}`).join("; ");
 		throw new Error(`Failed to load configuration: ${errors}`);
 	}
+	return configResult.value;
+}
+
+export async function createAppContext(
+	configDir: string,
+	dbPath: string,
+	modelBackends?: ModelBackendsConfig,
+	options: CreateAppContextOptions = {},
+): Promise<AppContext> {
+	const config = await loadAppContextRequiredConfig(configDir, modelBackends);
 
 	const logger = createLogger("@bound/core", "app-context");
 	// Per-section migration to config.{js,json}: name every shadowed or
@@ -98,10 +113,13 @@ export async function createAppContext(
 
 	const { siteId, created } = ensureHostMetaSiteId(db, randomUUID);
 	if (created) logger.info("Generated new site_id", { siteId });
+	// #1116: the schema this binary brought the database to. A later upgrade
+	// whose binary has the same fingerprint skips the database copy.
+	recordSchemaMigrationFingerprint(db, SCHEMA_MIGRATION_FINGERPRINT);
 
 	return {
 		db,
-		config: configResult.value,
+		config,
 		optionalConfig: await loadOptionalConfigs(configDir),
 		eventBus: new TypedEventEmitter(),
 		logger,

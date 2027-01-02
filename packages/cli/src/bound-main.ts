@@ -438,10 +438,23 @@ function buildServiceCommands(action: ServiceAction) {
 					brief: "Database to open; pass a scratch copy, since migrations write to it",
 					placeholder: "file",
 				},
+				readOnlyLive: {
+					kind: "boolean",
+					brief:
+						"Only read --db-path (the live database): exit 0 when it needs no migration, 2 when a copy must be preflighted",
+					default: false,
+				},
 			},
 		},
-		async func(this: CliContext, flags: { configDir: string; dbPath: string }) {
-			const args = { configDir: resolve(flags.configDir), dbPath: resolve(flags.dbPath) };
+		async func(
+			this: CliContext,
+			flags: { configDir: string; dbPath: string; readOnlyLive: boolean },
+		) {
+			const args = {
+				configDir: resolve(flags.configDir),
+				dbPath: resolve(flags.dbPath),
+				...(flags.readOnlyLive ? { readOnlyLive: true } : {}),
+			};
 			exitWith(this, await action(this, { command: "preflight", args }));
 		},
 	});
