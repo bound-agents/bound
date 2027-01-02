@@ -1029,6 +1029,7 @@ export class McpServerManager {
 		};
 
 		const newConfigsByName = new Map<string, McpServerConfig>();
+		const reconnected: string[] = [];
 		for (const config of newConfigs) {
 			newConfigsByName.set(config.name, config);
 		}
@@ -1073,8 +1074,19 @@ export class McpServerManager {
 					this.servers.delete(newConfig.name);
 
 					await this.tryConnectOrFail(newConfig, result);
+					reconnected.push(newConfig.name);
 				}
 			}
+		}
+
+		// Tool-set subscribers rebuild and re-send `session:configure` (R-BL18).
+		for (const serverName of new Set([
+			...result.added,
+			...result.removed,
+			...result.changed,
+			...reconnected,
+		])) {
+			this.emit({ serverName, kind: "status" });
 		}
 
 		return result;

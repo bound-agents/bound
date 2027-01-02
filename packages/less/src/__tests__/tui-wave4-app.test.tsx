@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import { tmpdir } from "node:os";
 import type { BoundClient } from "@bound/client";
 import { render } from "ink-testing-library";
 import React from "react";
@@ -40,7 +41,7 @@ function renderApp(client: BoundClient | null) {
 		React.createElement(App, {
 			client,
 			threadId: "t-current",
-			configDir: "/tmp",
+			configDir: tmpdir(),
 			cwd: "/home/user",
 			hostname: "localhost",
 			mcpManager,

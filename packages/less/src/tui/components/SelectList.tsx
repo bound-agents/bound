@@ -1,4 +1,4 @@
-import { Box, Text, useInput } from "ink";
+import { Box, type Key, Text, useInput } from "ink";
 import type React from "react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { useTerminalSize } from "../hooks/useTerminalSize";
@@ -49,6 +49,18 @@ export interface SelectListProps<T> {
 	 * terminal owns the wheel (native scrollback).
 	 */
 	wheel?: boolean;
+	/**
+	 * When false the list ignores keys and the wheel, so a prompt rendered
+	 * alongside it owns input. Defaults to true.
+	 */
+	isActive?: boolean;
+	/**
+	 * Called from the list's own input handler for every key it does not
+	 * handle itself, with the item highlighted at that moment. The item comes
+	 * from the list's live index, so a key right after an arrow key always
+	 * sees the row the arrow moved to.
+	 */
+	onKey?: (input: string, key: Key, item: T, index: number) => void;
 }
 
 // Hard safety cap to avoid Yoga choking on huge lists.
@@ -72,6 +84,8 @@ export function SelectList<T>({
 	reservedRows = DEFAULT_RESERVED_ROWS,
 	handleCancelKeys = true,
 	wheel = false,
+	isActive = true,
+	onKey,
 }: SelectListProps<T>): React.ReactElement {
 	const [rawIndex, setSelectedIndex] = useState(0);
 	// Clamp after the list shrinks so the cursor always stays visible.
@@ -88,38 +102,58 @@ export function SelectList<T>({
 	);
 	const effectivePageSize = pageSize ?? autoSize;
 
-	const itemCountRef = useRef(items.length);
-	itemCountRef.current = items.length;
+	const itemsRef = useRef(items);
+	itemsRef.current = items;
+	// Live index. Input handlers read and advance this synchronously, so keys
+	// that arrive before React re-renders still see the latest highlight; the
+	// state copy only drives rendering.
+	const indexRef = useRef(selectedIndex);
+	if (indexRef.current > Math.max(0, items.length - 1)) {
+		indexRef.current = Math.max(0, items.length - 1);
+	}
+	const move = (step: (prev: number) => number) => {
+		const last = Math.max(0, itemsRef.current.length - 1);
+		const next = Math.max(0, Math.min(last, step(Math.min(indexRef.current, last))));
+		indexRef.current = next;
+		setSelectedIndex(next);
+	};
+	const moveRef = useRef(move);
+	moveRef.current = move;
 	// Layout effect, not a passive one: the list is visible as soon as it
 	// commits, so the subscription must exist by then or a wheel tick that
 	// lands between paint and the deferred passive-effect flush is dropped (#652).
 	useLayoutEffect(() => {
-		if (!wheel) return;
+		if (!wheel || !isActive) return;
 		return onFullscreenMouse((events) => {
 			const delta = wheelScrollDelta(events);
 			if (delta === 0) return;
-			const last = Math.max(0, itemCountRef.current - 1);
-			setSelectedIndex((prev) => Math.max(0, Math.min(last, Math.min(prev, last) + delta)));
+			moveRef.current((prev) => prev + delta);
 		});
-	}, [wheel]);
+	}, [wheel, isActive]);
 
-	useInput((input, key) => {
-		if (key.upArrow) {
-			setSelectedIndex((prev) => Math.max(0, prev - 1));
-		} else if (key.downArrow) {
-			setSelectedIndex((prev) => Math.min(items.length - 1, prev + 1));
-		} else if (key.pageUp) {
-			setSelectedIndex((prev) => Math.max(0, prev - effectivePageSize));
-		} else if (key.pageDown) {
-			setSelectedIndex((prev) => Math.min(items.length - 1, prev + effectivePageSize));
-		} else if (key.return) {
-			onSelect(items[selectedIndex]);
-		} else if (handleCancelKeys && input === "c" && key.ctrl) {
-			onCancel?.();
-		} else if (handleCancelKeys && key.escape) {
-			onCancel?.();
-		}
-	});
+	useInput(
+		(input, key) => {
+			if (key.upArrow) {
+				move((prev) => prev - 1);
+			} else if (key.downArrow) {
+				move((prev) => prev + 1);
+			} else if (key.pageUp) {
+				move((prev) => prev - effectivePageSize);
+			} else if (key.pageDown) {
+				move((prev) => prev + effectivePageSize);
+			} else if (key.return) {
+				onSelect(itemsRef.current[indexRef.current]);
+			} else if (handleCancelKeys && input === "c" && key.ctrl) {
+				onCancel?.();
+			} else if (handleCancelKeys && key.escape) {
+				onCancel?.();
+			} else if (onKey) {
+				const item = itemsRef.current[indexRef.current];
+				if (item !== undefined) onKey(input, key, item, indexRef.current);
+			}
+		},
+		{ isActive },
+	);
 
 	// Compute visible window centered on selection.
 	const total = items.length;

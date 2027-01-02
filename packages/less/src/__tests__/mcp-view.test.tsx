@@ -51,7 +51,7 @@ describe("McpView", () => {
 		expect(out).toContain("(disabled)");
 		expect(out).toContain("connection refused");
 		// Action bar hints are rendered.
-		expect(out).toContain("toggle");
+		expect(out).toContain("enable/disable");
 		expect(out).toContain("back");
 	});
 
@@ -90,7 +90,7 @@ describe("McpView", () => {
 		expect(onCancel).toHaveBeenCalled();
 	});
 
-	it("runs the SelectList onSelect no-op without throwing when an item is chosen", async () => {
+	it("Enter expands the highlighted row without emitting a config change", async () => {
 		const configs: McpServerConfig[] = [
 			{ name: "github", transport: "stdio", command: "x", args: [], enabled: true },
 		];
@@ -104,10 +104,9 @@ describe("McpView", () => {
 			}),
 		);
 		await tick();
-		stdin.write("\r"); // Enter selects the highlighted row -> onSelect no-op
+		stdin.write("\r"); // Enter expands the highlighted row's details
 		await tick();
-		// The view stays mounted (selection is a TODO no-op) and does not emit a
-		// config change.
+		// Expanding is view-only: no config change is emitted.
 		expect(lastFrame() ?? "").toContain("MCP Server Configuration");
 		expect(onConfigChange).not.toHaveBeenCalled();
 	});

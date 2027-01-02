@@ -10,7 +10,7 @@ import { isReasoningEffortLevel, REASONING_EFFORT_LEVELS } from "@bound/shared";
 import { Box, type DOMElement, useBoxMetrics } from "ink";
 import type React from "react";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import type { McpServerConfig } from "../config";
+import { type McpServerConfig, saveMcpConfig } from "../config";
 import type { AppLogger } from "../logging";
 import type { ApprovalQueue } from "../mcp/approval";
 import type { ElicitationQueue } from "../mcp/elicitation";
@@ -203,7 +203,7 @@ export function App({
 	mcpManager,
 	elicitations,
 	approvals,
-	mcpConfigs,
+	mcpConfigs: initialMcpConfigs,
 	logger,
 	initialMessages,
 	model: initialModel,
@@ -232,6 +232,18 @@ export function App({
 			),
 	);
 	const sandboxOverrides = providedSandboxOverrides ?? fallbackSandboxOverrides;
+	// `/mcp` edits replace the server list for this session and later attaches.
+	const [mcpConfigs, setMcpConfigs] = useState(initialMcpConfigs);
+	// R-BL18: persist to mcp.json, then reconcile the running servers. The
+	// manager's status events rebuild the tool set and re-send session:configure.
+	const handleMcpConfigChange = async (next: McpServerConfig[]) => {
+		saveMcpConfig(configDir, { servers: next });
+		setMcpConfigs(next);
+		const result = await mcpManager.reload(next);
+		if (result.failed.length > 0) {
+			throw new Error(`Could not start ${result.failed.join(", ")}`);
+		}
+	};
 	const [state, dispatch] = useReducer(appReducer, {
 		view: "chat",
 		threadId: initialThreadId,
@@ -1170,9 +1182,7 @@ export function App({
 				<McpView
 					mcpManager={mcpManager}
 					mcpConfigs={mcpConfigs}
-					onConfigChange={() => {
-						/* hot-reload handled inside McpView */
-					}}
+					onConfigChange={handleMcpConfigChange}
 					onCancel={() => handleSetView("chat")}
 				/>
 			)}
