@@ -49,7 +49,7 @@ export const BRIDGE_ENTRY_POINTS: ReadonlySet<string> = new Set([
  * Timer and background-task control (R-ET117). Recorded agy traffic names the
  * timer `schedule` (ACP kind `other`) and task control `manage_task`.
  */
-const TASK_CONTROL_TOOLS: ReadonlySet<string> = new Set(["manage_task", "schedule"]);
+export const TASK_CONTROL_TOOLS: ReadonlySet<string> = new Set(["manage_task", "schedule"]);
 
 /**
  * ACP kinds treated as command and file tools under R-ET116. `search`,

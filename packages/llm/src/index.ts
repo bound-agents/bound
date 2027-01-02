@@ -33,7 +33,7 @@ export {
 	agyHarnessSettings,
 	checkAgyBinaryDigest,
 } from "./drivers/antigravity/release";
-export { BRIDGE_ENTRY_POINTS } from "./drivers/antigravity/tool-policy";
+export { BRIDGE_ENTRY_POINTS, TASK_CONTROL_TOOLS } from "./drivers/antigravity/tool-policy";
 export {
 	type AgyModel,
 	type AgyUsage,

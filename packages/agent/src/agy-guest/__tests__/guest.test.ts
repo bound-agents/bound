@@ -35,6 +35,7 @@ import {
 	AGY_HOLDER_READY,
 	AGY_KEPT_CAPS,
 	AGY_PERSISTENT_LAYER_ROOT,
+	AGY_RUN_CONFIG_DIR,
 	agyHardenGuestScript,
 	agyHolderArgv,
 	agyHolderScript,
@@ -373,6 +374,51 @@ describe("namespace scripts (R-ET44–R-ET46, §4.4)", () => {
 		);
 	});
 
+	it("holder: binds Bound's harness configuration read-only from outside the layer (R-ET121)", () => {
+		expect(paths.geminiConfig).toBe("/data/agy-layers/thread-1/gemini-config");
+		const lines = agyHolderScript(paths).split("\n");
+		const find = (s: string) => lines.findIndex((l) => l === s);
+		const gemini = find("mkdir -p /root/.gemini && chmod 0700 /root/.gemini");
+		const mk = find(`mkdir -p '${paths.geminiConfig}' /root/.gemini/config`);
+		const bind = find(`mount -n --bind '${paths.geminiConfig}' /root/.gemini/config`);
+		const ro = find("mount -n -o remount,bind,ro /root/.gemini/config");
+		const overlays = lines.flatMap((l, i) => (l.includes("-t overlay") ? [i] : []));
+		expect(gemini).toBeGreaterThan(overlays.at(-1) ?? Number.POSITIVE_INFINITY);
+		expect(mk).toBe(gemini + 1);
+		expect(bind).toBe(mk + 1);
+		expect(ro).toBe(bind + 1);
+		expect(ro).toBeLessThan(find("mount -n -o remount,bind,ro /"));
+		expect(agyPrepareLayerScript(paths, false)).toContain(`'${paths.geminiConfig}'`);
+	});
+
+	it("holder: binds the configuration read-only under /run and remounts /run read-only (R-ET121)", () => {
+		const lines = agyHolderScript(paths).split("\n");
+		const find = (s: string) => lines.findIndex((l) => l === s);
+		const bind = find(`mount -n --bind '${paths.geminiConfig}' '/mnt/bound/config'`);
+		const ro = find("mount -n -o remount,bind,ro '/mnt/bound/config'");
+		const move = find("mount -n --move /mnt /run");
+		const runRo = find("mount -n -o remount,ro /run");
+		expect(bind).toBeGreaterThan(find("mount -n -t tmpfs -o nosuid,nodev,mode=0755 tmpfs /mnt"));
+		expect(ro).toBe(bind + 1);
+		expect(move).toBeGreaterThan(ro);
+		// /run itself read-only: not /run/bound, its tools, its configuration, nor a run's directory can be renamed.
+		expect(runRo).toBeGreaterThan(move);
+		expect(runRo).toBeLessThan(find(`echo ${AGY_HOLDER_READY}`));
+		expect(lines.some((l) => l.includes("'/mnt/bound/config'") && l.startsWith("mkdir -p"))).toBe(
+			true,
+		);
+		expect(AGY_RUN_CONFIG_DIR).toBe("/run/bound/config");
+	});
+
+	it("writes a file named under /run/bound/config to the same read-only bind's source (R-ET121)", () => {
+		const s = agyWriteLayerFileScript(paths, "/run/bound/config/hooks/h.sh");
+		expect(s).toContain(`cat > '${paths.geminiConfig}/hooks/h.sh'`);
+		expect(s).not.toContain(paths.upper);
+		expect(() => agyWriteLayerFileScript(paths, "/run/bound/config")).toThrow();
+		expect(() => agyWriteLayerFileScript(paths, "/run/bound/bin/x")).toThrow();
+		expect(() => agyWriteLayerFileScript(paths, "/run/bound/config/../x")).toThrow();
+	});
+
 	it("joiner: enters every namespace and keeps the same capabilities", () => {
 		const argv = agyJoinArgv(42, ["agy", "acp"]);
 		expect(argv.file).toBe("nsenter");
@@ -420,12 +466,24 @@ describe("namespace scripts (R-ET44–R-ET46, §4.4)", () => {
 	});
 
 	it("writes a Bound file into the layer where the namespace sees it, read-only", () => {
+		const s = agyWriteLayerFileScript(paths, "/etc/bound-agy/settings.json");
+		expect(s).toContain(
+			`[ -d '${paths.upper}/etc/bound-agy' ] || mkdir '${paths.upper}/etc/bound-agy'`,
+		);
+		expect(s).toContain(`cat > '${paths.upper}/etc/bound-agy/settings.json'`);
+		expect(s).toContain(`chmod 0444 '${paths.upper}/etc/bound-agy/settings.json'`);
+	});
+
+	it("writes a harness configuration file to the read-only bind's source, not the overlay (R-ET121)", () => {
 		const s = agyWriteLayerFileScript(paths, "/root/.gemini/config/agents/oneoff.md");
 		expect(s).toContain(
-			`[ -d '${paths.upper}/root/.gemini/config/agents' ] || mkdir '${paths.upper}/root/.gemini/config/agents'`,
+			`[ -d '${paths.geminiConfig}/agents' ] || mkdir '${paths.geminiConfig}/agents'`,
 		);
-		expect(s).toContain(`cat > '${paths.upper}/root/.gemini/config/agents/oneoff.md'`);
-		expect(s).toContain(`chmod 0444 '${paths.upper}/root/.gemini/config/agents/oneoff.md'`);
+		expect(s).toContain(`cat > '${paths.geminiConfig}/agents/oneoff.md'`);
+		expect(s).toContain(`chmod 0444 '${paths.geminiConfig}/agents/oneoff.md'`);
+		expect(s).not.toContain(`${paths.upper}/root/.gemini/config`);
+		expect(() => agyWriteLayerFileScript(paths, "/root/.gemini/config")).toThrow();
+		expect(() => agyWriteLayerFileScript(paths, "/root/.gemini")).toThrow();
 	});
 
 	it("writes a Bound file with the mode asked for, refusing symbolic links on its path", () => {
