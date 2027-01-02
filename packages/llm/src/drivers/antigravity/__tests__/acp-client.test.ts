@@ -41,6 +41,8 @@ interface FakeAgentScript {
 	prompts?: ContentBlock[][];
 	sets?: string[];
 	client?: AgentContext;
+	/** The `session/new` result (default `{ sessionId: "s-1" }`). */
+	sessionNew?: Record<string, unknown>;
 }
 
 /** Fake agy over crossed byte pipes; returns the raw agent→client pipe for fault injection. */
@@ -56,7 +58,10 @@ function fakeAgy(script: FakeAgentScript) {
 	const state = script.config ?? { model: "m0", thought_level: "high" };
 	acpAgent({ name: "fake-agy" })
 		.onRequest(methods.agent.initialize, () => ({ protocolVersion: 1, agentCapabilities: {} }))
-		.onRequest(methods.agent.session.new, () => ({ sessionId: "s-1" }))
+		.onRequest(
+			methods.agent.session.new,
+			() => (script.sessionNew ?? { sessionId: "s-1" }) as never,
+		)
 		.onRequest(methods.agent.session.resume, ({ params }) => {
 			script.resumes?.push(params);
 			return {};
@@ -595,6 +600,53 @@ describe("AgyAcpClient", () => {
 		await agy.initialize();
 		await agy.prompt("s-1", "go");
 		expect(answers).toEqual([{ outcome: { outcome: "selected", optionId: "allow" } }]);
+		agy.close();
+	});
+});
+
+describe("AgyAcpClient model discovery (R-ET27)", () => {
+	test("openSession returns the session and the models session/new advertises", async () => {
+		const fake = fakeAgy({
+			sessionNew: {
+				sessionId: "s-9",
+				models: {
+					currentModelId: "gemini-neon-low",
+					availableModels: [
+						{ modelId: "gemini-neon-low", name: "Gemini Neon (Low)" },
+						{ modelId: "claude-opus-5-5", name: "Claude Opus 5.5" },
+					],
+				},
+			},
+		});
+		const agy = new AgyAcpClient({ stream: fake.stream });
+		await agy.initialize();
+		await expect(agy.openSession("/w")).resolves.toEqual({
+			sessionId: "s-9",
+			models: [
+				{
+					modelId: "gemini-neon-low",
+					name: "Gemini Neon (Low)",
+					family: "Gemini Neon",
+					level: "Low",
+				},
+				{
+					modelId: "claude-opus-5-5",
+					name: "Claude Opus 5.5",
+					family: "Claude Opus 5.5",
+					level: null,
+				},
+			],
+		});
+		// The existing caller still gets the bare session ID.
+		await expect(agy.newSession("/w")).resolves.toBe("s-9");
+		agy.close();
+	});
+
+	test("a harness that advertises no models gives an empty list", async () => {
+		const fake = fakeAgy({});
+		const agy = new AgyAcpClient({ stream: fake.stream });
+		await agy.initialize();
+		await expect(agy.openSession("/w")).resolves.toEqual({ sessionId: "s-1", models: [] });
 		agy.close();
 	});
 });

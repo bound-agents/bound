@@ -52,6 +52,7 @@ export type RouteErrorKind =
 	| "model_unavailable" // this route's account cannot serve the model (#651) — cooldown at the cap
 	| "server" // 5xx / 402
 	| "transport" // network / TLS / DNS / relay timeout
+	| "capacity" // the host had no room for the call (R-ET56) — never recorded, no backoff
 	| "unknown";
 
 /**
@@ -169,6 +170,8 @@ export class RouteHealth {
 	 * the backoff (via the incremented count) up to the cap, per R-RT12.
 	 */
 	recordFailure(id: string, opts: { errorKind: RouteErrorKind; retryAfterMs?: number }): void {
+		// A capacity failure says nothing about the route's health (R-ET56).
+		if (opts.errorKind === "capacity") return;
 		const prior = this.getState(id);
 		const priorFailures =
 			prior.status === "backoff" || prior.status === "half_open" ? prior.consecutive_failures : 0;

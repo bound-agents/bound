@@ -929,6 +929,12 @@ function createYardHost(
 								messages: [{ role: "user", content }],
 								max_tokens: maxTokens,
 								...(inferEffort !== undefined && { effort: inferEffort }),
+								// R-ET12: an object schema also rides as a field; the check below is unchanged.
+								...(typeof request.schema === "object" &&
+									request.schema !== null &&
+									!Array.isArray(request.schema) && {
+										outputSchema: request.schema as Record<string, unknown>,
+									}),
 								signal: scope.abort.signal,
 							});
 							// The first local stream settles the trial; a schema retry no longer holds it.

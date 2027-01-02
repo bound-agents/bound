@@ -22,6 +22,7 @@ import {
 } from "@bound/llm";
 import { createLogger } from "@bound/shared";
 import type { AgyHarnessGuest, AgyLayerFile } from "../agy-guest/guest";
+import { AgyGuestMemoryError } from "../agy-guest/memory";
 import { AGY_MESSAGE_MAX_CHARS } from "../agy-session/render";
 
 const logger = createLogger("@bound/agent", "agy-one-off");
@@ -67,6 +68,12 @@ export interface AgyOneOffRequest {
 	files?: readonly AgyLayerFile[];
 	/** Marker around untrusted data; random by default. */
 	nonce?: string;
+	/**
+	 * Runs once the harness has started, before the prompt is sent. A throw kills
+	 * the harness, deletes the layer, sends no prompt, and is the call's error
+	 * (a sign-out while the start waited for memory, R-ET61, R-ET69).
+	 */
+	afterStart?: () => void;
 }
 
 /** Bytes of stderr kept to classify a run that printed no result (R-ET169). */
@@ -249,6 +256,8 @@ export async function runAgyOneOff(
 	};
 	let outcome: AgyPrintOutcome;
 	let started = false;
+	let noMemory: AgyGuestMemoryError | null = null;
+	let refusedStart = null as { error: unknown } | null;
 	try {
 		const process = await guest.startHarness({
 			runId,
@@ -261,6 +270,14 @@ export async function runAgyOneOff(
 		});
 		started = true;
 		const kill = () => process.kill("SIGKILL");
+		try {
+			request.afterStart?.();
+		} catch (error) {
+			refusedStart = { error };
+			kill();
+			await process.ended;
+			throw error;
+		}
 		stop.signal.addEventListener("abort", kill, { once: true });
 		try {
 			const stdout = readAll(process.stdout);
@@ -286,6 +303,7 @@ export async function runAgyOneOff(
 			stop.signal.removeEventListener("abort", kill);
 		}
 	} catch (error) {
+		if (error instanceof AgyGuestMemoryError) noMemory = error;
 		outcome = stopped() ?? {
 			kind: "transport",
 			message: error instanceof Error ? error.message : String(error),
@@ -304,6 +322,10 @@ export async function runAgyOneOff(
 			}
 		}
 	}
+	// A start refused after it began sends no prompt and keeps its own error.
+	if (refusedStart !== null) throw refusedStart.error;
+	// No guest memory is not a route failure and asks for no quota reading (R-ET56).
+	if (noMemory !== null && outcome.kind === "transport") throw noMemory;
 	if (outcome.kind !== "completed" && outcome.kind !== "refused" && outcome.kind !== "cancelled") {
 		onFailure?.(outcome);
 	}

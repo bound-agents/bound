@@ -200,6 +200,50 @@ describe("createRelayBackend", () => {
 		expect(caps.max_context).toBe(0);
 	});
 
+	async function sentPayload(params: {
+		outputSchema?: Record<string, unknown>;
+	}): Promise<{ output_schema?: unknown }> {
+		({ db, tmpDir } = createTestDb());
+		const eventBus = new TypedEventEmitter();
+		seedCapableHost(db, "remote-spoke", "remote-spoke.local");
+		const backend = createRelayBackend(
+			{ db, eventBus, siteId: "local-spoke", logger: mockLogger },
+			[eligibleHost("remote-spoke", "remote-spoke.local")],
+			"opus",
+			5000,
+		);
+		const abort = new AbortController();
+		const consume = (async () => {
+			try {
+				for await (const _chunk of backend.chat({
+					threadId: "thread-schema",
+					messages: [{ role: "user", content: "hi" }],
+					...params,
+					signal: abort.signal,
+				})) {
+					/* drain */
+				}
+			} catch {
+				/* aborted */
+			}
+		})();
+		expect(await waitFor(() => getInferenceOutboxRow(db) !== null)).toBe(true);
+		const row = getInferenceOutboxRow(db);
+		if (!row) throw new Error("no inference outbox row");
+		abort.abort();
+		await consume;
+		return JSON.parse(row.payload) as { output_schema?: unknown };
+	}
+
+	it("carries the output schema as a field of the relayed request (R-ET12)", async () => {
+		const schema = { type: "object", required: ["label"] };
+		expect((await sentPayload({ outputSchema: schema })).output_schema).toEqual(schema);
+	});
+
+	it("sends no output_schema when the call has none", async () => {
+		expect("output_schema" in (await sentPayload({}))).toBe(false);
+	});
+
 	// An old-style executor forwards payload.effort to its driver ungated, so the
 	// stub below records exactly what such an executor would send: the outbound
 	// payload's `effort` field. The requester must gate before it is written.

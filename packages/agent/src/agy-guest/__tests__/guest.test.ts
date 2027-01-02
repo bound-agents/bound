@@ -437,6 +437,15 @@ describe("namespace scripts (R-ET44–R-ET46, §4.4)", () => {
 		expect(() => agyWriteLayerFileScript(paths, "/root/x", "0777" as never)).toThrow();
 	});
 
+	it("decodes a base64 file instead of copying stdin", () => {
+		const s = agyWriteLayerFileScript(paths, "/root/.gemini/t", "0600", "base64");
+		expect(s).toContain(`base64 -d > '${paths.upper}/root/.gemini/t'`);
+		expect(s).not.toContain("cat >");
+		expect(() =>
+			agyWriteLayerFileScript(paths, "/root/.gemini/t", "0600", "hex" as never),
+		).toThrow();
+	});
+
 	it("holder: binds the guest's own /opt/agy read-only over the thread's layer (R-ET22, R-ET26)", () => {
 		const lines = agyHolderScript(paths).split("\n");
 		const find = (s: string) => lines.findIndex((l) => l.includes(s));
@@ -509,6 +518,19 @@ describe.skipIf(process.platform === "win32")("layer files on disk", () => {
 			const r = sh(agyWriteLayerFileScript(p, "/root/.gemini/a.json"), "secret");
 			expect(r.exitCode).not.toBe(0);
 			expect(existsSync(join(outside, "a.json"))).toBe(false);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("writes a base64 file decoded, byte for byte", () => {
+		const { root, p } = layer();
+		const bytes = Buffer.from([0xff, 0xfe, 0x00, 0x41]);
+		try {
+			const script = agyWriteLayerFileScript(p, "/root/.gemini/t", "0600", "base64");
+			expect(sh(script, bytes.toString("base64")).exitCode).toBe(0);
+			expect(readFileSync(`${p.upper}/root/.gemini/t`).equals(bytes)).toBe(true);
+			expect(statSync(`${p.upper}/root/.gemini/t`).mode & 0o777).toBe(0o600);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

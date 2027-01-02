@@ -38,6 +38,7 @@ import {
 	type ToolDecision,
 	type ToolPolicyContext,
 } from "./tool-policy";
+import { type AgyModel, parseAgyModels } from "./usage";
 
 interface ByteStream {
 	/** Bytes from the harness (its stdout). */
@@ -118,6 +119,12 @@ export interface AgySessionSettings {
 export interface AgyAppliedSettings {
 	model: string;
 	thoughtLevel: string | null;
+}
+
+/** A new session and the models the harness advertised with it (R-ET27). */
+export interface AgyOpenedSession {
+	sessionId: string;
+	models: AgyModel[];
 }
 
 export interface AgyAcpClientOptions {
@@ -290,10 +297,15 @@ export class AgyAcpClient {
 	}
 
 	async newSession(cwd: string): Promise<string> {
+		return (await this.openSession(cwd)).sessionId;
+	}
+
+	/** Opens a session and returns the models its `session/new` result lists (R-ET27). */
+	async openSession(cwd: string): Promise<AgyOpenedSession> {
 		const response = await this.call(() =>
 			this.agent.request(methods.agent.session.new, { cwd, mcpServers: [] }),
 		);
-		return response.sessionId;
+		return { sessionId: response.sessionId, models: parseAgyModels(response) };
 	}
 
 	async resumeSession(sessionId: string, cwd: string): Promise<void> {

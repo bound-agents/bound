@@ -46,13 +46,22 @@ describe("binary check before the provider is available (R-ET26)", () => {
 		expect(r).toEqual({
 			available: false,
 			reason: "could not read the guest's architecture (uname exit 127): uname: not found",
+			transient: true,
 		});
 	});
-	it("a failing exec is unavailable, not a throw", async () => {
+	it("a failing exec is unavailable and transient, not a throw", async () => {
 		const r = await verifyAgyBinary(async () => {
 			throw new Error("guest gone");
 		});
-		expect(r).toEqual({ available: false, reason: "could not check the agy binary: guest gone" });
+		expect(r).toEqual({
+			available: false,
+			reason: "could not check the agy binary: guest gone",
+			transient: true,
+		});
+	});
+	it("a digest mismatch is not transient", async () => {
+		const bad = await verifyAgyBinary(execWith("aarch64", "0".repeat(128)).exec);
+		expect(bad).not.toHaveProperty("transient");
 	});
 });
 

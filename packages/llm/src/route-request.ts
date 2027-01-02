@@ -202,7 +202,8 @@ export class RouteRequest {
 	}
 
 	recordRouteFailure(id: string, info: { errorKind: RouteErrorKind; retryAfterMs?: number }): void {
-		if (!this.isCurrent(id)) {
+		// No backoff for a capacity failure (R-ET56); a trial it held is released.
+		if (info.errorKind === "capacity" || !this.isCurrent(id)) {
 			this.releaseRouteTrial(id);
 			return;
 		}

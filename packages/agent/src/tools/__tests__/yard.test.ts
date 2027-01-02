@@ -348,6 +348,57 @@ describe("createYardTool", () => {
 		expect(JSON.parse(raw).result).toEqual({ label: "bug", confidence: 0.9 });
 	});
 
+	it("passes the schema to the backend as outputSchema on every attempt, and none without a schema (R-ET12)", async () => {
+		const seen: Array<ChatParams["outputSchema"]> = [];
+		const schema = {
+			type: "object",
+			properties: { label: { type: "string" } },
+			required: ["label"],
+		};
+		ctx.modelRouter = makeRouter(
+			{
+				"test-model": textBackend((params) => {
+					seen.push(params.outputSchema);
+					return seen.length === 1 ? "not json" : '{"label": "bug"}';
+				}),
+			},
+			"test-model",
+		);
+		const raw = await invoke({
+			program: `function* main(input) {
+				const typed = yield infer("test-model", { prompt: "Classify.", schema: input.schema });
+				const plain = yield infer("test-model", { prompt: "Say hi." });
+				return { typed, plain };
+			}`,
+			input: { schema },
+		});
+		// Native validation and the repair re-ask are unchanged: two typed attempts.
+		expect(JSON.parse(raw).result.typed).toEqual({ label: "bug" });
+		expect(seen).toEqual([schema, schema, undefined]);
+	});
+
+	it("sends no outputSchema for a schema that is not a plain object (R-ET12)", async () => {
+		const seen: Array<ChatParams["outputSchema"]> = [];
+		ctx.modelRouter = makeRouter(
+			{
+				"test-model": textBackend((params) => {
+					seen.push(params.outputSchema);
+					return "true";
+				}),
+			},
+			"test-model",
+		);
+		await invoke({
+			program: `function* main() {
+				const a = yield infer("test-model", { prompt: "x", schema: true });
+				const b = yield infer("test-model", { prompt: "x", schema: [1] });
+				return { a, b };
+			}`,
+		});
+		expect(seen).toHaveLength(2);
+		expect(seen).toEqual([undefined, undefined]);
+	});
+
 	it("fails the infer() effect once schema repair attempts are exhausted, with a raw excerpt", async () => {
 		const prompts: string[] = [];
 		ctx.modelRouter = makeRouter(

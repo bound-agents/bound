@@ -8,6 +8,7 @@
  * never in argv, and failures report exit codes only, never output (R-ET169).
  */
 import type { UnkernelExecResult } from "@bound/sandbox";
+import type { AgyLayerFile } from "../agy-guest/guest";
 import {
 	AGY_PERSISTENT_LAYER_ROOT,
 	type AgyLayerPaths,
@@ -251,6 +252,37 @@ export class AgyLoginController {
 	/** Delete every copy on this host's data disk. */
 	sweep(): Promise<void> {
 		return this.serial(() => sweepAgyLogin(this.options.exec, this.layerRoot));
+	}
+
+	/**
+	 * The login as files for a one-off call's new ephemeral layer, owner-only
+	 * (R-ET13, R-ET65). The guest writes them before the harness starts; a
+	 * sign-out stops every harness and sweeps every layer, this one included
+	 * (R-ET69). The leader only. The bytes stay opaque base64 end to end (R-ET63).
+	 *
+	 * `verify` throws when a sign-out, tombstone, or leadership loss came after
+	 * the files were taken (R-ET61, R-ET69): the caller runs it once the harness
+	 * has started and before it sends the prompt, since the stop and sweep may
+	 * have run while the start waited for guest memory.
+	 */
+	oneOffLoginFiles(): { files: AgyLayerFile[]; verify: () => void } {
+		if (!this.leader) throw new Error("only the Antigravity leader holds the login");
+		const epoch = this.epoch;
+		const login = this.options.readLogin();
+		if (login === null) throw new AgySignedOutError();
+		const bundle = decodeAgyLogin(login);
+		const files = AGY_LOGIN_FILES.map((file) => ({
+			path: `${GEMINI}/${file}`,
+			content: bundle[file],
+			encoding: "base64" as const,
+			mode: "0600" as const,
+		}));
+		return {
+			files,
+			verify: () => {
+				if (this.stale(epoch)) throw this.staleError(epoch);
+			},
+		};
 	}
 
 	/** After lost or given-up leadership: open turns end, harnesses stop, copies go (R-ET60, R-ET61). */

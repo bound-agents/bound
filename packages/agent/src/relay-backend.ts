@@ -73,6 +73,7 @@ export function createRelayBackend(
 			if (params.cache_ttl !== undefined) payload.cache_ttl = params.cache_ttl;
 			if (params.fallback_policy !== undefined) payload.fallback_policy = params.fallback_policy;
 			if (params.fallback_models !== undefined) payload.fallback_models = params.fallback_models;
+			if (params.outputSchema !== undefined) payload.output_schema = params.outputSchema;
 
 			const stream$ = createRelayStream$(
 				deps,

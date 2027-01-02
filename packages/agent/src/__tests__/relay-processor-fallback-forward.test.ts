@@ -202,3 +202,60 @@ describe("RelayProcessor - fallback chain forwarding (R-RT18)", () => {
 		expect(params?.fallback_models).toBeUndefined();
 	});
 });
+
+describe("RelayProcessor - output schema forwarding (R-ET12)", () => {
+	async function served(extra: Record<string, unknown>): Promise<ChatParams | undefined> {
+		const backend = new CaptureBackend();
+		const router = new ModelRouter(
+			new Map<string, LLMBackend>([["test-model", backend]]),
+			"test-model",
+		);
+		const processor = new RelayProcessor(
+			db,
+			"target-site",
+			new Map(),
+			router,
+			createMockLogger(),
+			createMockEventBus(),
+		);
+		const streamId = randomUUID();
+		insertDurableInference({
+			id: randomUUID(),
+			streamId,
+			payload: JSON.stringify({
+				threadId: "thread-schema",
+				model: "test-model",
+				segments: [{ kind: "inline", message: { role: "user", content: "Hello" } }],
+				nowMs: 0,
+				timeout_ms: 5000,
+				...extra,
+			}),
+		});
+		const handle = processor.start(10);
+		await waitFor(
+			() =>
+				(
+					db
+						.query(
+							"SELECT COUNT(*) as n FROM durable_work WHERE stream_id = ? AND kind = 'stream_end'",
+						)
+						.get(streamId) as { n: number } | null
+				)?.n > 0,
+			{ message: "stream_end not written" },
+		);
+		handle.stop();
+		return backend.capturedParams[0];
+	}
+
+	it("hands the relayed output_schema to the executing backend as outputSchema", async () => {
+		const schema = { type: "object", required: ["label"] };
+		const params = await served({ output_schema: schema });
+		expect(params?.outputSchema).toEqual(schema);
+	});
+
+	it("leaves outputSchema undefined when the request has none", async () => {
+		const params = await served({});
+		expect(params).toBeDefined();
+		expect(params?.outputSchema).toBeUndefined();
+	});
+});

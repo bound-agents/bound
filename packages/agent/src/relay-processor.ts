@@ -4727,6 +4727,8 @@ export class RelayProcessor {
 					// the driver compares against its own endpoint, not a backend model.
 					fallback_policy: payload.fallback_policy,
 					fallback_models: payload.fallback_models,
+					// R-ET12: the answer's schema, for a harness that takes one.
+					...(payload.output_schema !== undefined && { outputSchema: payload.output_schema }),
 					resolveFileRef: createFileRefResolver(this.db, {
 						threadId: payload.threadId,
 						taskId: payload.taskId,

@@ -357,15 +357,20 @@ export function assertAgyLayerFilePath(path: string): void {
  * Writes stdin to `path` in the layer's upper directory with `mode`, so the
  * namespace sees Bound's file there (harness settings, a custom agent, a
  * login copy). Each directory on the way, and the file, must not be a symbolic
- * link; missing directories are made one at a time.
+ * link; missing directories are made one at a time. With `base64`, stdin is
+ * base64 of the bytes and is written decoded.
  */
 export function agyWriteLayerFileScript(
 	paths: AgyLayerPaths,
 	path: string,
 	mode: AgyLayerFileMode = "0444",
+	encoding: "utf8" | "base64" = "utf8",
 ): string {
 	assertAgyLayerFilePath(path);
 	assertAgyLayerFileMode(mode);
+	if (encoding !== "utf8" && encoding !== "base64") {
+		throw new Error(`invalid harness layer file encoding ${JSON.stringify(encoding)}`);
+	}
 	const segments = path.slice(1).split("/");
 	const dirs = [paths.upper];
 	for (const s of segments.slice(0, -1)) dirs.push(`${dirs.at(-1)}/${s}`);
@@ -375,7 +380,7 @@ export function agyWriteLayerFileScript(
 		...dirs.map((d) => `[ ! -L '${d}' ] || exit 1; [ -d '${d}' ] || mkdir '${d}'`),
 		`[ ! -L '${target}' ] || exit 1`,
 		`rm -f '${target}'`,
-		`cat > '${target}'`,
+		encoding === "base64" ? `base64 -d > '${target}'` : `cat > '${target}'`,
 		`chmod ${mode} '${target}'`,
 	].join("\n");
 }

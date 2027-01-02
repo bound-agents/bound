@@ -259,6 +259,10 @@ export function isRateLimitStatus(
  *   half-open recovery keeps running (R-RT13).
  * - `transport`  — no HTTP status but a known transient transport signature
  *   (socket reset, TLS/DNS, relay timeout).
+ * - `capacity`   — the route's own host had no room for the call before any
+ *   prompt was sent (an Antigravity start that found no guest memory, R-ET56).
+ *   The attempt fails on this route and may fail over, but the route never
+ *   backs off: route health ignores this kind.
  * - `server`     — any 5xx, or any other non-transport fault.
  *
  * `unknown` is reserved for a genuinely unclassifiable shape; in practice every
@@ -272,6 +276,7 @@ export type RouteErrorClassification =
 	| "driver_bug"
 	| "server"
 	| "transport"
+	| "capacity"
 	| "unknown";
 
 /** Gateway/provider wording for an oversized request body (no status attached). */
@@ -314,7 +319,18 @@ export function isContextLengthExceededError(error: unknown): boolean {
 	return messages.some(isContextLengthText);
 }
 
+/**
+ * A start that found no guest memory (R-ET56): it names the reason and opts
+ * out of backoff. Matched by shape, since the error class lives in the agent.
+ */
+function isNoBackoffCapacityError(error: unknown): boolean {
+	if (typeof error !== "object" || error === null) return false;
+	const { reason, backoff } = error as { reason?: unknown; backoff?: unknown };
+	return reason === "guest_memory" && backoff === false;
+}
+
 export function classifyRouteError(error: unknown): RouteErrorClassification {
+	if (isNoBackoffCapacityError(error)) return "capacity";
 	// Model output quoted by a parse failure can contain any limit wording.
 	// `mapError` marks a message that only repeats limit wording (#984).
 	const message =

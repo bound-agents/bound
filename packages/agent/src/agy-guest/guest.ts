@@ -145,6 +145,8 @@ export interface AgyLayerFile {
 	/** Absolute path as the namespace sees it; never under `/opt/agy`. */
 	path: string;
 	content: string;
+	/** `base64`: `content` is base64 of the file's bytes, written decoded (R-ET63). Default `utf8`. */
+	encoding?: "utf8" | "base64";
 	/** Default `0444`; `0600` for a file the harness rewrites, such as a login copy. */
 	mode?: AgyLayerFileMode;
 }
@@ -264,7 +266,10 @@ export class AgyHarnessGuest {
 		await this.run(agyPrepareLayerScript(paths, ephemeral), agentsMd);
 		if (existing) return existing;
 		for (const file of files)
-			await this.run(agyWriteLayerFileScript(paths, file.path, file.mode), file.content);
+			await this.run(
+				agyWriteLayerFileScript(paths, file.path, file.mode, file.encoding),
+				file.content,
+			);
 		const argv = agyHolderArgv(paths);
 		// nsenter enters the namespace's working directory; `/` exists in every namespace.
 		const holder = await this.executor.spawn(argv.file, argv.args, { cwd: "/" });

@@ -378,6 +378,13 @@ export interface ChatParams {
 	 * configuration ignore this field.
 	 */
 	cache_ttl?: string;
+	/**
+	 * JSON schema the answer must conform to (R-ET12). A route whose harness
+	 * takes a schema is given it; every other driver ignores it, since the
+	 * caller also states the schema in the prompt, checks the answer, and
+	 * retries as it does on any route. Crosses the relay as `output_schema`.
+	 */
+	outputSchema?: Record<string, unknown>;
 }
 
 export type LLMMessage = {

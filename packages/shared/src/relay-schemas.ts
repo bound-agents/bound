@@ -704,6 +704,10 @@ export const inferenceRequestPayloadSchema = z.object({
 		})
 		.optional(),
 	fallback_models: z.array(z.string()).optional(),
+	// Mirrors ChatParams.outputSchema (R-ET12, §4.3): the JSON schema of the
+	// answer. The prompt still states it, so an older host that ignores the
+	// field returns an answer the caller can check.
+	output_schema: z.record(z.string(), z.unknown()).optional(),
 	/**
 	 * A relayed decision call (`decide()`): the shared `state` plus the question
 	 * map. When present the executing host calls its decision backend instead

@@ -15,12 +15,16 @@ import { type AgyTimers, realAgyTimers } from "../agy-guest/memory";
 /** The slice of the guest's `exec` the check needs. */
 type GuestExec = (command: string) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
 
-export type AgyAvailability = { available: true } | { available: false; reason: string };
+export type AgyAvailability =
+	| { available: true }
+	/** `transient`: the check itself failed (guest exec or read), so a later check may pass. */
+	| { available: false; reason: string; transient?: true };
 
 /**
  * Checks the guest's `agy` binary against the digest this release declares
  * for the guest's architecture. Any mismatch or failure makes the provider
- * unavailable with a reason; it never throws (R-ET26).
+ * unavailable with a reason; it never throws (R-ET26). A failure to run the
+ * check is marked `transient`; a mismatch or an undeclared arch is not.
  */
 export async function verifyAgyBinary(exec: GuestExec): Promise<AgyAvailability> {
 	try {
@@ -29,18 +33,27 @@ export async function verifyAgyBinary(exec: GuestExec): Promise<AgyAvailability>
 			return {
 				available: false,
 				reason: `could not read the guest's architecture (uname exit ${uname.exitCode}): ${uname.stderr.trim()}`,
+				transient: true,
 			};
 		}
 		const arch = agyArchFromUname(uname.stdout);
 		const sum = await exec(`sha512sum '${AGY_BINARY_PATH}'`);
 		if (sum.exitCode !== 0) {
-			return { available: false, reason: `the agy binary could not be read: ${sum.stderr.trim()}` };
+			return {
+				available: false,
+				reason: `the agy binary could not be read: ${sum.stderr.trim()}`,
+				transient: true,
+			};
 		}
 		const check = checkAgyBinaryDigest(arch, sum.stdout.trim().split(/\s+/)[0] ?? "");
 		return check.ok ? { available: true } : { available: false, reason: check.reason };
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
-		return { available: false, reason: `could not check the agy binary: ${message}` };
+		return {
+			available: false,
+			reason: `could not check the agy binary: ${message}`,
+			transient: true,
+		};
 	}
 }
 

@@ -358,3 +358,61 @@ describe("AgyLoginController", () => {
 		expect(order.at(-1)).toBe("sweep");
 	});
 });
+
+describe("one-off login files (R-ET13, R-ET63, R-ET65)", () => {
+	it("gives the leader both login files as owner-only opaque base64 under ~/.gemini", () => {
+		const { c } = controller();
+		c.becameLeader();
+		expect(c.oneOffLoginFiles().files).toEqual([
+			{
+				path: "/root/.gemini/antigravity-cli/antigravity-oauth-token-unified",
+				content: SECRET_A,
+				encoding: "base64",
+				mode: "0600",
+			},
+			{
+				path: "/root/.gemini/antigravity-cli/antigravity-oauth-token-unified-session",
+				content: SECRET_B,
+				encoding: "base64",
+				mode: "0600",
+			},
+		]);
+	});
+
+	it("passes bytes that are not text through unchanged", () => {
+		const binary = Buffer.from([0xff, 0xfe]).toString("base64");
+		const { c } = controller({
+			login: encodeAgyLogin({
+				"antigravity-cli/antigravity-oauth-token-unified": binary,
+				"antigravity-cli/antigravity-oauth-token-unified-session": SECRET_B,
+			}),
+		});
+		c.becameLeader();
+		expect(c.oneOffLoginFiles().files[0]?.content).toBe(binary);
+	});
+
+	it("refuses a follower and a signed-out host", () => {
+		expect(() => controller().c.oneOffLoginFiles()).toThrow(/leader/);
+		const signedOut = controller({ login: null }).c;
+		signedOut.becameLeader();
+		expect(() => signedOut.oneOffLoginFiles()).toThrow(AgySignedOutError);
+	});
+
+	it("verify passes while nothing changed, and throws after a sign-out or leadership loss", async () => {
+		const { c, releaseTurns } = controller();
+		c.becameLeader();
+		const fresh = c.oneOffLoginFiles();
+		expect(() => fresh.verify()).not.toThrow();
+		await c.signOut();
+		expect(() => fresh.verify()).toThrow(AgySignedOutError);
+
+		const other = controller();
+		other.c.becameLeader();
+		const taken = other.c.oneOffLoginFiles();
+		const lost = other.c.onLeadershipLost();
+		expect(() => taken.verify()).toThrow(/leader/);
+		other.releaseTurns();
+		await lost;
+		releaseTurns();
+	});
+});
