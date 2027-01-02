@@ -19,6 +19,11 @@ export type {
 } from "./catalog/resolve-metadata";
 export { AnthropicDriver } from "./drivers/anthropic";
 export {
+	AgyAcpClient,
+	type AgyAppliedSettings,
+	type AgyEvent,
+} from "./drivers/antigravity/acp-client";
+export {
 	type AgyPrintOutcome,
 	type AgyPrintUsage,
 	classifyAgyPrintOutput,
