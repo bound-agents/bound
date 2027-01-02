@@ -12,6 +12,21 @@ export { MainAgentLoop } from "./agent-loop";
 export { createFileRefResolver, extractAssistantText } from "./agent-loop-utils";
 export { loadAgentName } from "./agent-name";
 export {
+	type AgyLoginGuestHost,
+	agyLoginHarnesses,
+	agySignInGuest,
+} from "./agy-login/guest-adapter";
+export { AgyLoginController } from "./agy-login/login";
+export { subscribeAgyLoginTombstone } from "./agy-login/tombstone-listener";
+export { AgyQuotaPoller, verifyAgyBinary } from "./agy-provider/availability";
+export {
+	type AgyElectedService,
+	type AgyElection,
+	AgyHostService,
+	type AgyOAuthDeps,
+} from "./agy-provider/service";
+export { AgyKillGate } from "./agy-turn/cancel";
+export {
 	AuxAgentLoop,
 	deliverPendingAuxNotifications,
 	listRunningAuxLoopThreadIds,
