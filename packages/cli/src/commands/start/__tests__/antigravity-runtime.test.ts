@@ -10,7 +10,13 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgyGuestExecutor } from "@bound/agent";
-import { applySchema } from "@bound/core";
+import {
+	applyMetricsSchema,
+	applySchema,
+	insertRow,
+	setChangelogEventBus,
+	updateRow,
+} from "@bound/core";
 import type { UnkernelExecResult, UnkernelExecutorOptions } from "@bound/sandbox";
 import { createLogger, TypedEventEmitter } from "@bound/shared";
 import {
@@ -59,7 +65,12 @@ function tombstoneLogin(db: Database): void {
 
 function setup(
 	backends: Array<{ id: string; provider: string }> = [],
-	opts: { dataDiskPath?: string; beforeCreate?: (db: Database) => void } = {},
+	opts: {
+		dataDiskPath?: string;
+		beforeCreate?: (db: Database) => void;
+		/** Awaited before each guest command runs. */
+		beforeExec?: (command: string) => Promise<void>;
+	} = {},
 ) {
 	const db = new Database(":memory:");
 	applySchema(db);
@@ -68,6 +79,8 @@ function setup(
 		created: 0,
 		disposed: 0,
 		execs: [] as string[],
+		/** Guest commands run after a dispose: each would boot a fresh VM. */
+		execsAfterDispose: [] as string[],
 		options: null as UnkernelExecutorOptions | null,
 	};
 	const createExecutor = (options: UnkernelExecutorOptions): AgyGuestExecutor => {
@@ -79,6 +92,8 @@ function setup(
 			warm: true,
 			setNetwork: async () => {},
 			exec: async (command) => {
+				await opts.beforeExec?.(command);
+				if (executor.disposed > 0) executor.execsAfterDispose.push(command);
 				executor.execs.push(command);
 				return ok();
 			},
@@ -98,11 +113,12 @@ function setup(
 		stopped: boolean;
 	}[] = [];
 	const config = { backends };
+	const bus = new TypedEventEmitter();
 	const deps: AntigravityRuntimeDeps = {
 		appContext: {
 			db,
 			siteId: SITE,
-			eventBus: new TypedEventEmitter(),
+			eventBus: bus,
 			logger: createLogger("@bound/cli", "test"),
 		},
 		getModelBackends: () => config,
@@ -141,7 +157,7 @@ function setup(
 	};
 	const rt = createAntigravityRuntime(deps);
 	runtimes.push(rt);
-	return { db, rt, relay, executor, elections, config };
+	return { db, rt, relay, executor, elections, config, bus };
 }
 
 describe("isAntigravityCandidate (R-ET57)", () => {
@@ -253,6 +269,95 @@ describe("createAntigravityRuntime", () => {
 		await settle();
 		expect(s.executor.created).toBe(1);
 		expect(s.executor.execs.length).toBeGreaterThan(0);
+	});
+
+	describe("erasures (R-ET112)", () => {
+		const NOW = "2027-01-02T00:00:00.000Z";
+		/** A session turn on this host and a redaction of its thread's message, announced on the bus. */
+		function redact(s: ReturnType<typeof setup>): void {
+			setChangelogEventBus(s.bus);
+			cleanups.push(() => setChangelogEventBus(null));
+			applyMetricsSchema(s.db);
+			insertRow(
+				s.db,
+				"messages",
+				{
+					id: "m-1",
+					thread_id: "t-1",
+					role: "user",
+					content: "hello",
+					created_at: NOW,
+					modified_at: NOW,
+					host_origin: SITE,
+					deleted: 0,
+				} as never,
+				SITE,
+			);
+			s.db.run(
+				"INSERT INTO turns (id, thread_id, model_id, tokens_in, tokens_out, created_at, host_origin, session_id, deleted) VALUES ('turn-1', 't-1', 'm', 0, 0, ?, ?, 's-1', 0)",
+				[NOW, SITE],
+			);
+			updateRow(s.db, "messages", "m-1", { content: "[redacted]" } as never, SITE);
+		}
+
+		it("boots no guest for an erasure when no guest or data disk ever existed here", async () => {
+			const s = setup();
+			await s.rt.start();
+			redact(s);
+			await settle();
+			expect(s.executor.created).toBe(0);
+		});
+
+		it("starts the guest and lists the thread's ledgers when the data disk exists", async () => {
+			const disk = join(tempDir(), "antigravity.kwdata");
+			writeFileSync(disk, "");
+			const s = setup([], { dataDiskPath: disk });
+			await s.rt.start();
+			redact(s);
+			await settle();
+			expect(s.executor.created).toBe(1);
+			expect(s.executor.execs.some((c) => c.includes("/t-1/ledgers"))).toBe(true);
+		});
+
+		it("stops listening at stop", async () => {
+			const disk = join(tempDir(), "antigravity.kwdata");
+			writeFileSync(disk, "");
+			const s = setup([], { dataDiskPath: disk });
+			await s.rt.start();
+			await s.rt.stop();
+			redact(s);
+			await settle();
+			expect(s.executor.created).toBe(0);
+		});
+
+		it("a stop during an erasure runs no guest command after the guest is disposed", async () => {
+			const disk = join(tempDir(), "antigravity.kwdata");
+			writeFileSync(disk, "");
+			let release = () => {};
+			const gate = new Promise<void>((r) => (release = r));
+			let reached = false;
+			const s = setup([], {
+				dataDiskPath: disk,
+				beforeExec: async () => {
+					reached = true;
+					await gate;
+				},
+			});
+			await s.rt.start();
+			redact(s);
+			await settle();
+			// The erasure is starting the guest, its first command held.
+			expect(reached).toBe(true);
+			const stopping = s.rt.stop();
+			await settle();
+			release();
+			await stopping;
+			await settle();
+			expect(s.executor.disposed).toBe(1);
+			expect(s.executor.created).toBe(1);
+			expect(s.executor.execsAfterDispose).toEqual([]);
+			expect(s.executor.execs.some((c) => c.includes("/t-1/ledgers"))).toBe(false);
+		});
 	});
 });
 

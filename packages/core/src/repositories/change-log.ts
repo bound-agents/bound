@@ -154,3 +154,27 @@ export function listChangeLogEntriesAfterHlcForPeer<T>(
 			.limit(limit),
 	) as T[];
 }
+
+/**
+ * The row as the entry before `beforeHlc` logged it, from any author: the state an
+ * erasure listener compares a write against (#1085 R-ET112). Rides the
+ * `(table_name, row_id, hlc)` index.
+ */
+export function findChangeForRowBeforeHlc(
+	db: Database,
+	tableName: string,
+	rowId: string,
+	beforeHlc: string,
+): { row_data: string } | null {
+	return getOne(
+		db,
+		queryBuilder
+			.selectFrom("change_log")
+			.select(["row_data"])
+			.where("table_name", "=", tableName)
+			.where("row_id", "=", rowId)
+			.where("hlc", "<", beforeHlc)
+			.orderBy("hlc", "desc")
+			.limit(1),
+	);
+}

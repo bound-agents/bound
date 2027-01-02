@@ -20,6 +20,7 @@ import {
 	agyLoginBundleTexts,
 	createAgyWakeHandler,
 	type RelayProcessor,
+	subscribeAgyErasures,
 } from "@bound/agent";
 import {
 	ANTIGRAVITY_LOGIN_CREDENTIAL_ID,
@@ -242,6 +243,9 @@ export function createAntigravityRuntime(deps: AntigravityRuntimeDeps): Antigrav
 	});
 
 	const bridges = new WeakMap<object, { bridge: AgyBridge; token: string }>();
+	/** R-ET112: erasures reach this host whether or not it leads; a host that never held a session boots nothing. */
+	let erasures: ReturnType<typeof subscribeAgyErasures> | null = null;
+	const mayHoldSessions = () => executor.created || existsSync(deps.guestOptions.dataDiskPath);
 	const wakeHandler = createAgyWakeHandler({
 		db,
 		siteId,
@@ -272,6 +276,7 @@ export function createAntigravityRuntime(deps: AntigravityRuntimeDeps): Antigrav
 				listener.stop();
 			};
 		},
+		sessionAffected: (threadId) => erasures?.sessionAffected(threadId) ?? false,
 		logger,
 	});
 	wake = wakeHandler;
@@ -300,6 +305,15 @@ export function createAntigravityRuntime(deps: AntigravityRuntimeDeps): Antigrav
 		isCandidate,
 		start: async () => {
 			deps.relayProcessor.setExternalTurnProvider(turnProvider);
+			erasures ??= subscribeAgyErasures({
+				db,
+				siteId,
+				eventBus: deps.appContext.eventBus,
+				guest,
+				mayHoldSessions,
+				runningTurn: (threadId) => wakeHandler.runningTurn(threadId),
+				logger,
+			});
 			await service.start();
 		},
 		reconcileCandidacy: () => service.reconcileCandidacy(),
@@ -309,6 +323,8 @@ export function createAntigravityRuntime(deps: AntigravityRuntimeDeps): Antigrav
 			stopped = true;
 			deps.relayProcessor.setExternalTurnProvider(null);
 			try {
+				// In-flight erasures stop before the guest goes, so none boots a VM after it.
+				await erasures?.stop();
 				await service.stop();
 			} finally {
 				try {

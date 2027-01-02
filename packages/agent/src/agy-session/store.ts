@@ -128,6 +128,67 @@ export class AgySessionStore {
 	}
 
 	/**
+	 * Deletes the session (R-ET112): its ledger first, so a deletion that fails
+	 * part way still leaves nothing to resume, then the session's database and
+	 * its `-wal` and `-shm` files in the layer's upper copy. No directory on the
+	 * way may be a symbolic link; a missing one means there is nothing to delete.
+	 */
+	async deleteSession(sessionId: string): Promise<void> {
+		const file = this.ledgerFile(sessionId);
+		const dir = this.ledgerDir();
+		const steps = ["root", ".gemini", "antigravity-cli", "conversations"];
+		const guards: string[] = [`[ ! -L '${this.paths.upper}' ] || exit 1`];
+		let at = this.paths.upper;
+		guards.push(`[ -d '${at}' ] || exit 0`);
+		for (const step of steps) {
+			at = `${at}/${step}`;
+			guards.push(`[ ! -L '${at}' ] || exit 1`, `[ -d '${at}' ] || exit 0`);
+		}
+		const db = `${at}/${sessionId}.db`;
+		await this.run(
+			`deleting session ${sessionId}`,
+			[
+				"set -eu",
+				`[ ! -L '${this.paths.dir}' ] || exit 1`,
+				`[ ! -L '${dir}' ] || exit 1`,
+				`rm -f -- '${file}'`,
+				...guards,
+				`rm -f -- '${db}' '${db}-wal' '${db}-shm' '${db}-journal'`,
+			].join("\n"),
+		);
+	}
+
+	/**
+	 * Every session of the layer that has a ledger file, with the ledger or null
+	 * when it cannot be trusted. Throws when the listing itself cannot be trusted.
+	 */
+	async listLedgers(): Promise<{ sessionId: string; ledger: AgySessionLedger | null }[]> {
+		const dir = this.ledgerDir();
+		const r = await this.exec.exec(
+			[
+				`[ ! -L '${this.paths.dir}' ] && [ ! -L '${dir}' ] || exit 3`,
+				`[ -d '${dir}' ] || exit 0`,
+				`for f in '${dir}'/*.json; do`,
+				'\t[ -f "$f" ] && [ ! -L "$f" ] && basename -- "$f" .json',
+				"done",
+				"exit 0",
+			].join("\n"),
+		);
+		if (r.exitCode !== 0) throw new Error(`listing the ledgers failed (exit ${r.exitCode})`);
+		const ids = [
+			...new Set(
+				r.stdout
+					.split("\n")
+					.map((s) => s.trim())
+					.filter((s) => SESSION_ID.test(s)),
+			),
+		].sort();
+		const out: { sessionId: string; ledger: AgySessionLedger | null }[] = [];
+		for (const sessionId of ids) out.push({ sessionId, ledger: await this.readLedger(sessionId) });
+		return out;
+	}
+
+	/**
 	 * Writes a rendered session where the harness loads it, then its ledger
 	 * (R-ET91, R-ET106). An earlier ledger of the ID goes first, so a write that
 	 * fails part way leaves nothing to resume from.

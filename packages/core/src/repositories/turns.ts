@@ -325,6 +325,24 @@ export function findLatestSessionTurnByThread(
 	return { ...row, session_id: row.session_id };
 }
 
+/** Threads with a turn on this host that names a harness session (R-ET112): whose layers may hold sessions. */
+export function listSessionThreadIdsByHost(db: Database, siteId: string): string[] {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("turns")
+			.select("thread_id")
+			.distinct()
+			.where("host_origin", "=", siteId)
+			.where("session_id", "is not", null)
+			.where("thread_id", "is not", null)
+			.where("deleted", "=", 0)
+			.orderBy("thread_id"),
+	)
+		.map((r) => r.thread_id)
+		.filter((t): t is string => typeof t === "string");
+}
+
 /**
  * Whether a finished turn of the thread after `after` (by `created_at`, then insertion
  * order) was served by a route other than `routeId`. A turn without a recorded route

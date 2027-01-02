@@ -684,4 +684,26 @@ describe("waitForOpenTurns", () => {
 		t.last().answer(0);
 		await done;
 	});
+
+	it("exposes the end of a thread's running turn, and null when none runs (R-ET112)", async () => {
+		const t = setup();
+		expect(t.handler.runningTurn(THREAD)).toBeNull();
+		const payload = wake();
+		const done = t.handler.start({ wakeId: "wake-1", payload, held: [claim("wake-1", payload)] });
+		await until(() => t.harnesses.length === 1 && t.last().prompts.length === 1);
+		const running = t.handler.runningTurn(THREAD);
+		expect(running).not.toBeNull();
+		expect(t.handler.runningTurn("thread-other")).toBeNull();
+		let ended = false;
+		void running?.then(() => {
+			ended = true;
+		});
+		await flush();
+		expect(ended).toBe(false);
+		t.last().answer(0);
+		await done;
+		await flush();
+		expect(ended).toBe(true);
+		expect(t.handler.runningTurn(THREAD)).toBeNull();
+	});
 });

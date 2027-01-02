@@ -229,3 +229,78 @@ describe.skipIf(process.platform === "win32")("AgySessionStore", () => {
 		expect(String(err)).not.toContain("cred-1");
 	});
 });
+
+describe.skipIf(process.platform === "win32")("AgySessionStore deletion (R-ET112)", () => {
+	async function twoSessions() {
+		const s = setup();
+		await s.store.writeRenderedSession(rendered("sess-1"), INFO);
+		await s.store.writeRenderedSession(rendered("sess-2"), INFO);
+		const conv = `${s.paths.upper}/${CONVERSATIONS}`;
+		for (const id of ["sess-1", "sess-2"]) {
+			writeFileSync(`${conv}/${id}.db-wal`, "wal");
+			writeFileSync(`${conv}/${id}.db-shm`, "shm");
+		}
+		return { ...s, conv };
+	}
+
+	it("deletes the session's ledger and its database files, and no other session's", async () => {
+		const { paths, store, conv } = await twoSessions();
+		await store.deleteSession("sess-1");
+		for (const f of ["sess-1.db", "sess-1.db-wal", "sess-1.db-shm"]) {
+			expect(existsSync(`${conv}/${f}`)).toBe(false);
+		}
+		expect(existsSync(`${paths.dir}/ledgers/sess-1.json`)).toBe(false);
+		for (const f of ["sess-2.db", "sess-2.db-wal", "sess-2.db-shm"]) {
+			expect(existsSync(`${conv}/${f}`)).toBe(true);
+		}
+		expect(await store.readLedger("sess-2")).not.toBeNull();
+	});
+
+	it("deleting a session that has no files succeeds", async () => {
+		const { store } = setup();
+		await store.deleteSession("sess-9");
+	});
+
+	it("refuses to delete through a linked directory, and removes the ledger first", async () => {
+		const { root, paths, store } = await twoSessions();
+		const elsewhere = join(root, "elsewhere");
+		mkdirSync(join(elsewhere, "antigravity-cli", "conversations"), { recursive: true });
+		writeFileSync(join(elsewhere, "antigravity-cli", "conversations", "sess-1.db"), "keep");
+		rmSync(`${paths.upper}/root/.gemini`, { recursive: true, force: true });
+		symlinkSync(elsewhere, `${paths.upper}/root/.gemini`);
+		await expect(store.deleteSession("sess-1")).rejects.toThrow("deleting session sess-1 failed");
+		expect(existsSync(join(elsewhere, "antigravity-cli", "conversations", "sess-1.db"))).toBe(true);
+		expect(await store.readLedger("sess-1")).toBeNull();
+	});
+
+	it("refuses a session ID that is not a plain path component", async () => {
+		const { store } = setup();
+		await expect(store.deleteSession("../x")).rejects.toThrow("invalid harness session ID");
+	});
+
+	it("lists every ledger of the layer, an unusable one as null", async () => {
+		const { paths, store } = await twoSessions();
+		writeFileSync(`${paths.dir}/ledgers/sess-3.json`, "{not json");
+		writeFileSync(`${paths.dir}/ledgers/sess-4.json.tmp`, "{}");
+		const listed = await store.listLedgers();
+		expect(listed.map((e) => [e.sessionId, e.ledger?.sessionId ?? null])).toEqual([
+			["sess-1", "sess-1"],
+			["sess-2", "sess-2"],
+			["sess-3", null],
+		]);
+	});
+
+	it("lists nothing for a layer without ledgers", async () => {
+		const { store } = setup();
+		expect(await store.listLedgers()).toEqual([]);
+	});
+
+	it("refuses to list a linked ledger directory", async () => {
+		const { root, paths, store } = setup();
+		mkdirSync(join(root, "planted"));
+		writeFileSync(join(root, "planted", "sess-1.json"), "{}");
+		mkdirSync(paths.dir, { recursive: true });
+		symlinkSync(join(root, "planted"), `${paths.dir}/ledgers`);
+		await expect(store.listLedgers()).rejects.toThrow("listing the ledgers");
+	});
+});

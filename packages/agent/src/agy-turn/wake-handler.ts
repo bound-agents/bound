@@ -526,6 +526,12 @@ export function createAgyWakeHandler(options: AgyWakeHandlerOptions) {
 			return active.size;
 		},
 
+		/** The end of the thread's running turn here, or null when none runs (R-ET112). */
+		runningTurn(threadId: string): Promise<void> | null {
+			const entry = byThread.get(threadId);
+			return entry ? entry.done.catch(() => {}) : null;
+		},
+
 		/** Settles once no turn runs here (`AgyLoginHarnesses.waitForOpenTurns`). */
 		async waitForOpenTurns(): Promise<void> {
 			while (active.size > 0) {
