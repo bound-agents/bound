@@ -3,6 +3,8 @@
  * the session can be resumed (R-ET107).
  */
 
+import type { RepeatedHashEntry } from "@bound/shared";
+
 /** One thread message a session holds. */
 export interface LedgerMessage {
 	id: string;
@@ -20,6 +22,13 @@ export interface AgySessionLedger {
 	 * when the renderer was not told which they are. A null list never resumes.
 	 */
 	repeated: string[] | null;
+	/**
+	 * Per repeated key, the text hashes (`hashRepeatedText`) of what the session
+	 * holds: `summary`/`title` for a thread, `value` for a memory, as on
+	 * `repeated.hashes` of an external wake. A key without an entry, or with an
+	 * entry that no longer matches the row, never resumes.
+	 */
+	repeatedHashes: Record<string, RepeatedHashEntry>;
 	credentialId: string;
 	fileReadScope: string;
 	identityHash: string;
@@ -43,6 +52,8 @@ export function ledgerFromRender(input: {
 	sessionId: string;
 	sources: readonly LedgerSource[];
 	repeated: RepeatedKeys;
+	/** Text hashes of the repeated keys; a key left out is never resumed. */
+	repeatedHashes?: Readonly<Record<string, RepeatedHashEntry>>;
 	credentialId: string;
 	fileReadScope: string;
 	identityHash: string;
@@ -59,6 +70,9 @@ export function ledgerFromRender(input: {
 		messages,
 		purgeRecords,
 		repeated: input.repeated.known ? [...input.repeated.keys] : null,
+		repeatedHashes: Object.fromEntries(
+			Object.entries(input.repeatedHashes ?? {}).map(([k, e]) => [k, { ...e }]),
+		),
 		credentialId: input.credentialId,
 		fileReadScope: input.fileReadScope,
 		identityHash: input.identityHash,
@@ -109,6 +123,15 @@ export type ResumeDecision =
 
 const nonEmpty = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 const stringList = (v: unknown): v is string[] => Array.isArray(v) && v.every(nonEmpty);
+const isHashEntry = (v: unknown): v is RepeatedHashEntry =>
+	typeof v === "object" &&
+	v !== null &&
+	!Array.isArray(v) &&
+	Object.entries(v).every(
+		([k, h]) => (k === "summary" || k === "title" || k === "value") && nonEmpty(h),
+	);
+const isHashMap = (v: unknown): v is Record<string, RepeatedHashEntry> =>
+	typeof v === "object" && v !== null && !Array.isArray(v) && Object.values(v).every(isHashEntry);
 
 /**
  * A ledger read back from disk may be missing, partial, or from an older
@@ -116,7 +139,7 @@ const stringList = (v: unknown): v is string[] => Array.isArray(v) && v.every(no
  * and hash is non-empty, and it holds at least one message: a render that
  * did not finish leaves the list empty.
  */
-function isValidLedger(v: unknown): v is AgySessionLedger {
+export function isValidLedger(v: unknown): v is AgySessionLedger {
 	if (typeof v !== "object" || v === null) return false;
 	const l = v as Record<string, unknown>;
 	if (!nonEmpty(l.sessionId) || !nonEmpty(l.credentialId) || !nonEmpty(l.fileReadScope))
@@ -124,6 +147,7 @@ function isValidLedger(v: unknown): v is AgySessionLedger {
 	if (!nonEmpty(l.identityHash)) return false;
 	if (!stringList(l.purgeRecords)) return false;
 	if (l.repeated !== null && !stringList(l.repeated)) return false;
+	if (!isHashMap(l.repeatedHashes)) return false;
 	if (!Array.isArray(l.messages) || l.messages.length === 0) return false;
 	return l.messages.every(
 		(m: unknown) =>

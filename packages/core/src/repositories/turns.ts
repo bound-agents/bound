@@ -289,3 +289,66 @@ export function findLatestTurnHostForThread(db: Database, threadId: string): str
 		throw err;
 	}
 }
+
+/** The thread's latest turn that names a harness session, finished or open (R-ET105, R-ET107). */
+export function findLatestSessionTurnByThread(
+	db: Database,
+	threadId: string,
+): {
+	session_id: string;
+	status: string | null;
+	host_origin: string | null;
+	route_id: string | null;
+	created_at: string;
+	seq: number;
+} | null {
+	const row = getOne(
+		db,
+		queryBuilder
+			.selectFrom("turns")
+			.select([
+				"session_id",
+				"status",
+				"host_origin",
+				"route_id",
+				"created_at",
+				sql<number>`rowid`.as("seq"),
+			])
+			.where("thread_id", "=", threadId)
+			.where("deleted", "=", 0)
+			.where("session_id", "is not", null)
+			.orderBy("created_at", "desc")
+			.orderBy(sql`rowid`, "desc")
+			.limit(1),
+	);
+	if (!row?.session_id) return null;
+	return { ...row, session_id: row.session_id };
+}
+
+/**
+ * Whether a finished turn of the thread after `after` (by `created_at`, then insertion
+ * order) was served by a route other than `routeId`. A turn without a recorded route
+ * counts as another route; an open turn counts as none (R-ET107, R-ET150).
+ */
+export function hasOtherRouteTurnSince(
+	db: Database,
+	threadId: string,
+	routeId: string,
+	after: { createdAt: string; seq: number },
+): boolean {
+	const row = getOne(
+		db,
+		queryBuilder
+			.selectFrom("turns")
+			.select("id")
+			.where("thread_id", "=", threadId)
+			.where("deleted", "=", 0)
+			.where(finishedTurn)
+			.where(
+				sql<boolean>`(created_at > ${after.createdAt} OR (created_at = ${after.createdAt} AND rowid > ${after.seq}))`,
+			)
+			.where(sql<boolean>`(route_id IS NULL OR route_id <> ${routeId})`)
+			.limit(1),
+	);
+	return row !== null;
+}

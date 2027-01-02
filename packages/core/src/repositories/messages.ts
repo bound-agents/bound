@@ -238,6 +238,23 @@ export function listMessagesByThread(db: Database, threadId: string): Message[] 
 	);
 }
 
+/** The thread's live purge records, whose content lists the purged message IDs (R-ET107). */
+export function listLivePurgeRecordsByThread(
+	db: Database,
+	threadId: string,
+): Array<{ id: string; content: string }> {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("messages")
+			.select(["id", "content"])
+			.where("thread_id", "=", threadId)
+			.where("role", "=", "purge")
+			.where("deleted", "=", 0),
+		threadId,
+	);
+}
+
 export function findLiveMessageByIdAndThread(
 	db: Database,
 	id: string,
