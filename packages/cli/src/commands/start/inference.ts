@@ -133,6 +133,35 @@ export interface InitInferenceOptions {
 	 * host (#1073). Omitted means ready.
 	 */
 	summaryRelayReady?: () => boolean;
+	/**
+	 * Builds the backend of an `antigravity` entry (#1085). Without it such an
+	 * entry reaches the provider factory, which refuses it. The host's
+	 * Antigravity runtime passes `createAntigravityBackendFactory`.
+	 */
+	createAntigravityBackend?: (config: {
+		id: string;
+		model: string;
+		logicalModel?: string;
+		contextWindow?: number;
+	}) => LLMBackend;
+}
+
+const ANTIGRAVITY_PROVIDER = "antigravity";
+
+/** The router's `createBackend` hook for `antigravity` entries; null for every other entry. */
+export function antigravityBackendHook(
+	create: InitInferenceOptions["createAntigravityBackend"],
+): ((config: BackendConfig) => LLMBackend | null) | undefined {
+	if (!create) return undefined;
+	return (config) =>
+		config.provider === ANTIGRAVITY_PROVIDER
+			? create({
+					id: config.id,
+					model: config.model ?? config.id,
+					...(config.logicalModel !== undefined && { logicalModel: config.logicalModel }),
+					...(config.contextWindow !== undefined && { contextWindow: config.contextWindow }),
+				})
+			: null;
 }
 
 /**
@@ -580,6 +609,10 @@ export function toRouterConfig(
 			maxOutputTokens: b.max_output_tokens,
 			systemPromptSuffix: b.system_prompt_suffix,
 			logicalModel: b.logical_model,
+			// R-ET1: the Antigravity route is always external; never read from configuration.
+			...((b as { provider: string }).provider === ANTIGRAVITY_PROVIDER && {
+				turnMode: "external" as const,
+			}),
 			cacheTtl: b.cache_ttl ?? defaults?.cache_ttl,
 			cacheWarming: b.cache_warming
 				? {
@@ -1477,10 +1510,12 @@ export async function initInference(
 	options?.registerCleanup?.(() => captureService.stop());
 	const refusalCapture = captureService.recorder;
 	try {
+		const createBackend = antigravityBackendHook(options?.createAntigravityBackend);
 		modelRouter = createModelRouter(routerConfig, {
 			logger: aiSdkFetchLogger,
 			siteId: appContext.siteId,
 			...(refusalCapture && { refusalCapture }),
+			...(createBackend && { createBackend }),
 		});
 		const ids = [...new Set(routerConfig.backends.map((b) => b.id))].join(", ");
 		appContext.logger.info(

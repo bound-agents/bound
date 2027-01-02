@@ -17,6 +17,7 @@ import {
 	type AgyBridgeTurn,
 	type AgyGuestExecutor,
 	AgyHarnessGuest,
+	AgyOneOffBackend,
 	type AgyTurnDispatcher,
 	agyGuestExecutorOptions,
 	agyLoginBundleTexts,
@@ -24,6 +25,8 @@ import {
 	type RelayProcessor,
 	redactAgySecrets,
 	subscribeAgyErasures,
+	sweepAgySessionsAtBoot,
+	verifyAgyBinary,
 } from "@bound/agent";
 import {
 	ANTIGRAVITY_LOGIN_CREDENTIAL_ID,
@@ -33,7 +36,14 @@ import {
 	type SealingKey,
 	type VaultKeyResolver,
 } from "@bound/core";
-import { type AgyModel, agyArgv, agyCommandEnv, type ModelRouter } from "@bound/llm";
+import {
+	type AgyModel,
+	agyArgv,
+	agyCommandEnv,
+	type LLMBackend,
+	LLMError,
+	type ModelRouter,
+} from "@bound/llm";
 import {
 	createUnkernelExecutor,
 	type UnkernelExecutorOptions,
@@ -100,6 +110,54 @@ export interface AntigravityRuntime {
 	/** After a network policy reload (R-ET43). */
 	applyNetworkPolicy: () => Promise<void>;
 	stop: () => Promise<void>;
+	/** What a one-off call's backend runs on: this host's guest, login, quota and digest check. */
+	oneOff: Pick<
+		ConstructorParameters<typeof AgyOneOffBackend>[0],
+		"guest" | "login" | "quota" | "verify"
+	>;
+}
+
+/** The entry of an `antigravity` backend that `initInference` hands over. */
+export interface AntigravityBackendEntry {
+	id: string;
+	model: string;
+	logicalModel?: string;
+	contextWindow?: number;
+}
+
+const AGY_PROVIDER = "antigravity";
+
+/**
+ * Builds the one-off backend of an `antigravity` entry (R-ET9). The router is
+ * built before the runtime exists, so each call reads the runtime then; until
+ * it runs, a call fails as unavailable and starts nothing.
+ */
+export function createAntigravityBackendFactory(
+	getRuntime: () => Pick<AntigravityRuntime, "oneOff"> | null,
+): (entry: AntigravityBackendEntry) => LLMBackend {
+	const deps = () => {
+		const rt = getRuntime();
+		if (!rt) throw new LLMError("Antigravity is not running on this host", AGY_PROVIDER, 503);
+		return rt.oneOff;
+	};
+	return (entry) =>
+		new AgyOneOffBackend({
+			model: entry.model,
+			...(entry.contextWindow !== undefined && { contextWindow: entry.contextWindow }),
+			guest: {
+				startHarness: (request) => deps().guest.startHarness(request),
+				endNamespace: (runId, opts) => deps().guest.endNamespace(runId, opts),
+			},
+			login: { oneOffLoginFiles: () => deps().login.oneOffLoginFiles() },
+			quota: { onFailure: () => getRuntime()?.oneOff.quota.onFailure() },
+			verify: async () => {
+				const rt = getRuntime();
+				if (!rt) {
+					return { available: false, reason: "the runtime is not running yet", transient: true };
+				}
+				return rt.oneOff.verify();
+			},
+		});
 }
 
 /** The harness guest's executor, created at its first command. */
@@ -252,7 +310,14 @@ export function createAntigravityRuntime(deps: AntigravityRuntimeDeps): Antigrav
 			}),
 		),
 	);
-	const guest = new AgyHarnessGuest({ executor });
+	// R-ET114: each boot completes pending erasures and drops unnamed sessions before any holder starts.
+	const guest: AgyHarnessGuest = new AgyHarnessGuest({
+		executor,
+		onBoot: async () => {
+			await sweepAgySessionsAtBoot(db, guest, siteId, { logger });
+		},
+	});
+	const verify = deps.verifyBinary ?? (() => verifyAgyBinary((command) => guest.exec(command)));
 	const now = deps.now ?? Date.now;
 
 	/** Models the harness advertised in a new session (R-ET27), by model ID. */
@@ -356,7 +421,7 @@ export function createAntigravityRuntime(deps: AntigravityRuntimeDeps): Antigrav
 		reportRateLimited,
 		// No guest has run here and no data disk exists: no login copy to sweep.
 		loginSweepNeeded: () => executor.created || existsSync(deps.guestOptions.dataDiskPath),
-		...(deps.verifyBinary && { verifyBinary: deps.verifyBinary }),
+		verifyBinary: verify,
 		...(deps.createElection && { createElection: deps.createElection }),
 	});
 
@@ -425,6 +490,7 @@ export function createAntigravityRuntime(deps: AntigravityRuntimeDeps): Antigrav
 	return {
 		wakeHandler,
 		oauthDeps: service.oauthDeps,
+		oneOff: { guest, login: service.login, quota: service.quota, verify },
 		isCandidate,
 		start: async () => {
 			deps.relayProcessor.setExternalTurnProvider(turnProvider);

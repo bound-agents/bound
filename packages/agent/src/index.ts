@@ -21,12 +21,14 @@ export {
 export { AgyLoginController } from "./agy-login/login";
 export { subscribeAgyLoginTombstone } from "./agy-login/tombstone-listener";
 export { AgyQuotaPoller, verifyAgyBinary } from "./agy-provider/availability";
+export { AgyOneOffBackend } from "./agy-provider/backend";
 export {
 	type AgyElectedService,
 	type AgyElection,
 	AgyHostService,
 	type AgyOAuthDeps,
 } from "./agy-provider/service";
+export { sweepAgySessionsAtBoot } from "./agy-session/boot-sweep";
 export { subscribeAgyErasures } from "./agy-session/erasure-listener";
 export { AgyKillGate } from "./agy-turn/cancel";
 export { agyLoginBundleTexts, redactAgySecrets } from "./agy-turn/redactor";

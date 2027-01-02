@@ -189,6 +189,42 @@ export class AgySessionStore {
 	}
 
 	/**
+	 * Every session database in the layer's upper copy, by session ID: each
+	 * regular `<id>.db` where the harness loads sessions. Throws when the listing
+	 * cannot be trusted, such as a link on the way.
+	 */
+	async listSessionFiles(): Promise<string[]> {
+		const steps = ["root", ".gemini", "antigravity-cli", "conversations"];
+		const guards: string[] = [
+			`[ ! -L '${this.paths.dir}' ] && [ ! -L '${this.paths.upper}' ] || exit 3`,
+			`[ -d '${this.paths.upper}' ] || exit 0`,
+		];
+		let at = this.paths.upper;
+		for (const step of steps) {
+			at = `${at}/${step}`;
+			guards.push(`[ ! -L '${at}' ] || exit 3`, `[ -d '${at}' ] || exit 0`);
+		}
+		const r = await this.exec.exec(
+			[
+				...guards,
+				`for f in '${at}'/*.db; do`,
+				'\t[ -f "$f" ] && [ ! -L "$f" ] && basename -- "$f" .db',
+				"done",
+				"exit 0",
+			].join("\n"),
+		);
+		if (r.exitCode !== 0) throw new Error(`listing the sessions failed (exit ${r.exitCode})`);
+		return [
+			...new Set(
+				r.stdout
+					.split("\n")
+					.map((s) => s.trim())
+					.filter((s) => SESSION_ID.test(s)),
+			),
+		].sort();
+	}
+
+	/**
 	 * Writes a rendered session where the harness loads it, then its ledger
 	 * (R-ET91, R-ET106). An earlier ledger of the ID goes first, so a write that
 	 * fails part way leaves nothing to resume from.

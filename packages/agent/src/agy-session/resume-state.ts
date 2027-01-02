@@ -35,7 +35,7 @@ export interface ResumeStateInput {
 }
 
 /** The message IDs a purge record targets; a malformed record hides nothing. */
-function purgeTargets(content: string): string[] {
+export function purgeTargets(content: string): string[] {
 	try {
 		const ids = (JSON.parse(content) as { target_ids?: unknown })?.target_ids;
 		return Array.isArray(ids) ? ids.filter((v): v is string => typeof v === "string") : [];
@@ -52,7 +52,7 @@ function purgeTargets(content: string): string[] {
  * a summary rewritten after a redaction of a message it covered is usable and
  * unmarked, yet no longer the text the session holds.
  */
-function isRepeatedKeyAffected(
+export function isRepeatedKeyAffected(
 	db: Database,
 	key: string,
 	recorded: RepeatedHashEntry | undefined,

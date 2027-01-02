@@ -618,6 +618,62 @@ describe("AgyHarnessGuest lifecycle", () => {
 		expect(count("max_user_namespaces")).toBe(3);
 	});
 
+	it("runs onBoot once per boot, after the ephemeral sweep and before any holder (R-ET114)", async () => {
+		const executor = new FakeExecutor();
+		const boots: string[] = [];
+		const guest = new AgyHarnessGuest({
+			executor,
+			timers: new FakeTimers(),
+			layerRoot: "/run/bound/agy-layers",
+			onBoot: async () => {
+				boots.push(executor.log.at(-1) ?? "");
+				executor.log.push("onBoot");
+			},
+		});
+		await Promise.all([guest.ensureStarted(), guest.ensureStarted()]);
+		expect(boots).toEqual([`exec:${agySweepScript("/run/bound/agy-layers")}`]);
+		await guest.startHarness({ runId: "t1", ephemeral: false, agentsMd: "", command: ["agy"] });
+		expect(boots).toHaveLength(1);
+		expect(executor.log.indexOf("onBoot")).toBeLessThan(executor.log.indexOf("spawn:unshare"));
+		executor.bootCount = 2;
+		await guest.ensureStarted();
+		expect(boots).toHaveLength(2);
+	});
+
+	it("fails the start when onBoot fails, and retries it at the next command", async () => {
+		const executor = new FakeExecutor();
+		let calls = 0;
+		const guest = new AgyHarnessGuest({
+			executor,
+			timers: new FakeTimers(),
+			layerRoot: "/run/bound/agy-layers",
+			onBoot: async () => {
+				calls++;
+				if (calls === 1) throw new Error("sweep failed");
+			},
+		});
+		await expect(
+			guest.startHarness({ runId: "t1", ephemeral: false, agentsMd: "", command: ["agy"] }),
+		).rejects.toThrow("sweep failed");
+		expect(executor.holders()).toHaveLength(0);
+		await guest.ensureStarted();
+		expect(calls).toBe(2);
+		await guest.ensureStarted();
+		expect(calls).toBe(2);
+	});
+
+	it("lists thread layers from the guest, dropping names that are not run IDs", async () => {
+		const { executor, guest } = setup();
+		executor.exec = async (command: string) => ({
+			stdout: command.includes("basename") ? "t-2\nt-1\nbad name\nt-1\n" : "",
+			stderr: "",
+			exitCode: 0,
+			timedOut: false,
+			aborted: false,
+		});
+		expect(await guest.listThreadLayers()).toEqual(["t-1", "t-2"]);
+	});
+
 	it("starts a harness in the thread's namespace with AGENTS.md from the request (R-ET44, R-ET47)", async () => {
 		const { executor, start } = setup();
 		await start("t1");

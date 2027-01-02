@@ -151,6 +151,7 @@ export class ModelRouter {
 	private readonly fetchByBackendId?: Map<string, typeof globalThis.fetch>;
 	private readonly siteId?: string;
 	private readonly refusalCapture?: RefusalCaptureRecorder;
+	private readonly createBackend?: (config: BackendConfig) => LLMBackend | null;
 	/**
 	 * An expanded backend id named by `model_backends.default` that the lineup
 	 * has not registered yet (see `buildRouterState`), plus the namespace entry
@@ -188,6 +189,7 @@ export class ModelRouter {
 			fetchByBackendId?: Map<string, typeof globalThis.fetch>;
 			siteId?: string;
 			refusalCapture?: RefusalCaptureRecorder;
+			createBackend?: (config: BackendConfig) => LLMBackend | null;
 		},
 		pendingDefault: { id: string; namespaceId: string } | null = null,
 	) {
@@ -206,6 +208,7 @@ export class ModelRouter {
 		this.fetchByBackendId = reloadContext?.fetchByBackendId;
 		this.siteId = reloadContext?.siteId;
 		this.refusalCapture = reloadContext?.refusalCapture;
+		this.createBackend = reloadContext?.createBackend;
 		this.pendingDefault = pendingDefault;
 		this.notReady =
 			notReady ??
@@ -236,6 +239,7 @@ export class ModelRouter {
 			this.fetchByBackendId,
 			this.siteId,
 			this.refusalCapture,
+			this.createBackend,
 		);
 		// Dispose readiness on superseded backends BEFORE reassigning so an
 		// in-flight lineup fetch holding the OLD registrar (bound to the same
@@ -1228,6 +1232,7 @@ function buildRouterState(
 	fetchByBackendId?: Map<string, typeof globalThis.fetch>,
 	siteId?: string,
 	refusalCapture?: RefusalCaptureRecorder,
+	createBackend?: (config: BackendConfig) => LLMBackend | null,
 ): RouterState {
 	// ModelRouter is a flat local route registry (R-RT1): one route per backend
 	// id, no same-id pooling. Same-model pooling across providers/hosts is
@@ -1242,7 +1247,9 @@ function buildRouterState(
 		const override = fetchByBackendId?.get(backendConfig.id);
 		// An explicit fetch override bypasses the logging fetch that records bodies.
 		const fetchOverride = override && refusalCapture ? tapRequestBodies(override) : override;
-		const created = createBackendFromConfig(backendConfig, logger, fetchOverride, siteId);
+		const created =
+			createBackend?.(backendConfig) ??
+			createBackendFromConfig(backendConfig, logger, fetchOverride, siteId);
 		// #802: opt-in capture of the refused attempt's request body.
 		const backend = refusalCapture
 			? withRefusalCapture(created, refusalCapture, {
@@ -1348,6 +1355,12 @@ export interface CreateModelRouterOptions {
 	 * request body through this recorder. Unset (the default) captures nothing.
 	 */
 	refusalCapture?: RefusalCaptureRecorder;
+	/**
+	 * Builds the backend of a config entry before the provider factory does; a
+	 * null return leaves the entry to `createBackendFromConfig`. Kept across
+	 * `reload()`. The host's Antigravity runtime builds its one-off backend here.
+	 */
+	createBackend?: (config: BackendConfig) => LLMBackend | null;
 }
 
 export function createModelRouter(
@@ -1360,6 +1373,7 @@ export function createModelRouter(
 		options?.fetchByBackendId,
 		options?.siteId,
 		options?.refusalCapture,
+		options?.createBackend,
 	);
 	return new ModelRouter(
 		state.backends,
@@ -1374,6 +1388,7 @@ export function createModelRouter(
 			fetchByBackendId: options?.fetchByBackendId,
 			siteId: options?.siteId,
 			refusalCapture: options?.refusalCapture,
+			createBackend: options?.createBackend,
 		},
 		state.pendingDefault,
 	);

@@ -362,6 +362,25 @@ export function agySweepScript(root: string): string {
 	].join("\n");
 }
 
+/**
+ * Prints the directory name of every layer under `root` that is not marked
+ * ephemeral and is no symbolic link: the thread layers (R-ET114).
+ */
+export function agyListThreadLayersScript(root: string): string {
+	assertAgyLayerRoot(root);
+	return [
+		`[ ! -L '${root}' ] || exit 3`,
+		`[ -d '${root}' ] || exit 0`,
+		`for d in '${root}'/*/; do`,
+		'\tp="${d%/}"',
+		'\t[ -d "$p" ] && [ ! -L "$p" ] || continue',
+		`\t[ -f "$p/${EPHEMERAL_MARKER}" ] && continue`,
+		'\tbasename -- "$p"',
+		"done",
+		"exit 0",
+	].join("\n");
+}
+
 export function agyDeleteLayerScript(paths: AgyLayerPaths): string {
 	return `rm -rf -- '${paths.dir}'`;
 }

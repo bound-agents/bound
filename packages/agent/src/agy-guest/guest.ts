@@ -39,6 +39,7 @@ import {
 	agyJoinArgv,
 	agyLayerAbsentScript,
 	agyLayerPaths,
+	agyListThreadLayersScript,
 	agyPrepareLayerScript,
 	agySweepScript,
 	agyWriteLayerFileScript,
@@ -119,6 +120,12 @@ export interface AgyHarnessGuestOptions {
 	/** How long to wait for a holder to become ready. */
 	holderReadyMs?: number;
 	onHarnessStopped?: (runId: string, reason: StopReason | "exited") => void;
+	/**
+	 * Runs once per guest boot, after the ephemeral sweep and before any holder
+	 * starts (R-ET114). A failure fails the start; the next command retries it.
+	 * It must not call {@link AgyHarnessGuest.ensureStarted}, which waits on this boot.
+	 */
+	onBoot?: () => Promise<void>;
 }
 
 export interface AgyStartHarness {
@@ -166,6 +173,7 @@ export class AgyHarnessGuest {
 	private readonly commands = new Map<string, number>();
 	private readonly stopping = new Map<string, StopReason>();
 	private sweptBoot = -1;
+	private booting: Promise<void> | null = null;
 
 	constructor(private readonly options: AgyHarnessGuestOptions) {
 		this.executor = options.executor;
@@ -225,21 +233,46 @@ export class AgyHarnessGuest {
 		}
 	}
 
+	/** The thread layers on the data disk: every layer not marked ephemeral (R-ET114). */
+	async listThreadLayers(): Promise<string[]> {
+		const r = await this.executor.exec(agyListThreadLayersScript(this.layerRoot));
+		if (r.exitCode !== 0) throw new Error(`listing the harness layers failed (exit ${r.exitCode})`);
+		const ids = r.stdout
+			.split("\n")
+			.map((s) => s.trim())
+			.filter((s) => /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(s));
+		return [...new Set(ids)].sort();
+	}
+
 	/**
 	 * On each guest boot, before any holder starts, forbid user namespaces
-	 * (R-ET45) and delete the layers of one-off calls and runs without history
-	 * (R-ET115). A reboot also ended every namespace.
+	 * (R-ET45), delete the layers of one-off calls and runs without history
+	 * (R-ET115), then run {@link AgyHarnessGuestOptions.onBoot} (R-ET114). A
+	 * reboot also ended every namespace. Concurrent callers share one boot.
 	 */
-	async ensureStarted(): Promise<void> {
-		if (this.executor.warm && this.executor.bootCount === this.sweptBoot) return;
+	ensureStarted(): Promise<void> {
+		if (this.executor.warm && this.executor.bootCount === this.sweptBoot) return Promise.resolve();
+		if (!this.booting) {
+			const run = this.boot().finally(() => {
+				if (this.booting === run) this.booting = null;
+			});
+			this.booting = run;
+		}
+		return this.booting;
+	}
+
+	private async boot(): Promise<void> {
+		const boot = this.executor.bootCount;
 		await this.run(agyHardenGuestScript());
 		await this.run(agySweepScript(this.layerRoot));
-		if (this.sweptBoot !== this.executor.bootCount) {
+		if (this.sweptBoot !== boot) {
 			for (const [runId, ns] of this.namespaces) {
-				if (ns.boot !== this.executor.bootCount) this.namespaces.delete(runId);
+				if (ns.boot !== boot) this.namespaces.delete(runId);
 			}
 		}
-		this.sweptBoot = this.executor.bootCount;
+		await this.options.onBoot?.();
+		// A reboot during the awaits left the new boot unswept; the next start sweeps it.
+		if (this.executor.bootCount === boot) this.sweptBoot = boot;
 	}
 
 	private async namespaceFor(

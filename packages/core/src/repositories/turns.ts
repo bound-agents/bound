@@ -343,6 +343,28 @@ export function listSessionThreadIdsByHost(db: Database, siteId: string): string
 		.filter((t): t is string => typeof t === "string");
 }
 
+/** The harness session IDs that a live turn record of the thread on this host names (R-ET114). */
+export function listSessionIdsByThreadAndHost(
+	db: Database,
+	threadId: string,
+	siteId: string,
+): string[] {
+	return getAll(
+		db,
+		queryBuilder
+			.selectFrom("turns")
+			.select("session_id")
+			.distinct()
+			.where("thread_id", "=", threadId)
+			.where("host_origin", "=", siteId)
+			.where("session_id", "is not", null)
+			.where("deleted", "=", 0)
+			.orderBy("session_id"),
+	)
+		.map((r) => r.session_id)
+		.filter((s): s is string => typeof s === "string");
+}
+
 /**
  * Whether a finished turn of the thread after `after` (by `created_at`, then insertion
  * order) was served by a route other than `routeId`. A turn without a recorded route

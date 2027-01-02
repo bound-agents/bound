@@ -44,7 +44,11 @@ import { registerSighupHandler, waitForReloadShutdown } from "../../sighup.js";
 import { createDaemonControl } from "../service/daemon-control.js";
 import { installShutdownSignals, type ShutdownSignals } from "../service/shutdown-signal.js";
 import { type AgentLoopFactory, createAgentLoopFactory } from "./agent-factory.js";
-import { type AntigravityRuntime, createAntigravityRuntime } from "./antigravity-runtime.js";
+import {
+	type AntigravityRuntime,
+	createAntigravityBackendFactory,
+	createAntigravityRuntime,
+} from "./antigravity-runtime.js";
 import { type BmsMcpHost, type BmsMcpHostOptions, createBmsMcpHost } from "./bms-mcp-host.js";
 import type { StartArgs } from "./bootstrap.js";
 import { initBootstrap } from "./bootstrap.js";
@@ -573,6 +577,8 @@ async function bootNode(
 	// Relay and sync come up after inference; the summary catch-up waits for
 	// them before using a default served by another host (#1073).
 	let summaryRelayUp = false;
+	// #1085: set once the Antigravity runtime runs (below); `antigravity` backends read it per call.
+	let antigravity: AntigravityRuntime | null = null;
 	const { modelRouter, modelsDevRefresh, modelsDevCache, refreshModelsDev } = await timePhase(
 		appContext.logger,
 		"inference",
@@ -582,6 +588,7 @@ async function bootNode(
 				fs: clusterFsObj?.fs,
 				registerCleanup: (stop) => stack.defer(stop),
 				summaryRelayReady: () => summaryRelayUp,
+				createAntigravityBackend: createAntigravityBackendFactory(() => antigravity),
 			}),
 	);
 	// Cancel catalog backoff before stopping the cache: its result hook may
@@ -681,7 +688,6 @@ async function bootNode(
 	// #1085: the Antigravity runtime. Its guest boots at the first command that
 	// needs it, so a host with no `antigravity` backend and no sign-in boots no VM.
 	// Stops before the relay processor and the DB close.
-	let antigravity: AntigravityRuntime | null = null;
 	// Assigned in Phase 6; declared here so the runtime's late read never meets the TDZ.
 	let agentLoopFactory: AgentLoopFactory | null = null;
 	if (clusterFsObj) {
@@ -700,7 +706,11 @@ async function bootNode(
 			// The loop factory is built below; a turn reads it when its bridge opens.
 			createBridgeDispatcher: () => agentLoopFactory?.createBridgeDispatcher ?? null,
 		});
-		stack.defer(() => runtime.stop());
+		stack.defer(async () => {
+			// A one-off call during shutdown fails as unavailable, not on a disposed guest.
+			antigravity = null;
+			await runtime.stop();
+		});
 		await runtime.start();
 		antigravity = runtime;
 	}
