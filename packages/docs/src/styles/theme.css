@@ -146,6 +146,12 @@ header[data-theme] {
 	font-weight: 700 !important;
 	letter-spacing: -0.02em !important;
 	color: var(--bound-ink) !important;
+	gap: 0.55rem !important;
+}
+
+.site-title img {
+	height: 22px !important;
+	width: 22px !important;
 }
 
 /* ── Sidebar ─────────────────────────────────────────────────── */

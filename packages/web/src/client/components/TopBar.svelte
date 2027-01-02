@@ -115,9 +115,13 @@
 <header class="top-bar">
 	<!-- Brandmark block — black ink against paper -->
 	<a class="brand" href="#/" aria-label="Bound home">
-		<svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
-			<circle cx="9" cy="9" r="7.5" fill="none" stroke="currentColor" stroke-width="1.5" />
-			<circle cx="9" cy="9" r="2.4" fill="currentColor" />
+		<svg width="22" height="22" viewBox="0 0 40 40" aria-hidden="true">
+			<circle cx="20" cy="20" r="16.5" fill="#ffffff" stroke="var(--accent)" stroke-width="7" />
+			<path
+				fill="#1a1814"
+				fill-rule="evenodd"
+				d="M15 13h6.1c2.5 0 3.9 1.2 3.9 3.2 0 1.5-.8 2.6-2.1 3.1 1.7.5 2.7 1.8 2.7 3.7 0 2.5-1.7 4-4.4 4H15V13Zm2.9 2.3v3.3h2.9c1 0 1.5-.6 1.5-1.65S21.8 15.3 20.8 15.3h-2.9Zm0 5.5v3.9h3.1c1.1 0 1.8-.7 1.8-1.95s-.7-1.95-1.8-1.95h-3.1Z"
+			/>
 		</svg>
 		BOUND
 	</a>

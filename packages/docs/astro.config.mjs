@@ -33,6 +33,10 @@ export default defineConfig({
 	integrations: [
 		starlight({
 			title: "Bound",
+			logo: {
+				src: "./src/assets/bound-mark.svg",
+				alt: "",
+			},
 			description:
 				"A self-contained personal cloud for your agent: replicated memory, encrypted secrets, routed models, and isolated compute across your machines.",
 			customCss: ["./src/styles/theme.css"],
