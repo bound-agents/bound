@@ -7,6 +7,7 @@ import {
 	type AnswerRow,
 	answerExternalWake,
 	finishExternalWakeTurnByTurn,
+	firstClaimedExternalWake,
 	interruptExternalWakeTurn,
 	linkExternalWakeTurns,
 	listOpenExternalWakeTurns,
@@ -47,6 +48,12 @@ export interface OpenExternalTurnInput {
  * same transaction, so a crash leaves either no start or a link that prevents
  * one. The record has zero usage and no `context_debug`: the context inflation
  * ratio reads that column, so it stays empty until the turn ends.
+ *
+ * A wake-triggered turn takes its first claimed wake's ID (by `claimed_at`, then
+ * `wake_id`) as the turn ID unless a turn record already has it. Every writer of
+ * the R-ET168 notice then derives the same message ID: the starting host and the
+ * route host key it by the wake, and a leader that aborts the turn under R-ET166
+ * without the route host's link keys it by the turn.
  */
 export function openExternalTurn(
 	db: Database,
@@ -59,13 +66,14 @@ export function openExternalTurn(
 	}
 	if (!turn.session_id) throw new Error("openExternalTurn: session_id is required (R-ET105)");
 
-	const id = randomUUID();
+	let id = "";
 	const createdAt = turn.created_at ?? new Date().toISOString();
 	const lost = new Error("held work lost");
 	try {
 		withTx(
 			db,
 			() => {
+				id = primaryWakeTurnId(db, work) ?? randomUUID();
 				const consumedAt = new Date().toISOString();
 				const seen = new Set<string>();
 				for (const piece of work) {
@@ -112,6 +120,20 @@ export function openExternalTurn(
 		throw error;
 	}
 	return id;
+}
+
+/**
+ * The first claimed wake among `work` (by `claimed_at`, then `wake_id`), when no
+ * turn record has its ID yet; null otherwise.
+ */
+function primaryWakeTurnId(db: Database, work: readonly HeldWork[]): string | null {
+	const wake = firstClaimedExternalWake(
+		db,
+		work.map((piece) => piece.id),
+	);
+	if (!wake) return null;
+	const taken = getOne(db, queryBuilder.selectFrom("turns").select("id").where("id", "=", wake));
+	return taken ? null : wake;
 }
 
 /** How one prompt of an external turn ended. */
@@ -372,4 +394,116 @@ export function recoverOpenExternalTurns(
 	if (replies) replies.push(...collected);
 	else if (!outer) emitDurableWorkWritten(collected);
 	return changed;
+}
+
+/**
+ * Abort one open turn (CAS on `open`) and write its R-ET168 notice, keyed by the
+ * turn's open wake link when it has one (the key every other writer uses) and by
+ * the turn ID otherwise. Runs in the caller's transaction.
+ */
+function abortOpenTurn(
+	db: Database,
+	turn: { id: string; thread_id: string | null },
+	siteId: string,
+	now: string,
+): boolean {
+	if (!updateRowIf(db, "turns", turn.id, { status: "open" }, { status: "aborted" }, siteId)) {
+		return false;
+	}
+	const link = listOpenExternalWakeTurns(db, turn.id)[0];
+	if (turn.thread_id) {
+		noteExternalTurnInterrupted(db, turn.thread_id, link?.wake_id ?? turn.id, siteId, now);
+	}
+	return true;
+}
+
+/**
+ * R-ET166: a leader aborts the open turns of other hosts that are no longer live
+ * under the election's staleness rule (no live host row, or its `modified_at` more
+ * than `stalenessMs` old; an unparseable `modified_at` counts as live), each with
+ * one R-ET168 notice. Turns of live hosts and ended turns are left alone. Their
+ * wake links are answered by the owner's settle path once the abort arrives by
+ * sync; if the dead peer never returns, the starting host's route watch
+ * interrupts the wake in the meantime, writing the same notice (the turn ID is
+ * the wake ID, see {@link openExternalTurn}). Returns how many turns were aborted.
+ *
+ * Callers must pass `stalenessMs` as `effectiveFailoverThresholdMs` and `mayJudge`
+ * from `ExternalWakeRouteWatch.mayJudge` for this pass, so a freshly started or
+ * hub-partitioned leader never aborts live peer turns. With `mayJudge` false
+ * nothing is read or aborted and 0 is returned.
+ */
+export function recoverStalePeerOpenExternalTurns(
+	db: Database,
+	opts: { localSiteId: string; stalenessMs: number; mayJudge: boolean; now?: number },
+): number {
+	if (!opts.mayJudge) return 0;
+	const nowMs = opts.now ?? Date.now();
+	const nowIso = new Date(nowMs).toISOString();
+	return withTx(
+		db,
+		() => {
+			const rows = getAll(
+				db,
+				queryBuilder
+					.selectFrom("turns as t")
+					.leftJoin("hosts as h", (join) =>
+						join.onRef("h.site_id", "=", "t.host_origin").on("h.deleted", "=", 0),
+					)
+					.select(["t.id as id", "t.thread_id as thread_id", "h.modified_at as host_modified_at"])
+					.where("t.status", "=", "open")
+					.where("t.deleted", "=", 0)
+					.where("t.host_origin", "!=", opts.localSiteId),
+			);
+			let aborted = 0;
+			for (const row of rows) {
+				if (row.host_modified_at !== null) {
+					// PlatformLeaderElection's rule: an unparseable timestamp is not stale.
+					const seen = Date.parse(row.host_modified_at);
+					if (Number.isNaN(seen) || !(nowMs - seen > opts.stalenessMs)) continue;
+				}
+				if (abortOpenTurn(db, row, opts.localSiteId, nowIso)) aborted++;
+			}
+			return aborted;
+		},
+		{ immediate: true },
+	);
+}
+
+/**
+ * R-ET167: the harness of an open turn ended other than by cancellation. Marks the
+ * turn `aborted` with one R-ET168 notice and, in the same transaction, settles its
+ * open wake links `finished` with status `aborted` and their single answers, so
+ * they hold no notifications. False, writing nothing, when the turn is missing or
+ * already ended. Answers are pushed to `replies` when given, otherwise announced
+ * after the commit when no outer transaction is open.
+ */
+export function abortEndedHarnessTurn(
+	db: Database,
+	turnId: string,
+	opts: { siteId: string; now?: number },
+	replies?: AnswerRow[],
+): boolean {
+	const nowIso = new Date(opts.now ?? Date.now()).toISOString();
+	const outer = db.inTransaction;
+	const collected: AnswerRow[] = [];
+	const aborted = withTx(
+		db,
+		() => {
+			const row = getOne(
+				db,
+				queryBuilder
+					.selectFrom("turns")
+					.select(["id", "thread_id"])
+					.where("id", "=", turnId)
+					.where("status", "=", "open"),
+			);
+			if (!row || !abortOpenTurn(db, row, opts.siteId, nowIso)) return false;
+			finishExternalWakeTurnByTurn(db, turnId, "aborted", null, opts.siteId, nowIso, collected);
+			return true;
+		},
+		{ immediate: true },
+	);
+	if (replies) replies.push(...collected);
+	else if (!outer) emitDurableWorkWritten(collected);
+	return aborted;
 }

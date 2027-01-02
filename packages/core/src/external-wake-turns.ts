@@ -277,6 +277,20 @@ export function linkExternalWakeTurns(
 	return true;
 }
 
+/** The first `claimed` link among `wakeIds` by `claimed_at`, then `wake_id`; null when none. */
+export function firstClaimedExternalWake(db: Database, wakeIds: readonly string[]): string | null {
+	const ids = [...new Set(wakeIds)];
+	if (ids.length === 0) return null;
+	return (
+		db
+			.query<{ wake_id: string }, string[]>(
+				`SELECT wake_id FROM external_wake_turns WHERE state = 'claimed' AND wake_id IN (${ids.map(() => "?").join(", ")})
+				 ORDER BY claimed_at, wake_id LIMIT 1`,
+			)
+			.get(...ids)?.wake_id ?? null
+	);
+}
+
 /**
  * Piece 13 (R-ET74): the wake of an external turn that holds this thread's notifications
  * on this host now ({@link EXTERNAL_LINK_HOLDS}: its turn runs, or is about to start from a
@@ -305,7 +319,7 @@ export function listOpenExternalWakeTurns(
 				.all()
 		: db
 				.query<{ wake_id: string; turn_id: string | null }, [string]>(
-					"SELECT wake_id, turn_id FROM external_wake_turns WHERE turn_id = ? AND state = 'open'",
+					"SELECT wake_id, turn_id FROM external_wake_turns WHERE turn_id = ? AND state = 'open' ORDER BY claimed_at, wake_id",
 				)
 				.all(turnId);
 }
