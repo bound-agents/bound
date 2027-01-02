@@ -509,12 +509,15 @@ does not parse it as a separate flag.
 boundctl set-hub HOST [--wait] [--timeout SECONDS]
 ```
 
-Records `HOST` as the synchronized hub designation. Configure peer URLs, keys, and connections
-separately before running this command.
+Records `HOST` as the synchronized `cluster_hub` designation. It does not move any spoke
+connection: each spoke keeps syncing with the URL in its own `sync.hub` config until you change
+that config and restart Bound on the spoke. After the write, the command lists every other
+registered host that still needs that change. Configure peer URLs and keys separately.
 
 `--wait` polls the local synchronization records until every currently registered peer has a
-sync timestamp newer than the designation. With no registered peers it returns immediately.
-A timeout produces a warning and leaves the new designation in place.
+sync timestamp newer than the designation, which confirms the designation replicated, not that
+any spoke reconnected to `HOST`. With no registered peers it returns immediately. A timeout
+produces a warning and leaves the new designation in place.
 
 ### `boundctl set-persona`
 
@@ -931,9 +934,11 @@ boundctl drain NEW_HUB [--timeout SECONDS]
 ```
 
 The command temporarily pauses new scheduled work, waits for running tasks in the local
-database, records `NEW_HUB` as the synchronized hub designation, and clears the pause. It
-does not migrate running tasks or update `sync` or `keyring` config sections, DNS, or peer
-connections. The default timeout is 120 seconds; on timeout, the command warns and proceeds
+database, records `NEW_HUB` as the synchronized `cluster_hub` designation, and clears the pause.
+It then lists every other registered host whose `sync.hub` still points at its current hub.
+Spoke connections do not move: update each listed spoke's `sync` and `keyring` sections and
+restart Bound there before taking down the old hub. The command does not migrate running tasks
+or change DNS. The default timeout is 120 seconds; on timeout, the command warns and proceeds
 with the designation change. Treat hub replacement as a maintenance procedure rather than an
 atomic failover operation.
 

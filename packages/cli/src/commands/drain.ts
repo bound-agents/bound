@@ -6,6 +6,7 @@ import {
 	resolveDataDir,
 	upsertClusterConfig,
 } from "../lib/db";
+import { printHubDesignationNotice } from "./hub-designation-notice";
 export interface DrainArgs {
 	newHub: string;
 	timeout?: number;
@@ -19,7 +20,7 @@ export async function runDrain(args: DrainArgs): Promise<void> {
 	const dataDir = resolveDataDir(args.configDir);
 	const timeoutSeconds = args.timeout ?? 120;
 	const timeoutMs = timeoutSeconds * 1000;
-	console.log(`Draining current hub and switching to: ${args.newHub}`);
+	console.log(`Pausing scheduling and designating new cluster hub: ${args.newHub}`);
 	console.log(`Timeout: ${timeoutSeconds}s\n`);
 	const { db, siteId } = openBoundDBWithSite(dataDir);
 	try {
@@ -50,14 +51,15 @@ export async function runDrain(args: DrainArgs): Promise<void> {
 		// Step 3: Set cluster_hub to new hub
 		console.log(`Step 3: Setting cluster_hub to ${args.newHub}...`);
 		upsertClusterConfig(db, CLUSTER_HUB_KEY, args.newHub, siteId);
-		console.log("Hub updated.\n");
+		console.log("cluster_hub designation updated.\n");
 		// Step 4: Clear emergency_stop (soft-delete — invariant #2)
 		console.log("Step 4: Clearing emergency_stop...");
 		if (findClusterConfigKeyByKeyIncludingDeleted(db, EMERGENCY_STOP_KEY) !== null) {
 			softDelete(db, "cluster_config", EMERGENCY_STOP_KEY, siteId);
 		}
-		console.log("Emergency stop cleared.\n");
-		console.log(`Drain complete. Cluster hub is now: ${args.newHub}`);
+		console.log("Emergency stop cleared. Scheduling resumed.\n");
+		console.log("Drain complete.");
+		printHubDesignationNotice(db, siteId, args.newHub);
 	} finally {
 		db.close();
 	}

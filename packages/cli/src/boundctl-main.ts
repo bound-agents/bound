@@ -90,7 +90,7 @@ USAGE:
   boundctl <command> --help  Show the flags for one command or command family
 
 COMMANDS:
-  set-hub <host-name>       Set the cluster hub host
+  set-hub <host-name>       Set the cluster_hub designation (spokes keep their sync.hub)
   set-persona [--file <path>]  Set the cluster-wide operator persona (stdin if no --file)
   set-agent-name <name>      Set the main agent's name (--clear to remove it)
   stop                       Emergency stop all hosts
@@ -105,7 +105,7 @@ COMMANDS:
   sync-reconnect             Cycle this spoke's hub connection without a restart
   catalog-refresh            Refresh models.dev now and re-run the readiness gate
   effort show|set|clear      Show or change runtime reasoning effort (no restart)
-  drain <new-hub>            Graceful hub decommissioning
+  drain <new-hub>            Pause scheduling and change the cluster_hub designation
   workspool list|redrive|purge  Inspect or recover durable work on this host
   keygen --alg <alg>         Stage a host identity keypair (ml-dsa-87)
   pubkey --alg <alg>         Print a staged host public key for keyring.json
@@ -152,7 +152,10 @@ COMMANDS:
 
 OPTIONS:
   boundctl set-hub <host-name> [--wait] [--timeout <seconds>]
-    Set the cluster hub and optionally wait for all peers to confirm
+    Set the cluster_hub designation. --wait waits until every registered peer
+    has synced since the change; it does not move spoke connections. Each
+    spoke keeps dialing its own sync.hub until that config changes and Bound
+    restarts there; the command lists those spokes.
 
   boundctl set-persona [--file <path>]
     Set the cluster-wide operator persona. Reads from <path> with --file, or
@@ -210,7 +213,9 @@ OPTIONS:
     > per-model > cluster default > model_backends effort.
 
   boundctl drain <new-hub> [--timeout <seconds>]
-    Gracefully drain current hub and switch to new hub (default timeout: 120s)
+    Pause scheduling, wait for running tasks (default timeout: 120s), set the
+    cluster_hub designation, and resume scheduling. Spoke connections do not
+    move; the command lists the spokes whose sync.hub must change first.
 
   boundctl keygen [--alg ml-dsa-87]
     Generate host.<alg>.key / host.<alg>.pub in the data directory without
@@ -375,14 +380,14 @@ const HIDE_UNKNOWN = { [UNKNOWN_ROUTE]: true } as const;
 // ---------------------------------------------------------------------------
 
 const setHubCommand = buildCommand({
-	docs: { brief: "Set the cluster hub host" },
+	docs: { brief: "Set the cluster_hub designation (spokes keep their sync.hub)" },
 	parameters: {
 		flags: {
-			wait: booleanFlag("Wait for all peers to confirm the new hub"),
+			wait: booleanFlag("Wait for all peers to sync after the designation change"),
 			timeout: stringFlag("Seconds to wait with --wait", "seconds"),
 			configDir: configDirFlag,
 		},
-		positional: optionalPositional("host-name", "Host to make the hub"),
+		positional: optionalPositional("host-name", "Host to designate as cluster hub"),
 	},
 	async func(
 		this: CliContext,
@@ -737,13 +742,13 @@ const effortRoutes = buildRouteMap({
 });
 
 const drainCommand = buildCommand({
-	docs: { brief: "Graceful hub decommissioning" },
+	docs: { brief: "Pause scheduling and change the cluster_hub designation" },
 	parameters: {
 		flags: {
 			timeout: stringFlag("Seconds to wait for the drain (default 120)", "seconds"),
 			configDir: configDirFlag,
 		},
-		positional: optionalPositional("new-hub", "Host to switch the hub to"),
+		positional: optionalPositional("new-hub", "Host to designate as cluster hub"),
 	},
 	async func(this: CliContext, flags: { timeout?: string; configDir: string }, newHub?: string) {
 		if (!newHub) {

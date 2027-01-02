@@ -11,6 +11,7 @@ import {
 	resolveDataDir,
 	upsertClusterConfig,
 } from "../lib/db";
+import { printHubDesignationNotice } from "./hub-designation-notice";
 export interface SetHubArgs {
 	hostName: string;
 	wait?: boolean;
@@ -24,21 +25,10 @@ async function loadDrainTimeoutSeconds(configDir: string): Promise<number> {
 export async function runSetHub(args: SetHubArgs): Promise<void> {
 	const configDir = args.configDir || "config";
 	const dataDir = resolveDataDir(configDir);
-	console.log(`Setting cluster hub to: ${args.hostName}`);
+	console.log(`Setting cluster_hub designation to: ${args.hostName}`);
 	const { db, siteId } = openBoundDBWithSite(dataDir);
 	try {
-		// Step 1: Set drain flag
-		// TODO: For multi-hub clusters, this should be in cluster_config (synced) so all
-		// hubs see the drain signal. Currently in host_meta (local-only), which works for
-		// single-hub deployments where the draining hub is the one running this command.
-		// Raw read justification: this call writes local-only host metadata; it is not a read.
-		db.query("INSERT OR REPLACE INTO host_meta (key, value) VALUES (?, ?)").run(
-			"relay_draining",
-			"true",
-		);
-		console.log("Relay drain mode enabled.");
-
-		// Step 2: Wait for the peer-targeted durable spool to drain
+		// Step 1: Wait for the peer-targeted durable spool to drain
 		const drainTimeoutSeconds = await loadDrainTimeoutSeconds(configDir);
 		const drainTimeoutMs = drainTimeoutSeconds * 1000;
 		const drainStart = Date.now();
@@ -62,24 +52,22 @@ export async function runSetHub(args: SetHubArgs): Promise<void> {
 		if (!drained) {
 			const remainingCount = countPendingPeerTargetedDurableWork(db, siteId);
 			console.warn(
-				`Drain timeout reached with ${remainingCount} durable peer spool entries remaining. Proceeding with hub switch.`,
+				`Drain timeout reached with ${remainingCount} durable peer spool entries remaining. Proceeding with the designation change.`,
 			);
 		}
 
 		// Record the timestamp when hub is set (used for polling)
 		const hubChangeTimestamp = new Date().toISOString();
 		upsertClusterConfig(db, CLUSTER_HUB_KEY, args.hostName, siteId);
-		console.log("Cluster hub set successfully.");
+		console.log("cluster_hub designation updated.");
 
-		// Step 4: Clear drain flag
-		// Raw read justification: this call deletes local-only host metadata; it is not a read.
-		db.query("DELETE FROM host_meta WHERE key = 'relay_draining'").run();
-		console.log("Relay drain mode disabled.");
 		if (args.wait) {
 			const timeoutMs = (args.timeout ?? 60) * 1000;
 			const pollIntervalMs = 2000;
 			const deadline = Date.now() + timeoutMs;
-			console.log("Waiting for all peers to confirm...");
+			console.log(
+				"Waiting for every registered peer to sync after the designation change (this confirms the designation replicated, not that spokes moved)...",
+			);
 			let confirmed = false;
 			while (Date.now() < deadline) {
 				const peers = listSyncState(db);
@@ -92,7 +80,7 @@ export async function runSetHub(args: SetHubArgs): Promise<void> {
 					(p) => p.last_sync_at !== null && p.last_sync_at > hubChangeTimestamp,
 				);
 				console.log(
-					`Waiting for ${peers.length} peers... (${confirmedPeers.length}/${peers.length} confirmed)`,
+					`Waiting for ${peers.length} peers... (${confirmedPeers.length}/${peers.length} synced since the change)`,
 				);
 				if (confirmedPeers.length === peers.length) {
 					confirmed = true;
@@ -101,13 +89,14 @@ export async function runSetHub(args: SetHubArgs): Promise<void> {
 				await Bun.sleep(pollIntervalMs);
 			}
 			if (confirmed) {
-				console.log("All peers confirmed the hub change.");
+				console.log("All registered peers have synced since the designation change.");
 			} else {
 				console.warn(
-					"Timeout: not all peers confirmed. The hub IS set, but some peers have not synced yet.",
+					"Timeout: not all peers have synced since the change. The designation IS set, but some peers may not have received it yet.",
 				);
 			}
 		}
+		printHubDesignationNotice(db, siteId, args.hostName);
 	} finally {
 		db.close();
 	}

@@ -58,7 +58,7 @@ describe("runSetHub", () => {
 		};
 	}
 
-	it("sets the cluster_hub key and clears the drain flag when spool is empty", async () => {
+	it("sets the cluster_hub key and leaves no relay_draining host_meta row", async () => {
 		setupDb();
 		const cap = silenceConsole();
 		try {
@@ -71,7 +71,7 @@ describe("runSetHub", () => {
 		const hub = findClusterConfigValueByKey(db, "cluster_hub");
 		expect(hub?.value).toBe("new-hub");
 
-		// Drain flag set then cleared → no relay_draining row remains.
+		// The unread relay_draining flag is no longer written.
 		const draining = db.query("SELECT value FROM host_meta WHERE key = 'relay_draining'").get() as {
 			value: string;
 		} | null;
@@ -79,11 +79,42 @@ describe("runSetHub", () => {
 		db.close();
 
 		const joined = cap.lines.join("\n");
-		expect(joined).toContain("Setting cluster hub to: new-hub");
-		expect(joined).toContain("Relay drain mode enabled.");
+		expect(joined).toContain("Setting cluster_hub designation to: new-hub");
 		expect(joined).toContain("Durable peer spool drained successfully.");
-		expect(joined).toContain("Cluster hub set successfully.");
-		expect(joined).toContain("Relay drain mode disabled.");
+		expect(joined).toContain("cluster_hub designation updated.");
+		expect(joined).toContain("The cluster_hub designation is now: new-hub");
+		expect(joined).toContain("Spoke connections have NOT moved.");
+		expect(joined).toContain("No other registered spokes found.");
+		expect(joined).not.toContain("Relay drain mode");
+		expect(joined).not.toContain("Cluster hub set successfully");
+	});
+
+	it("lists registered spokes that still need their sync.hub config changed", async () => {
+		setupDb();
+		const now = new Date().toISOString();
+		const seed = createDatabase(join(dataDir, "bound.db"));
+		const insertHost = (siteId: string, name: string, deleted = 0) =>
+			seed.exec(
+				"INSERT INTO hosts (site_id, host_name, modified_at, deleted) VALUES (?, ?, ?, ?)",
+				[siteId, name, now, deleted],
+			);
+		insertHost(SITE, "old-hub");
+		insertHost("site-new", "new-hub");
+		insertHost("site-b", "spoke-b");
+		insertHost("site-a", "spoke-a");
+		insertHost("site-gone", "spoke-gone", 1);
+		seed.close();
+
+		const cap = silenceConsole();
+		try {
+			await runSetHub({ hostName: "new-hub", configDir });
+		} finally {
+			cap.restore();
+		}
+		const joined = cap.lines.join("\n");
+		expect(joined).toContain("Before taking down the old hub, set sync.hub");
+		const listed = cap.lines.filter((line) => line.startsWith("  - "));
+		expect(listed).toEqual(["  - spoke-a (site-a)", "  - spoke-b (site-b)"]);
 	});
 
 	it("un-tombstones a previously soft-deleted cluster_hub key via UPDATE", async () => {
@@ -148,9 +179,9 @@ describe("runSetHub", () => {
 			cap.restore();
 		}
 		const joined = cap.lines.join("\n");
-		expect(joined).toContain("Waiting for all peers to confirm...");
+		expect(joined).toContain("not that spokes moved");
 		expect(joined).toContain("No peers found in sync_state. Nothing to wait for.");
-		expect(joined).toContain("All peers confirmed the hub change.");
+		expect(joined).toContain("All registered peers have synced since the designation change.");
 	});
 
 	it("with --wait and an already-confirmed peer, confirms immediately", async () => {
@@ -173,8 +204,9 @@ describe("runSetHub", () => {
 			cap.restore();
 		}
 		const joined = cap.lines.join("\n");
-		expect(joined).toContain("confirmed)");
-		expect(joined).toContain("All peers confirmed the hub change.");
+		expect(joined).toContain("synced since the change)");
+		expect(joined).toContain("All registered peers have synced since the designation change.");
+		expect(joined).toContain("Spoke connections have NOT moved.");
 	});
 
 	it("warns and proceeds when the drain timeout elapses with pending peer spool entries", async () => {
@@ -227,6 +259,8 @@ describe("runSetHub", () => {
 		} finally {
 			cap.restore();
 		}
-		expect(cap.lines.join("\n")).toContain("Timeout: not all peers confirmed. The hub IS set");
+		expect(cap.lines.join("\n")).toContain(
+			"Timeout: not all peers have synced since the change. The designation IS set",
+		);
 	});
 });

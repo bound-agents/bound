@@ -181,7 +181,8 @@ boundctl set-hub HUB_HOST_NAME --config-dir ~/bound/config --wait
 ```
 
 This writes the designation to synchronized cluster configuration. `--wait` waits for registered peers
-to sync past the write. It does not change the `sync` or `keyring` sections.
+to sync past the write. It does not change the `sync` or `keyring` sections, and no spoke
+connection moves.
 
 ## Add another spoke
 
@@ -225,12 +226,15 @@ maintenance window; the commands below do not provide an atomic transition or ro
    ```
 
    The command pauses new scheduled work, waits for locally running tasks to finish, updates
-   the synchronized hub designation, and resumes scheduling. Run it on the current hub and
-   handle task migration, `sync` and `keyring` config sections, and DNS changes separately. If the
-   timeout expires, the command proceeds with the designation change and reports a warning.
-4. Manually update every affected spoke's `sync` section to the replacement's reachable full URL
+   the synchronized hub designation, and resumes scheduling. It then lists the registered spokes
+   that still sync with the old hub. Spoke connections do not move with the designation. Run it
+   on the current hub and handle task migration, `sync` and `keyring` config sections, and DNS
+   changes separately. If the timeout expires, the command proceeds with the designation change
+   and reports a warning.
+4. Manually update every listed spoke's `sync` section to the replacement's reachable full URL
    and update its `keyring` section with the matching URL and public key. Make any required DNS or
-   network changes, then restart or reconnect each spoke.
+   network changes, then restart Bound on each spoke. Keep the old hub running until every spoke
+   has reconnected.
 5. Run `boundctl sync-status` and inspect **Network** to verify actual connections and expected
    synchronized state before resuming normal work.
 

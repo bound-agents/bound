@@ -177,13 +177,30 @@ describe("boundctl commands", () => {
 			db.query(
 				"INSERT INTO tasks (id, type, status, trigger_spec, created_at, modified_at, deleted) VALUES (?, ?, ?, ?, ?, ?, ?)",
 			).run("task-1", "deferred", "completed", "manual", nowIso, nowIso, 0);
+			db.query(
+				"INSERT INTO hosts (site_id, host_name, modified_at, deleted) VALUES (?, ?, ?, 0)",
+			).run("spoke-site", "laptop", nowIso);
 			db.close();
 
-			await runDrain({
-				newHub: "new-hub-host",
-				timeout: 5,
-				configDir: dataDir,
-			});
+			const origLog = console.log;
+			const lines: string[] = [];
+			console.log = (msg?: unknown) => lines.push(String(msg ?? ""));
+			try {
+				await runDrain({
+					newHub: "new-hub-host",
+					timeout: 5,
+					configDir: dataDir,
+				});
+			} finally {
+				console.log = origLog;
+			}
+
+			const output = lines.join("\n");
+			expect(output).not.toContain("Cluster hub is now");
+			expect(output).toContain("Scheduling resumed.");
+			expect(output).toContain("The cluster_hub designation is now: new-hub-host");
+			expect(output).toContain("Spoke connections have NOT moved.");
+			expect(lines).toContain("  - laptop (spoke-site)");
 
 			// Verify hub was set
 			const db2 = new Database(dbPath);
