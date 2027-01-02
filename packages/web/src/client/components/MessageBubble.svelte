@@ -2,7 +2,7 @@
 	import { isInlineMediaReplyMarker, parseInlineMedia } from "@bound/shared/inline-media";
 	import { resolveAssistantLabel, resolveUserMessageSender } from "@bound/shared/message-sender";
 	import { parseNotificationMessage } from "@bound/shared/notification-format";
-	import { FileSearch } from "lucide-svelte";
+	import { EyeOff, FileSearch } from "lucide-svelte";
 	import type { FileMetadata } from "../lib/file-tree";
 	import { renderMarkdown } from "../lib/markdown";
 	import { enhanceMarkdown } from "../lib/md-enhance";
@@ -14,6 +14,7 @@
 	} from "../lib/media-gallery";
 	import { isUnreadableBlockArray, UNREADABLE_CONTENT_PLACEHOLDER } from "../lib/message-grouping";
 	import { getLineColor } from "../lib/metro-lines";
+	import { isRedactedContent } from "../lib/redaction";
 	import { formatOffloadSize, parseToolResultContent } from "../lib/tool-result-content";
 	import CopyButton from "./CopyButton.svelte";
 	import FilePreviewModal from "./FilePreviewModal.svelte";
@@ -39,6 +40,8 @@
 		agentName?: string | null;
 		/** In an aux thread, the aux identity's name — labels that thread's assistant rows. */
 		auxAgentName?: string | null;
+		/** Redacts this row (#1122). Omitted rows, and rows already redacted, show no control. */
+		onRedact?: () => void;
 	}
 
 	const {
@@ -54,7 +57,10 @@
 		userDisplayName = null,
 		agentName = null,
 		auxAgentName = null,
+		onRedact = undefined,
 	}: Props = $props();
+
+	const canRedact = $derived(onRedact !== undefined && !isRedactedContent(content));
 
 	const isError = $derived(role === "tool_result" && exitCode !== null && exitCode !== 0);
 
@@ -298,9 +304,22 @@
 					<span class="model-note" title={modelNoteTitle ?? undefined}>{modelNote}</span>
 				{/if}
 			{/if}
-			{#if copyableText}
+			{#if copyableText || canRedact}
 				<span class="row-actions">
-					<CopyButton text={copyableText} label="Copy message" />
+					{#if copyableText}
+						<CopyButton text={copyableText} label="Copy message" />
+					{/if}
+					{#if canRedact}
+						<button
+							type="button"
+							class="redact-btn"
+							title="Redact message"
+							aria-label="Redact message"
+							onclick={() => onRedact?.()}
+						>
+							<EyeOff size={12} />
+						</button>
+					{/if}
 				</span>
 			{/if}
 		</div>
@@ -621,9 +640,29 @@
 	}
 
 	.row-actions {
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
 		margin-left: auto;
 		opacity: 0;
 		transition: opacity 0.12s ease;
+	}
+
+	.redact-btn {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		padding: 2px 4px;
+		border: none;
+		background: none;
+		color: var(--ink-3);
+		cursor: pointer;
+		border-radius: 3px;
+	}
+
+	.redact-btn:hover,
+	.redact-btn:focus-visible {
+		color: var(--err);
 	}
 
 	.message:hover .row-actions,

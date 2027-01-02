@@ -122,6 +122,8 @@
 		searchIndex?: number;
 		/** Reports the hit count whenever it changes. */
 		onSearchResults?: (count: number) => void;
+		/** Redacts one persisted message (#1122); omitted, bubbles show no redact control. */
+		onRedactMessage?: (messageId: string) => void;
 	}
 
 	const {
@@ -153,6 +155,7 @@
 		searchQuery = "",
 		searchIndex = 0,
 		onSearchResults = undefined,
+		onRedactMessage = undefined,
 	}: Props = $props();
 
 	// Header for the in-progress agent turn: the aux identity in an aux thread,
@@ -667,6 +670,7 @@
 							/>
 						{:else}
 							{@const note = noteForItem(item)}
+							{@const messageId = item.msg.id}
 							<MessageBubble
 								role={item.msg.role as
 									| "user"
@@ -687,6 +691,9 @@
 								{agentName}
 								{auxAgentName}
 								{threadColor}
+								onRedact={onRedactMessage && messageId
+									? () => onRedactMessage(messageId)
+									: undefined}
 							/>
 						{/if}
 					</div>

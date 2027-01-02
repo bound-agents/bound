@@ -15,7 +15,7 @@
 		type StreamingToolChunk,
 		type StreamingToolInput,
 	} from "@bound/shared/streaming-tool-input";
-	import { ChevronLeft, Paperclip, Pencil, Search, X } from "lucide-svelte";
+	import { ChevronLeft, EyeOff, Paperclip, Pencil, Search, X } from "lucide-svelte";
 	import { onDestroy, onMount, tick, untrack } from "svelte";
 	import Btn from "../components/Btn.svelte";
 	import ContextDebugPanel from "../components/ContextDebugPanel.svelte";
@@ -58,6 +58,7 @@
 	import { requestedModelForNextTurn } from "../lib/model-hint";
 	import { buildModelLabels, type ModelLabels, parseRouteId } from "../lib/model-labels";
 	import { modelStore } from "../lib/modelStore";
+	import { applyRedaction } from "../lib/redaction";
 	import { buildRouteFailover, type RouteFailoverInfo } from "../lib/route-failover";
 	import { navigateTo } from "../lib/router";
 	import {
@@ -783,6 +784,55 @@
 		}
 	}
 
+	// #1122: redaction erases the stored text on every host. The transcript shows
+	// the placeholder at once instead of waiting for the next poll.
+	let redactError = $state<string | null>(null);
+	let redactingThread = $state(false);
+
+	function showRedacted(next: LocalMessage[]): void {
+		messages = next;
+		setCache(`thread:${threadId}:messages`, messages);
+	}
+
+	async function handleRedactMessage(messageId: string): Promise<void> {
+		if (
+			!confirm(
+				"Redact this message? Its text, and anything Bound derived from it, is erased on every host. This cannot be undone.",
+			)
+		) {
+			return;
+		}
+		redactError = null;
+		try {
+			await client.redactMessage(threadId, messageId);
+			showRedacted(applyRedaction(messages, messageId));
+		} catch (error) {
+			redactError = error instanceof Error ? error.message : "Redaction failed";
+		}
+	}
+
+	async function handleRedactThread(): Promise<void> {
+		if (redactingThread) return;
+		if (
+			!confirm(
+				"Redact this entire thread? Every message, the title, the summary, and the memories drawn from it are erased on every host. This cannot be undone.",
+			)
+		) {
+			return;
+		}
+		redactingThread = true;
+		redactError = null;
+		try {
+			await client.redactThread(threadId);
+			showRedacted(applyRedaction(messages));
+			if (thread) thread = { ...thread, title: null };
+		} catch (error) {
+			redactError = error instanceof Error ? error.message : "Redaction failed";
+		} finally {
+			redactingThread = false;
+		}
+	}
+
 	let fileInputEl: HTMLInputElement | null = null;
 
 	/**
@@ -1140,6 +1190,9 @@
 				{#if renameError}
 					<p class="rename-error" role="alert">Rename failed: {renameError}</p>
 				{/if}
+				{#if redactError}
+					<p class="redact-error" role="alert">Redaction failed: {redactError}</p>
+				{/if}
 			</div>
 			{#if thread}
 				<StatusChip status={agentActive ? "active" : "idle"} />
@@ -1176,6 +1229,18 @@
 			>
 				<Search size={14} />
 			</button>
+			{#if thread}
+				<button
+					type="button"
+					class="redact-thread"
+					title="Redact this thread"
+					aria-label="Redact this thread"
+					disabled={redactingThread}
+					onclick={() => void handleRedactThread()}
+				>
+					<EyeOff size={14} />
+				</button>
+			{/if}
 		</div>
 	</div>
 	{#if searchOpen}
@@ -1256,6 +1321,7 @@
 				{modelSubstitution}
 				onRetrySubstitution={retrySubstitution}
 				{threadId}
+				onRedactMessage={(id) => void handleRedactMessage(id)}
 				{liveTools}
 				searchQuery={searchOpen ? searchQuery : ""}
 				{searchIndex}
@@ -1538,7 +1604,8 @@
 		line-height: 1.25;
 	}
 
-	.rename-error {
+	.rename-error,
+	.redact-error {
 		margin: 4px 0 0;
 		font-size: var(--fs-small, 12px);
 		color: var(--err);
@@ -1964,6 +2031,28 @@
 	.search-toggle.active {
 		color: var(--ink);
 		border-color: var(--ink-3);
+	}
+
+	.redact-thread {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 28px;
+		height: 28px;
+		background: transparent;
+		border: 1px solid var(--rule-soft);
+		color: var(--ink-3);
+		cursor: pointer;
+	}
+
+	.redact-thread:hover:not(:disabled) {
+		color: var(--err);
+		border-color: var(--err);
+	}
+
+	.redact-thread:disabled {
+		cursor: default;
+		opacity: 0.5;
 	}
 
 	.thread-search {

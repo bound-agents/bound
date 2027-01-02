@@ -42,6 +42,8 @@ from **System Map** appear here.
 
 Threads can be renamed inline from the header. Replies, reasoning, and tool calls stream into the conversation as the agent writes them. Notifications injected into the thread, such as task completions, new advisories, and messages from other threads, render as notification cards.
 
+To erase sensitive text, use **Redact message** on a message's hover actions, or **Redact this thread** in the header to erase every message, the title, the summary, and the memories drawn from the thread. Both ask for confirmation, apply on every host, and cannot be undone; redacted messages show `[redacted]`.
+
 The composer accepts multiple attachments, including images pasted from the clipboard, and sends them together. Video attachments in MP4, WebM, QuickTime, or Ogg format are accepted up to 50 MB each and render in the message's media gallery; the composer rejects other video formats, and larger videos, before upload. An auxiliary invocation shows a card with an **Open line** link to the aux thread as soon as it starts. Assistant replies can also display inline media shown by the agent: images and video appear in a gallery with a lightbox viewer, and audio clips render with inline playback controls and a direct link.
 
 If you try to send while the connection is down, the composer keeps your draft and attachments. Send again when the connection returns; the draft does not send automatically.
