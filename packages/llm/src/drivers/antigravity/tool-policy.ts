@@ -35,9 +35,11 @@ export interface HarnessToolIdentity {
 /**
  * Harness entry points into MCP servers. R-ET122 leaves Bound's bridge as the
  * only MCP server, and the bridge applies the caller's own tool list and read
- * scope (R-ET116, R-ET127), so these are always allowed.
+ * scope (R-ET116, R-ET127), so these are always allowed. The bridge's dispatcher
+ * stores these calls' rows itself, so the built-in call recorder only guards
+ * them (R-ET123, R-ET124).
  */
-const BRIDGE_ENTRY_POINTS: ReadonlySet<string> = new Set([
+export const BRIDGE_ENTRY_POINTS: ReadonlySet<string> = new Set([
 	"call_mcp_tool",
 	"list_resources",
 	"read_resource",

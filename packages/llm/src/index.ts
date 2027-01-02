@@ -18,6 +18,7 @@ export type {
 	ResolvedPricing,
 } from "./catalog/resolve-metadata";
 export { AnthropicDriver } from "./drivers/anthropic";
+export { BRIDGE_ENTRY_POINTS } from "./drivers/antigravity/tool-policy";
 export { markAwsCredentialCacheStale } from "./drivers/aws-credential-cache";
 export { BedrockDriver } from "./drivers/bedrock";
 export { BedrockMantleDriver } from "./drivers/bedrock-mantle";
