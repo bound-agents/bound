@@ -14,15 +14,18 @@ import { findHostNameAndVersionById } from "./repositories/hosts";
 
 /**
  * First release whose route host and hub handle an external notify wake
- * (Antigravity piece 13, R-ET70, D6). Null until set on purpose: no release
- * qualifies, so {@link externalWakePathSupported} refuses every host. Set it only
- * to a published release that contains route-host deduplication by wake ID
- * (step 3), R-ET113 erasure on the hub and the route host (step 4), and the
- * `only_if_unstarted` field of thread_cancel (the message sweep's question about an
- * expired wake). An older route host strips that field and applies a full stop of the
- * wake, provider hook included, so it must never be asked.
+ * (Antigravity piece 13, R-ET70, D6). `0.0.399` is the first published release
+ * carrying every piece a route host and hub need: route-host deduplication by
+ * wake ID (step 3), R-ET112/R-ET113/R-ET114 erasure and the boot sweep on the
+ * hub and the route host (step 4), the `only_if_unstarted` field of
+ * thread_cancel (the message sweep's question about an expired wake), R-ET178–
+ * R-ET186/R-ET210 peer-eviction probing, and the route host's
+ * `createAgyWakeHandler`. An older route host strips `only_if_unstarted` and
+ * applies a full stop of the wake, provider hook included, so it must never be
+ * asked; {@link externalWakePathSupported} refuses it. A null minimum (tests
+ * only) refuses every host.
  */
-export const EXTERNAL_WAKE_MIN_VERSION: string | null = null;
+export const EXTERNAL_WAKE_MIN_VERSION: string | null = "0.0.399";
 
 /**
  * Ledger states (D5). `queued` proves no frame for the wake left this host;

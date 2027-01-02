@@ -19,8 +19,8 @@ import {
 import { createWsTestCluster, type WsTestCluster } from "./test-harness.js";
 import { waitFor } from "./wait-helpers.js";
 
-// EXTERNAL_WAKE_MIN_VERSION is null: the gate gets this minimum, and every host row
-// in the fixture advertises it.
+// The gate gets this injected minimum, and every host row in the fixture
+// advertises it.
 const MIN_VERSION = "0.0.391";
 const WAKE = "wake-p13m";
 const REDACTED = "[redacted]";

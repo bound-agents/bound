@@ -35,7 +35,7 @@ const host = (siteId: string, version: string | null) =>
 	);
 
 const ROUTE_HOST = "route-host";
-/** Injected minimum: the shipped one is null until set on purpose. */
+/** Injected minimum for tests that exercise the gate apart from the shipped one. */
 const MIN = "0.0.391";
 const GATE = { hubSiteId: null, minVersion: MIN };
 beforeEach(() => {
@@ -614,18 +614,43 @@ describe("step 4: ledger retention", () => {
 });
 
 describe("version gate", () => {
-	it("refuses every host until a minimum is set on purpose", () => {
-		// Set EXTERNAL_WAKE_MIN_VERSION only to a published release that contains
-		// route-host deduplication (step 3) and R-ET113 erasure on the hub and the
-		// route host (step 4). Until then no path qualifies.
-		expect(EXTERNAL_WAKE_MIN_VERSION).toBeNull();
-		host("route", "999.0.0");
-		host("hub", "999.0.0");
-		expect(externalWakePathSupported(db, "route", "hub")).toBe(false);
-		expect(externalWakePathSupported(db, "route", null)).toBe(false);
+	it("ships 0.0.399 as the minimum: the first release with every route-host piece", () => {
+		expect(EXTERNAL_WAKE_MIN_VERSION).toBe("0.0.399");
+	});
+
+	it.each([
+		["0.0.398", false],
+		["0.0.399", true],
+		["0.0.400", true],
+	])("with the shipped minimum, route host and hub at %s are admitted: %p", (v, admitted) => {
+		host("route", v);
+		host("hub", v);
+		expect(externalWakePathSupported(db, "route", "hub")).toBe(admitted);
+		expect(externalWakePathSupported(db, "route", null)).toBe(admitted);
 		const w = wake();
 		expect(
-			queueExternalWake(db, { ...w.row, target_site_id: "route" }, w.send, { hubSiteId: null }),
+			queueExternalWake(db, { ...w.row, target_site_id: "route" }, w.send, { hubSiteId: "hub" }),
+		).toBe(admitted);
+		expect(getDurableWork(db, "wake-1") !== null).toBe(admitted);
+	});
+
+	it("with the shipped minimum, a 0.0.398 hub blocks a 0.0.399 route host", () => {
+		host("route", "0.0.399");
+		host("hub", "0.0.398");
+		expect(externalWakePathSupported(db, "route", "hub")).toBe(false);
+	});
+
+	it("an injected null minimum refuses every host", () => {
+		host("route", "999.0.0");
+		host("hub", "999.0.0");
+		expect(externalWakePathSupported(db, "route", "hub", null)).toBe(false);
+		expect(externalWakePathSupported(db, "route", null, null)).toBe(false);
+		const w = wake();
+		expect(
+			queueExternalWake(db, { ...w.row, target_site_id: "route" }, w.send, {
+				hubSiteId: null,
+				minVersion: null,
+			}),
 		).toBe(false);
 		expect(getDurableWork(db, "wake-1")).toBeNull();
 	});

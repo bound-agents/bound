@@ -1,6 +1,6 @@
 /**
- * #1085 S5g: a message turn's external-turn wiring through `initServer`: the shipped gate
- * leaves a native turn untouched; with an injected minimum one wake is sent and answered;
+ * #1085 S5g: a message turn's external-turn wiring through `initServer`: a closed gate (null
+ * minimum) leaves a native turn untouched; with an injected minimum one wake is sent and answered;
  * a user's cancel (web route or forwarded from another host) reaches the route host scoped
  * to the waiting wake; a drain releases the wait (claims done once a wake left, kept for the
  * restart before); an external end the route host reported is not reported again (D9-3).
@@ -335,7 +335,7 @@ describe("initServer — message external turn (#1085 S5g)", () => {
 	const ended = (threadId: string) => () =>
 		returned.some((x) => x.threadId === threadId) && !result.threadExecutor.isActive(threadId);
 
-	it("with the shipped gate a native turn gets no hook, reads no send record and sends none", async () => {
+	it("with a closed gate (null minimum) a native turn gets no hook, reads no send record and sends none", async () => {
 		const { factory, seen } = externalLoop();
 		const reads: string[] = [];
 		const query = db.query.bind(db);
@@ -343,7 +343,7 @@ describe("initServer — message external turn (#1085 S5g)", () => {
 			if (sql.includes("external_wake_sends") && seen.length === 0) reads.push(sql);
 			return query(sql);
 		};
-		const ctx = await boot(factory);
+		const ctx = await boot(factory, null);
 		reads.length = 0;
 		const { threadId } = seedTurn(ctx);
 		await until(ended(threadId));

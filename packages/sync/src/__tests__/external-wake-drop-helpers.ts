@@ -15,8 +15,8 @@ import { WsMessageType } from "../ws-frames.js";
 import { createWsTestCluster, type WsTestCluster } from "./test-harness.js";
 import { waitFor } from "./wait-helpers.js";
 
-// EXTERNAL_WAKE_MIN_VERSION is null: the gate gets this minimum, and every host
-// row in the fixture advertises it.
+// The gate gets this injected minimum, and every host row in the fixture
+// advertises it.
 const MIN_VERSION = "0.0.391";
 const T0 = "2026-01-01T00:00:00.000Z";
 export const WAIT = { timeoutMs: 20_000, intervalMs: 5 };

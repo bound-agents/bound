@@ -1,7 +1,7 @@
 /**
- * #1085 S5f: an aux run's external-turn hook and the write that ends it. With the shipped
- * gate (EXTERNAL_WAKE_MIN_VERSION null) nothing is admitted and a native run writes
- * exactly as before.
+ * #1085 S5f: an aux run's external-turn hook and the write that ends it. The shipped gate
+ * (EXTERNAL_WAKE_MIN_VERSION 0.0.399) admits, but refuses a route host below it; with a
+ * null minimum nothing is admitted, and a native run writes exactly as before.
  */
 
 import { Database } from "bun:sqlite";
@@ -63,8 +63,22 @@ function taken(db: Database, wakeId: string): string | null {
 }
 
 describe("aux external turn (#1085 S5f)", () => {
-	it("admits nothing with the shipped gate", () => {
-		const { make } = setup();
+	it("the shipped gate admits, but refuses a route host it has no 0.0.399 row for", () => {
+		const { db, make } = setup();
+		const { hook } = make();
+		expect(hook.admits()).toBe(true);
+		expect(hook.pathSupported("route")).toBe(false);
+		db.run(
+			"INSERT INTO hosts (site_id, host_name, version, modified_at, deleted, work_spool_capable) VALUES ('route', 'route', '0.0.398', ?, 0, 1)",
+			[new Date().toISOString()],
+		);
+		expect(hook.pathSupported("route")).toBe(false);
+		db.run("UPDATE hosts SET version = '0.0.399' WHERE site_id = 'route'");
+		expect(hook.pathSupported("route")).toBe(true);
+	});
+
+	it("admits nothing with a null minimum", () => {
+		const { make } = setup(null);
 		const { hook } = make();
 		expect(hook.admits()).toBe(false);
 		expect(hook.pathSupported("route")).toBe(false);

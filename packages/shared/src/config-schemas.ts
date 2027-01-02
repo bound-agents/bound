@@ -242,6 +242,23 @@ const modelOverrideSchema = z
 	.strict();
 
 export type ModelOverride = z.infer<typeof modelOverrideSchema>;
+/**
+ * Fields an `antigravity` entry never reads: the harness signs in with the
+ * vault-sealed Antigravity login and owns its endpoint, and an entry names one
+ * concrete model, so it has no namespace overrides.
+ */
+const ANTIGRAVITY_UNSUPPORTED_FIELDS = [
+	"api_key",
+	"base_url",
+	"token_store_path",
+	"provider_mode",
+	"region",
+	"profile",
+	"cross_region",
+	"additional_headers",
+	"model_overrides",
+] as const;
+
 // umans case + UmansDriver readiness. There is no `tier` field: within-model
 // priority is the synced model_routing_rules.route_order and cross-model
 // selection is cluster roles + fallback lists (2026-11-21-model-routing.md
@@ -260,6 +277,10 @@ const modelBackendSchema = z
 			"umans",
 			"chatgpt-oauth",
 			"github-copilot",
+			// #1085: external turns through the Antigravity harness. One concrete
+			// `model` per entry; sign-in is the cluster's vault login, so no
+			// credential or endpoint field applies (see the refinement below).
+			"antigravity",
 		]),
 		// `model` is OPTIONAL on every provider. Omitting `model` turns the entry
 		// into a self-configuring NAMESPACE that discovers its lineup at runtime
@@ -384,6 +405,26 @@ const modelBackendSchema = z
 				message: isMantleFable
 					? "tool thinking is unsupported for anthropic.claude-fable-5: Mantle defaults it to adaptive reasoning and rejects explicit disable"
 					: "tool thinking requires bedrock-mantle or an Anthropic Bedrock model with explicit reasoning disable support",
+			});
+		}
+	})
+	.superRefine((backend, ctx) => {
+		if (backend.provider !== "antigravity") return;
+		// The harness has no lineup to discover, so there is no namespace form:
+		// `antigravityBackendHook` builds one AgyOneOffBackend per concrete model.
+		if (backend.model === undefined) {
+			ctx.addIssue({
+				code: "custom",
+				path: ["model"],
+				message: "antigravity backends require model",
+			});
+		}
+		for (const field of ANTIGRAVITY_UNSUPPORTED_FIELDS) {
+			if (backend[field] === undefined) continue;
+			ctx.addIssue({
+				code: "custom",
+				path: [field],
+				message: `antigravity backends do not accept ${field}: sign-in is the cluster's Antigravity login and the harness picks its own endpoint`,
 			});
 		}
 	});

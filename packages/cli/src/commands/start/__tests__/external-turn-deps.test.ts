@@ -135,11 +135,38 @@ describe("createExternalTurnDeps", () => {
 		});
 	});
 
-	it("with the shipped minimum nothing is admitted and no path is supported", () => {
-		expect(EXTERNAL_WAKE_MIN_VERSION).toBeNull();
-		const deps = createExternalTurnDeps({ db: db(), siteId: SELF, hubSiteId: HUB });
+	it("with the shipped minimum (0.0.399) an attached holder admits, and the path needs both hosts at it", () => {
+		expect(EXTERNAL_WAKE_MIN_VERSION).toBe("0.0.399");
+		const d = db();
+		const deps = createExternalTurnDeps({ db: d, siteId: SELF, hubSiteId: HUB });
+		expect(deps.gate).toEqual({ hubSiteId: HUB });
 		expect(deps.admits()).toBe(false);
 		expect(deps.pathSupported(ROUTE)).toBe(false);
+		deps.attachForwarder(recordingForward().forward);
+		expect(deps.admits()).toBe(true);
+		expect(deps.pathSupported(ROUTE)).toBe(true);
+		d.run("UPDATE hosts SET version = '0.0.398' WHERE site_id = ?", [ROUTE]);
+		expect(deps.pathSupported(ROUTE)).toBe(false);
+		d.run("UPDATE hosts SET version = '0.0.399' WHERE site_id = ?", [ROUTE]);
+		d.run("UPDATE hosts SET version = '0.0.398' WHERE site_id = ?", [HUB]);
+		expect(deps.pathSupported(ROUTE)).toBe(false);
+		d.run("UPDATE hosts SET version = '0.0.400' WHERE site_id = ?", [HUB]);
+		expect(deps.pathSupported(ROUTE)).toBe(true);
+	});
+
+	it("an injected null minimum admits nothing and supports no path", () => {
+		const deps = createExternalTurnDeps({
+			db: db(),
+			siteId: SELF,
+			hubSiteId: HUB,
+			minVersion: null,
+		});
+		deps.attachForwarder(recordingForward().forward);
+		expect(deps.admits()).toBe(false);
+		expect(deps.pathSupported(ROUTE)).toBe(false);
+	});
+
+	it("an injected minimum is carried on the gate", () => {
 		const injected = createExternalTurnDeps({
 			db: db(),
 			siteId: SELF,
@@ -248,7 +275,7 @@ describe("initServer builds the holder once and shares the sweep's probe", () =>
 		expect(probes).toHaveLength(1);
 		expect(probes[0]).not.toBeNull();
 		expect(probes[0]).toBe(deps?.unstartedProbe ?? null);
-		expect(deps?.admits()).toBe(false);
+		expect(deps?.admits()).toBe(true);
 		const run = deps?.forRun({});
 		expect(run?.releaseSignal.aborted).toBe(false);
 		result.stopScanIntervals();

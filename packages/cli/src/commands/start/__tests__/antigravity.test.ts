@@ -103,8 +103,8 @@ function setup(overrides: Partial<AntigravityServiceDeps> = {}) {
 }
 
 describe("initAntigravityService", () => {
-	it("keeps live hosts unchanged: the external-wake gate stays closed", () => {
-		expect(EXTERNAL_WAKE_MIN_VERSION).toBeNull();
+	it("opens the external-wake gate at 0.0.399, the first release with every route-host piece", () => {
+		expect(EXTERNAL_WAKE_MIN_VERSION).toBe("0.0.399");
 	});
 
 	it("joins the `antigravity` election with the default threshold and the given candidacy (R-ET57)", async () => {

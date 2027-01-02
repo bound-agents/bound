@@ -229,8 +229,14 @@ describe("foreground aux external turn (#1085 S5f item 6)", () => {
 		expect(seedMeta(db).foreground_report).toBeDefined();
 	});
 
-	it("shipped gate: a hook owned by the seed admits nothing, and the native run makes one indexed read", async () => {
-		const { db, ctx, factory } = setup();
+	it("the shipped gate admits, but refuses the 0.0.391 route host (below 0.0.399)", () => {
+		const { deps } = setup();
+		expect(deps.admits()).toBe(true);
+		expect(deps.pathSupported("route")).toBe(false);
+	});
+
+	it("null minimum: a hook owned by the seed admits nothing, and the native run makes one indexed read", async () => {
+		const { db, ctx, factory } = setup({ minVersion: null });
 		let reads = 0;
 		const prepare = db.prepare.bind(db);
 		const query = db.query.bind(db);

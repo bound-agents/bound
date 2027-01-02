@@ -638,6 +638,59 @@ describe("Config schemas", () => {
 			expect(result.success).toBe(true);
 		});
 
+		// --- antigravity (#1085: one concrete model per entry, external turns) ---
+
+		const agy = (extra: Record<string, unknown> = {}) =>
+			modelBackendsSchema.safeParse({
+				backends: [{ id: "agy-neon", provider: "antigravity", model: "gemini-4-neon", ...extra }],
+				default: "agy-neon",
+			});
+
+		it("accepts an antigravity entry with a concrete model", () => {
+			const result = agy({ logical_model: "gemini-4-neon", context_window: 1_000_000 });
+			expect(result.success).toBe(true);
+			expect(result.data?.backends[0]?.provider).toBe("antigravity");
+		});
+
+		it("rejects an antigravity entry without a model: it has no lineup to discover", () => {
+			const result = modelBackendsSchema.safeParse({
+				backends: [{ id: "agy", provider: "antigravity" }],
+				default: "",
+			});
+			expect(result.success).toBe(false);
+			expect(JSON.stringify(result.error?.issues)).toContain("antigravity backends require model");
+		});
+
+		it("does not accept a namespace-style default under a model-less antigravity entry", () => {
+			const result = modelBackendsSchema.safeParse({
+				backends: [{ id: "agy", provider: "antigravity" }],
+				default: "agy-gemini-4-neon",
+			});
+			expect(result.success).toBe(false);
+		});
+
+		it.each([
+			["api_key", "k"],
+			["base_url", "https://example.com"],
+			["token_store_path", "agy.json"],
+			["provider_mode", "anthropic"],
+			["region", "us-east-1"],
+			["profile", "p"],
+			["cross_region", "us"],
+			["additional_headers", { "x-a": "b" }],
+			["model_overrides", { m: { logical_model: "m" } }],
+		])("rejects an antigravity entry that sets %s (sign-in is the vault login)", (field, value) => {
+			const result = agy({ [field]: value });
+			expect(result.success).toBe(false);
+			expect(JSON.stringify(result.error?.issues)).toContain(
+				`antigravity backends do not accept ${field}`,
+			);
+		});
+
+		it("rejects tool thinking on an antigravity entry", () => {
+			expect(agy({ thinking: { type: "tool" } }).success).toBe(false);
+		});
+
 		it("rejects an anthropic namespace entry (no model) that sets context_window", () => {
 			// Every non-umans provider without a `model` is a self-configuring
 			// namespace; authoritative catalog fields belong in model_overrides.

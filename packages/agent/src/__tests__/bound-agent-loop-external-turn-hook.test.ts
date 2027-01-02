@@ -167,9 +167,9 @@ describe("external turn hook after the first resolution (S5d)", () => {
 		expect(loop.externalTurnOutcome).toBeNull();
 	});
 
-	it("with the shipped gate (null minimum) the hook admits nothing and is never called", async () => {
-		expect(EXTERNAL_WAKE_MIN_VERSION).toBeNull();
-		const { hook, calls } = fakeHook([], { admits: () => EXTERNAL_WAKE_MIN_VERSION !== null });
+	it("a hook that admits nothing is never called; the run stays native", async () => {
+		expect(EXTERNAL_WAKE_MIN_VERSION).toBe("0.0.399");
+		const { hook, calls } = fakeHook([], { admits: () => false });
 		const result = await makeLoop(hook).run();
 		expect(result.outcome).toBe("completed");
 		expect(calls).toHaveLength(0);

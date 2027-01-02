@@ -4,9 +4,9 @@
  *
  * Builds the login controller, quota poller, kill gate, and the
  * `antigravity` leader election over one host's harness guest, and composes
- * them in an {@link AgyHostService}. Not yet called from `initServer`: the
- * cutover slice wires it in, adds the `antigravity` backend to the config
- * schema, and sets `EXTERNAL_WAKE_MIN_VERSION`.
+ * them in an {@link AgyHostService}. The config schema accepts the
+ * `antigravity` provider and `EXTERNAL_WAKE_MIN_VERSION` is `0.0.399`, so a
+ * host with an `antigravity` entry joins the election and serves wakes.
  */
 import {
 	type AgyElectedService,

@@ -762,7 +762,7 @@ describe("initServer — background aux dispatch (#76/#220)", () => {
 		expect(hasPending(db, auxThreadId)).toBe(false);
 	});
 
-	it("hands a background aux run a closed external-turn hook and delivers its native report (#1085 S5f)", async () => {
+	it("hands a background aux run a closed external-turn hook (null minimum) and delivers its native report (#1085 S5f)", async () => {
 		const parentThreadId = randomUUID();
 		const auxThreadId = randomUUID();
 		const agentId = randomUUID();
@@ -782,9 +782,10 @@ describe("initServer — background aux dispatch (#76/#220)", () => {
 					return { summary: "native report", error: undefined };
 				},
 		};
-		result = await initServer(
-			makeDeps(makeAppContext(db, siteId), agentLoopFactory, makeRelayProcessor()),
-		);
+		result = await initServer({
+			...makeDeps(makeAppContext(db, siteId), agentLoopFactory, makeRelayProcessor()),
+			externalWakeMinVersion: null,
+		});
 		let placeholder = findBackgroundPlaceholderDeliveryState(db, parentThreadId, callId);
 		for (let i = 0; i < 100 && !placeholder?.delivered; i++) {
 			await new Promise((resolve) => setTimeout(resolve, 10));

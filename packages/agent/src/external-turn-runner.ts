@@ -546,8 +546,8 @@ export type ExternalTurnAssembleCaller = Pick<
  * turn and resolves exactly as before.
  *
  * - `admits`: checked once, before the run's first resolution. False keeps the
- *   `whole_turn` flag off that resolution. Callers return false while
- *   `EXTERNAL_WAKE_MIN_VERSION` is null (no path can pass).
+ *   `whole_turn` flag off that resolution. Callers return false when the version
+ *   minimum is null (no path can pass).
  * - `pathSupported`: `externalWakePathSupported` for the resolved route host (with the
  *   caller's hub). False resolves again without the flag, as today.
  * - `run`: `runExternalTurn` with the caller's kind, owner, deadline, signals,

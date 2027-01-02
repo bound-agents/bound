@@ -164,8 +164,15 @@ function drainingInput(
 }
 
 describe("message external turn (#1085 S5g)", () => {
-	it("with the shipped gate admits nothing and never calls forRun", () => {
-		const { make, forRuns } = setup();
+	it("the shipped gate admits, but refuses the 0.0.391 route host (below 0.0.399)", () => {
+		const { make } = setup();
+		const hook = make("t").hook(() => {});
+		expect(hook.admits()).toBe(true);
+		expect(hook.pathSupported("route")).toBe(false);
+	});
+
+	it("with a null minimum admits nothing and never calls forRun", () => {
+		const { make, forRuns } = setup(null);
 		const turn = make("t");
 		const hook = turn.hook(() => {});
 		expect(hook.admits()).toBe(false);

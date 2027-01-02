@@ -61,7 +61,7 @@ type ExternalTurnProvider = NonNullable<Parameters<RelayProcessor["setExternalTu
 
 /** R-ET57: a host is a candidate when its configuration has an `antigravity` backend. */
 export function isAntigravityCandidate(config: Pick<ModelBackendsConfig, "backends">): boolean {
-	// The schema does not accept the provider yet, so this is false on every live host.
+	// Only a host whose configuration has an `antigravity` entry is a candidate.
 	return config.backends.some((b) => (b as { provider: string }).provider === "antigravity");
 }
 

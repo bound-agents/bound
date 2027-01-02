@@ -33,8 +33,8 @@ interface ExternalTurnRunDeps {
 
 /**
  * Piece 13 step 9 S5w: the host side of {@link ExternalTurnHook} callers (S5e tasks, S5f aux
- * runs, S5g message turns), built once per process by `initServer`. No production code reads
- * it yet, and while `EXTERNAL_WAKE_MIN_VERSION` is null `admits()` is always false.
+ * runs, S5g message turns), built once per process by `initServer`. `admits()` is false
+ * when the minimum is null (tests only) or no forwarder is attached; the shipped minimum is `EXTERNAL_WAKE_MIN_VERSION`.
  *
  * Before the forwarder is attached, and after `close()`: `admits()` and `pathSupported()` are
  * false (so no wake is ever queued), a run's `requestStop` is unconfirmed and its `probe` has no
